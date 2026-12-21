@@ -25,8 +25,13 @@ with `CISCO_APPLY=0`), then adopt each device in the controller.
 ## State
 
 `STATE_DIR` holds the device's adoption (its authkey: whoever reads it can talk to the controller as the device), the
-controller's config texts, the message log, the switch's pinned certificate and host key, the SSH server's host keys
-and the heartbeat. Mount a volume there that uid 1000 can write. A named volume gets that from the image; a bind
+controller's current config (`system_cfg.txt`, whole: it holds the device login hash and any RADIUS secret, and the
+agent applies it again at start), the record of the last push (`cisco-applied.json`, which holds the RADIUS key
+too), the message log, the switch's pinned certificate and host key, the SSH server's host keys and the heartbeat.
+Every file is mode 0600. Back it up as a secret. It does not grow: the message log (`messages.jsonl`, secrets
+redacted) moves to `messages.jsonl.1` at 4 MB, and past configs are kept only with `FAKE_CFG_HISTORY=N` (the newest N,
+under `cfg/`, secrets redacted; copies beyond N, and whole copies an older agent kept, are deleted or redacted at
+start). Mount a volume there that uid 1000 can write. A named volume gets that from the image; a bind
 mount needs it set once:
 
     install -d -o 1000 -g 1000 -m 0700 /srv/unifi-switch-bridge/switch-a
@@ -82,7 +87,10 @@ Wherever the agent listens on 22 itself, the container needs
 the host's own.
 
 A real-hardware backend also needs a route to the switch's management address (`CISCO_HOST`: HTTPS for RESTCONF and
-SSH for the CLI) and, with `CONTROLLER_URL`, HTTPS to the controller's API.
+SSH for the CLI) and, with `CONTROLLER_URL`, HTTPS to the controller's API. Manage a Catalyst out of band, through
+its management port (GigabitEthernet0/0 in Mgmt-vrf, as `cisco/base-config.txt` sets it): nothing the agent writes is
+on that path. Managed in band (through an SVI), the agent does not offer routing on it and keeps SSH and HTTPS to
+the management address open in its ACL, so no UniFi setting can cut it off (`docs/cisco.md`, "Management").
 
 ## Secrets
 
@@ -122,7 +130,7 @@ the two differ or when the code reads a variable that is not in it.
 | `INFORM_URL` | `http://controller:8080/inform` | all | The controller's inform URL, `http://<controller>:8080/inform`. |
 | `STATE_DIR` | `/state` | all | Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000). |
 | `FAKE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic) or `cisco` (a Catalyst, `docs/cisco.md`). |
-| `FAKE_MAC` | `02:4e:49:43:00:01` | all | The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's serial. A new MAC is a new device: the controller adopts it again. |
+| `FAKE_MAC` | required | all | The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's serial. A new MAC is a new device: the controller adopts it again. Two agents with one MAC are one device to the controller, so there is no default. |
 | `FAKE_MODEL` | `US24PRO` | all | The UniFi model code it poses as (`docs/testing.md` has tested choices). |
 | `FAKE_MODEL_DISPLAY` | `USW-Pro-24-PoE` | all | The model's display name. |
 | `FAKE_SYSID` | `0` | all | The catalog's `systemIdHexadecimal` for the model, as a decimal number; `0` leaves it out. |
@@ -130,12 +138,13 @@ the two differ or when the code reads a variable that is not in it.
 | `FAKE_HOSTNAME` | `lab-sw01` | all | Initial device name, until the controller names it. |
 | `FAKE_IP` | unset | all | The address to report when the controller cannot reach the container's own (bridge networking); publish the adoption SSH port there (`docs/deploy.md`, "Networking"). |
 | `FAKE_SSH_PORT` | `22` | all | The port of the agent's SSH server, which a controller's SSH adoption reaches on port 22 of `FAKE_IP`. Below 1024 the container needs `net.ipv4.ip_unprivileged_port_start=0`. |
-| `FAKE_FEATURES_OFF` | unset | all | Features the backend honours but must not claim, a comma list of `capabilities.FEATURES` names: the controller then offers and sends nothing for them, and the switch's own setting is left alone. The Catalyst can withhold `lldp-med`, `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing` and `acl-ip` (`docs/cisco.md`, "Withheld features"). |
+| `FAKE_FEATURES_OFF` | unset | all | Features the backend honours but must not claim, a comma list of `capabilities.FEATURES` names: the controller then offers and sends nothing for them, and the switch's own setting is left alone. The Catalyst can withhold `lldp-med`, `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing`, `acl-ip` and `igmp-snooping` (with `igmp-snooping-advanced`) (`docs/cisco.md`, "Withheld features"). |
 | `FIRST_PUSH` | `hold` | cisco | `hold`: the controller's first config after an adoption is applied only once it matches the switch; `apply`: as it comes (`docs/seed.md`). |
 | `FAKE_FORGET_ON_REJECT` | `1` | all | `1`: a run of empty-body HTTP 400s on the adopted key (a Forget whose setdefault never arrived) puts the agent back on the default key, pending; `0` only logs a warning (`docs/protocol.md`, "Lifecycle"). |
 | `FAKE_CONSOLE` | `0` | all | `1` turns on the SSH console (the backend's CLI for a login with the site's device credentials). The controller's debug console does not use it (`docs/protocol.md`, "Device SSH"). |
 | `FAKE_ACCEPT_UPGRADE` | `0` | all | `1` makes a firmware upgrade look done: silent for `FAKE_UPGRADE_SILENCE` seconds, then the new version (`docs/protocol.md`). Nothing is installed. |
-| `FAKE_UPGRADE_SILENCE` | `90` | all | Seconds of silence for an accepted upgrade. |
+| `FAKE_UPGRADE_SILENCE` | `90` | all | Seconds of silence for an accepted upgrade (the heartbeat goes on meanwhile). |
+| `FAKE_CFG_HISTORY` | `0` | all | How many of the controller's past config texts to keep under `STATE_DIR/cfg/`, secrets redacted, for comparing versions; `0` keeps none (older copies are deleted at start). The current config is always kept, whole, in `system_cfg.txt`. |
 | `HEARTBEAT_MAX_AGE` | `300` | health check | The health check fails when the agent's loop has not written its heartbeat for this many seconds. |
 | `CONTROLLER_URL` | unset | cisco | Optional REST access to the controller, to write the switch's own port settings into its device record after an adoption (`docs/seed.md`): `https://<console>` or a self-hosted controller's `https://<host>:8443`. |
 | `CONTROLLER_API_KEY` | unset | cisco | A UniFi OS console's API key; or `CONTROLLER_USER` + `CONTROLLER_PASS`. Keep it in an env file. |
@@ -162,13 +171,13 @@ the two differ or when the code reads a variable that is not in it.
 | `CISCO_PORTS` | required | cisco | Port map, UniFi port 1 first, e.g. `Gi1/0/1-24,Te1/1/3-4`. |
 | `CISCO_APPLY` | `0` | cisco | `1` applies the translated config; `0` only logs the commands it would send. |
 | `CISCO_SAVE` | `0` | cisco | `1` runs `write memory` after every push IOS took without an error; `0` changes the running config only. |
-| `CISCO_UPLINK` | unset | cisco | UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). DHCP snooping trusts only this port (or its port-channel) and stays off without it. Never power-cycled. |
+| `CISCO_UPLINK` | unset | cisco | UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). DHCP snooping trusts only this port (or its port-channel) and stays off without it; 802.1X is not claimed without it (it never closes the uplink). Never power-cycled. |
 | `CISCO_STP_MODE` | `rapid-pvst` | cisco | `mst` runs one tree with UniFi's RSTP switches (`docs/cisco.md`). |
 | `CISCO_QOS_SOFTMAX` | unset | cisco | `100`-`1200` sets `qos queue-softmax-multiplier`, `default` resets it, unset leaves it alone; 1200 stops a 3850's microburst drops behind a 10G uplink (`docs/cisco.md`). |
 | `CISCO_RADIUS_VRF` | unset | cisco | The VRF the switch sends 802.1X's RADIUS requests from, e.g. `Mgmt-vrf` for a Catalyst managed through Gi0/0 (unset: the global routing table). The servers come from the controller (`docs/cisco.md`, "802.1X"). |
 | `CISCO_RADIUS_SOURCE` | unset | cisco | The source interface of those requests, e.g. `GigabitEthernet0/0` (unset: IOS chooses). |
 | `CISCO_VERIFY_MIN` | `10` | cisco | Minutes between drift checks of the running config; `0` turns them off. |
-| `CISCO_STALE_MAX` | `600` | cisco | Seconds of failed RESTCONF reads after which the last port table's byte rates read as idle, with a warning (`docs/cisco.md`, "Identity pinning"). |
+| `CISCO_STALE_MAX` | `600` | cisco | Seconds of failed RESTCONF reads after which the agent stops informing (the controller shows the switch disconnected) and the health check fails, until a read works again (`docs/cisco.md`, "Identity pinning"). |
 | `CISCO_REPIN` | `0` | cisco | `1` replaces the pinned TLS certificate and SSH host key with what the switch presents next, once per start (after replacing or resetting a switch); unset it afterwards. |
 | `CISCO_ALLOW_RELOAD` | `0` | cisco | `1` lets the controller's Restart reload the switch. |
 | `CISCO_POWERCYCLE_BOUNCE` | `0` | cisco | `1` turns a PoE power-cycle into a link bounce on a switch without PoE. |
@@ -177,16 +186,25 @@ the two differ or when the code reads a variable that is not in it.
 
 ## Health
 
-The agent writes `STATE_DIR/heartbeat` once per inform cycle, whatever the controller answers. The image's
-`HEALTHCHECK` (`agent/healthcheck.py`, every 30 s after a 120 s start period) fails when the file is older than
-`HEARTBEAT_MAX_AGE` (300 s): the loop is stuck or never started. A controller that does not answer leaves the
-container healthy, because restarting the agent would not fix it; the check's output says how the last inform went:
+The agent writes `STATE_DIR/heartbeat` once per inform cycle (and every 30 s of a longer wait, such as an accepted
+upgrade's silence), whatever the controller answers. The image's `HEALTHCHECK` (`agent/healthcheck.py`, every 30 s
+after a 120 s start period) fails when
+
+- the file is older than `HEARTBEAT_MAX_AGE` (300 s): the loop is stuck or never started;
+- the switch behind the agent is not served: RESTCONF reads have failed for `CISCO_STALE_MAX` (600 s), or the
+  switch's pinned TLS certificate or SSH host key was refused (`docs/cisco.md`, "Identity pinning").
+
+A controller that does not answer leaves the container healthy, because restarting the agent would not fix it. The
+check's output says how the last inform went, and the problem when there is one:
 
     $ docker inspect --format '{{(index .State.Health.Log 0).Output}}' switch-a
     loop 4 s ago, last inform HTTP 200, last answered 4 s ago
+    loop 9 s ago, last inform not informing: switch unreachable, last answered 912 s ago; PROBLEM: 192.0.2.21 unreachable for 905 s: not informing
 
-Docker only marks the container unhealthy; it does not restart it. Watch the health status (or the controller's
-device list) with whatever monitors the host.
+A switch out of reach for `CISCO_STALE_MAX` also stops the informs, so the controller shows the device as
+disconnected, as it would a real switch that went away, rather than its last ports and clients. Docker only marks
+the container unhealthy; it does not restart it. Watch the health status (and the controller's device list) with
+whatever monitors the host.
 
 ## Upgrading
 

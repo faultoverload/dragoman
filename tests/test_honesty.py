@@ -80,7 +80,8 @@ class CapabilitiesTest(unittest.TestCase):
         self.assertEqual(everything["hw_caps"], 0)
 
     def test_catalyst_claims(self):
-        env = {"CISCO_HOST": "192.0.2.1", "CISCO_USER": "u", "CISCO_PW": "p", "CISCO_PORTS": "Te2/0/1-12"}
+        env = {"CISCO_HOST": "192.0.2.1", "CISCO_USER": "u", "CISCO_PW": "p", "CISCO_PORTS": "Te2/0/1-12",
+               "CISCO_UPLINK": "12"}
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env):
             b = cisco.CiscoBackend(d)
         f = fakeswitch.caps_fields(b)
@@ -225,7 +226,8 @@ class LagFieldsTest(unittest.TestCase):
 
 class CiscoTableTest(unittest.TestCase):
     def test_minute_read_fills_alerts_and_channels(self):
-        env = {"CISCO_HOST": "192.0.2.1", "CISCO_USER": "u", "CISCO_PW": "p", "CISCO_PORTS": "Te2/0/1-12"}
+        env = {"CISCO_HOST": "192.0.2.1", "CISCO_USER": "u", "CISCO_PW": "p", "CISCO_PORTS": "Te2/0/1-12",
+               "CISCO_UPLINK": "12"}
         with tempfile.TemporaryDirectory() as state, mock.patch.dict(os.environ, env):
             b = cisco.CiscoBackend(state)
             ifs = {"Cisco-IOS-XE-interfaces-oper:interface": [

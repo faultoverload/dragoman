@@ -112,11 +112,19 @@ and the IGMP settings listed under Multicast.
 switch whose ports must never close, or loop protection where IOS's own keepalive should stay as it is. The agent
 does not claim them, so the controller does not offer them for this device and sends nothing for them, and
 `render()` skips their translators: nothing is written for them and nothing removed, including lines typed by hand
-and objects the agent made while it still claimed them. The Catalyst can withhold `lldp-med` (with the voice VLAN,
-which the controller sends even without that claim), `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing`
-and `acl-ip`. The older features cannot be withheld: their translators write the IOS default when the controller
-sends nothing (a port with no storm control gets none), so withholding them would not leave the switch alone. The
-settings check refuses any other name before the agent starts.
+and objects the agent made while it still claimed them. Withholding a feature that was in use leaves it running as
+it is: routing keeps its SVIs, routes, pools and the VLANs under its SVIs; the ACL keeps its access groups; the
+egress limits keep their policies and attachments; IGMP snooping keeps every per-VLAN line. The applied record keeps
+that feature's blocks as they were, so the agent still knows what it made once the feature is claimed again. The
+Catalyst can withhold `lldp-med` (with the voice VLAN, which the controller sends even without that claim),
+`egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing`, `acl-ip` and `igmp-snooping` (which takes
+`igmp-snooping-advanced` with it: no IGMP line, querier or multicast router port is written, and the switch keeps
+its own snooping, IOS's default being on in every VLAN). The older features cannot be withheld: their translators
+write the IOS default when the controller sends nothing (a port with no storm control gets none), so withholding
+them would not leave the switch alone. The settings check refuses any other name before the agent starts.
+
+Two claims also go by themselves: 802.1X without `CISCO_UPLINK` (802.1X), routing on a switch not managed out of
+band (Management, above).
 
 Not saved by default: saving is the operator's decision. With `CISCO_SAVE=1` the agent runs `write memory` after
 every push IOS took without an error, never after a partial one. Unsaved, a reboot returns the switch to its
@@ -130,6 +138,33 @@ the Catalyst's spanning-tree frames on the uplink.
 Under rapid-PVST the Catalyst agrees with UniFi's RSTP only on VLAN 1 and is its own root for every other VLAN;
 harmless on a single link, wrong with two. Use `CISCO_STP_MODE=mst` on a Catalyst with more than one path to UniFi
 switches.
+
+## Management
+
+`agent/cisco_mgmt.py`. What the agent may write depends on how it reaches the switch, so it reads that from the
+running config before its first push and again with every later read (logged once as `management: ...`):
+
+- **Out of band** (`CISCO_HOST` is the address of an interface in a VRF: GigabitEthernet0/0 in Mgmt-vrf, as
+  `cisco/base-config.txt` sets it). Gi0/0 is never in the port map, and nothing the agent writes (front ports,
+  VLANs, SVIs, the global routing table, port ACLs) is on that path. This is the setup to use: every feature is
+  claimed.
+- **In band** (`CISCO_HOST` is an address in the global routing table, an SVI or a routed port), or **unknown**
+  (the address is on no interface: NAT, or a name that does not resolve). Then:
+  - layer 3 routing is neither claimed nor translated (it is treated as withheld, below): `ip routing` makes IOS
+    ignore `ip default-gateway`, often the switch's only way back to an agent on another subnet, and the transit's
+    default route only works once the operator carries VLAN 4040 on the uplink. The claim goes when the agent
+    finds this, with a warning, and the controller stops offering routing for the device;
+  - `UNIFI-ACL` starts with `permit tcp any host <address> eq 22` and `eq 443` for the management address (unknown:
+    every global-table address of the switch), so no UniFi ACL rule can cut the agent off from SSH and RESTCONF.
+- **Whatever the setup**, an SVI the switch has and the applied record does not say the agent made (a management
+  SVI, anything typed by hand) is never rewritten or removed: a network UniFi routes on that VLAN is logged and not
+  routed by the agent. The same for `ip routing` set before the agent wanted it: the agent never writes or removes
+  it. Delete such an SVI by hand to let UniFi route its VLAN. A state directory that starts empty (a new volume)
+  therefore treats the agent's own earlier SVIs as hand-made.
+
+Until the running config has been read once (the switch did not answer at start), the agent renders as if in
+band and unknown: no routing, the ACL keeping `CISCO_HOST` open; nothing is pushed until it can read the switch
+anyway.
 
 ## Aggregation and mirroring
 
@@ -451,6 +486,9 @@ Decisions:
   802.1X on either; not tried), the uplink named by `CISCO_UPLINK` or its aggregation (the switch above runs no
   supplicant, so closing it cuts off every port), and a port whose VLANs are left as they are (native None). Their
   mode is logged and the port stays open.
+- **No `CISCO_UPLINK`, no 802.1X.** The agent's own guess at the uplink (the up port with the most MACs) can change
+  from one read to the next, and a wrong guess would close the real uplink. So without `CISCO_UPLINK` the agent does
+  not claim 802.1X (the settings check warns at start), and `render()` writes 802.1X on no port.
 - **No usable server** (a secret the agent will not type: empty, over 128 characters, with a space, a `?`, which
   calls up IOS's help on a vty, or a character outside printable ASCII; or a bad address or port): that server is logged and left out.
   With none left the group is empty and controlled ports admit nobody: fail closed, as a UniFi switch whose RADIUS
@@ -516,13 +554,14 @@ switch static route. Nothing is rendered while `switch.routing_enabled` is false
 Decisions:
 - **Only what the agent made is removed.** `ip routing`, routes, excluded addresses, pools, SVIs and access lists
   that the applied record holds and the controller no longer wants are removed (`no ...`); the same lines made by
-  hand are not. The order: access lists exist before an interface names them; routes and pools follow the SVIs;
+  hand are not. An SVI or `ip routing` the switch already had is not taken over in the first place (Management,
+  above), and routing is translated only on a switch managed out of band. The order: access lists exist before an interface names them; routes and pools follow the SVIs;
   removed routes go before their SVI, `no ip routing` after the last SVI, a removed access list after the
   interfaces stopped naming it (`cisco_objects.py`, `commands()`).
 - **VLAN 1 is never routed by the agent**: its SVI is the Catalyst's own in-band address in the base config, and
   UniFi keeps its default network on the gateway. VLANs 1002-1005 are IOS's.
 - **The default route** via the transit goes into the global table. The agent's own management is in Mgmt-vrf on
-  Gi0/0 and is not affected. IOS installs the route only while `Vlan4040` is up, i.e. while a port carrying VLAN
+  Gi0/0 and is not affected (on any other setup the agent does not route; Management, above). IOS installs the route only while `Vlan4040` is up, i.e. while a port carrying VLAN
   4040 has a link: until the operator allows VLAN 4040 on the uplink (UniFi leaves that to them), the switch routes
   between its networks and has no way out, as a real UniFi switch in that state.
 - **Isolate Network** keeps the network from the other networks this switch routes, both ways (the outbound list
@@ -558,7 +597,9 @@ of it; after each step the drift check found nothing, and nothing was left behin
 `agent/cisco_acl.py`. A UniFi switch applies its ACL rules to every port, inbound. The IPv4 rules become one extended
 access list, `UNIFI-ACL`, in the controller's order, ending in `permit ip any any` (UniFi's rules allow what they do
 not match; an IOS list denies it), applied as a port ACL (`ip access-group UNIFI-ACL in`) on every mapped port and
-port-channel (and its members, which IOS accepts). Routed traffic is filtered as it enters the switch on a port.
+port-channel (and its members, which IOS accepts). Routed traffic is filtered as it enters the switch on a port. On
+a switch managed in band the list starts with permits for SSH and HTTPS to the management address (Management,
+above).
 
 | `switch.acl.ip.N` | ACL entry |
 |---|---|
@@ -774,12 +815,13 @@ switch's identity on first use, in `pins.json` in the state directory:
 - SSH: the host key. With a pin, asyncssh checks it during the key exchange, so a different key ends the
   connection before authentication. The console and the one-off command sessions use the same pin.
 - A mismatch refuses the connection and logs an error naming both fingerprints (repeated at most every 5 minutes
-  per identity); reads keep their last data, pushes count as broken off and are retried. Kept data has a limit:
-  after `CISCO_STALE_MAX` seconds (default 600) of failed RESTCONF reads, for any reason, the port table is still
-  the last one read but its byte rates are no longer repeated (they read as idle, so the controller's traffic
-  graphs show the gap) and a warning names how long reads have failed. Link states and clients stay as last read:
-  the controller has no field for "unknown", and a port reported down would be a different lie. A pin refused only
-  for RESTCONF leaves SSH, and so applying, working: the log is the only full account. After replacing or
+  per identity); reads keep their last data, pushes count as broken off and are retried, and the image's health
+  check fails, naming the refused identity, until a connection presents the pinned one again (docs/deploy.md,
+  "Health"). Kept data has a limit: after `CISCO_STALE_MAX` seconds (default 600) of failed RESTCONF reads, for any
+  reason, the agent stops informing until a read works, so the controller shows the switch as disconnected (and
+  raises its own alert) instead of its ports and clients as they were when it was last seen; the health check fails
+  meanwhile and a warning names how long reads have failed. Before that limit the last table is reported, with its
+  rates repeated, so a short outage does not empty the controller's graphs. After replacing or
   resetting a switch, or giving it a new key or certificate, restart the agent once with `CISCO_REPIN=1`: the
   first connection of each kind takes the new identity (logged as a warning), later ones are checked. An
   unreadable `pins.json` stops the agent instead of trusting anything.

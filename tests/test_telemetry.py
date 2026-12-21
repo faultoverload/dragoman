@@ -127,6 +127,27 @@ class BackendTest(unittest.TestCase):
         self.assertFalse(cage["sfp_found"] or empty["sfp_found"])
         self.assertNotIn("sfp_found", gi)
 
+    def test_a_switch_out_of_reach_too_long_goes_offline(self):
+        # The reviewed failure: the agent kept reporting the last port table for ever, so the controller showed a
+        # dead switch as connected and Docker called the container healthy.
+        rc = rc_for()
+        b = self.backend(rc)
+        rows = b.table()
+        b.rc = b.tel.rc = mock.Mock(get=mock.Mock(side_effect=OSError("timed out")))
+        self.assertEqual(b.table(), rows)   # a short outage: the last table
+        self.assertFalse(b.offline())
+        self.assertIsNone(b.problem())
+        b._stale_since -= cisco.STALE_MAX
+        with self.assertLogs("fakeswitch.cisco", "INFO") as logs:
+            b.table()
+        self.assertIn("not informing until a read works", "\n".join(logs.output))
+        self.assertTrue(b.offline())
+        self.assertRegex(b.problem(), r"^x unreachable for \d+ s: not informing$")
+        b.rc = b.tel.rc = rc
+        b.table()
+        self.assertFalse(b.offline())
+        self.assertIsNone(b.problem())
+
     def test_link_down_count_follows_polls(self):
         rc = rc_for()
         b = self.backend(rc)

@@ -123,10 +123,11 @@ SPEC = [
             "switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000)."),
     Setting("FAKE_BACKEND", "sim", "all", choice("sim", "cisco"),
             "`sim` (a simulated switch with made-up traffic) or `cisco` (a Catalyst, `docs/cisco.md`)."),
-    Setting("FAKE_MAC", "02:4e:49:43:00:01", "all", mac,
+    Setting("FAKE_MAC", None, "all", mac,
             "The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network "
             "may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's "
-            "serial. A new MAC is a new device: the controller adopts it again."),
+            "serial. A new MAC is a new device: the controller adopts it again. Two agents with one MAC are one "
+            "device to the controller, so there is no default.", required=True),
     Setting("FAKE_MODEL", "US24PRO", "all", None,
             "The UniFi model code it poses as (`docs/testing.md` has tested choices)."),
     Setting("FAKE_MODEL_DISPLAY", "USW-Pro-24-PoE", "all", None, "The model's display name."),
@@ -144,8 +145,9 @@ SPEC = [
     Setting("FAKE_FEATURES_OFF", None, "all", features,
             "Features the backend honours but must not claim, a comma list of `capabilities.FEATURES` names: the "
             "controller then offers and sends nothing for them, and the switch's own setting is left alone. The "
-            "Catalyst can withhold `lldp-med`, `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing` and "
-            "`acl-ip` (`docs/cisco.md`, \"Withheld features\").", empty_ok=True),
+            "Catalyst can withhold `lldp-med`, `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing`, "
+            "`acl-ip` and `igmp-snooping` (with `igmp-snooping-advanced`) (`docs/cisco.md`, \"Withheld features\").",
+            empty_ok=True),
     Setting("FIRST_PUSH", "hold", "cisco", choice("hold", "apply"),
             "`hold`: the controller's first config after an adoption is applied only once it matches the switch; "
             "`apply`: as it comes (`docs/seed.md`)."),
@@ -159,7 +161,12 @@ SPEC = [
     Setting("FAKE_ACCEPT_UPGRADE", "0", "all", flag,
             "`1` makes a firmware upgrade look done: silent for `FAKE_UPGRADE_SILENCE` seconds, then the new "
             "version (`docs/protocol.md`). Nothing is installed."),
-    Setting("FAKE_UPGRADE_SILENCE", "90", "all", integer(0), "Seconds of silence for an accepted upgrade."),
+    Setting("FAKE_UPGRADE_SILENCE", "90", "all", integer(0, 3600),
+            "Seconds of silence for an accepted upgrade (the heartbeat goes on meanwhile)."),
+    Setting("FAKE_CFG_HISTORY", "0", "all", integer(0, 10000),
+            "How many of the controller's past config texts to keep under `STATE_DIR/cfg/`, secrets redacted, for "
+            "comparing versions; `0` keeps none (older copies are deleted at start). The current config is always "
+            "kept, whole, in `system_cfg.txt`."),
     Setting("HEARTBEAT_MAX_AGE", "300", "image", integer(30),
             "The health check fails when the agent's loop has not written its heartbeat for this many seconds."),
     # Controller REST access (seeding)
@@ -210,7 +217,8 @@ SPEC = [
             "only."),
     Setting("CISCO_UPLINK", None, "cisco", integer(0),
             "UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). DHCP snooping "
-            "trusts only this port (or its port-channel) and stays off without it. Never power-cycled.",
+            "trusts only this port (or its port-channel) and stays off without it; 802.1X is not claimed without "
+            "it (it never closes the uplink). Never power-cycled.",
             empty_ok=True),
     Setting("CISCO_STP_MODE", "rapid-pvst", "cisco", choice("rapid-pvst", "mst"),
             "`mst` runs one tree with UniFi's RSTP switches (`docs/cisco.md`)."),
@@ -226,8 +234,9 @@ SPEC = [
     Setting("CISCO_VERIFY_MIN", "10", "cisco", number(0),
             "Minutes between drift checks of the running config; `0` turns them off."),
     Setting("CISCO_STALE_MAX", "600", "cisco", integer(1),
-            "Seconds of failed RESTCONF reads after which the last port table's byte rates read as idle, with a "
-            "warning (`docs/cisco.md`, \"Identity pinning\")."),
+            "Seconds of failed RESTCONF reads after which the agent stops informing (the controller shows the "
+            "switch disconnected) and the health check fails, until a read works again (`docs/cisco.md`, "
+            "\"Identity pinning\")."),
     Setting("CISCO_REPIN", "0", "cisco", flag,
             "`1` replaces the pinned TLS certificate and SSH host key with what the switch presents next, once per "
             "start (after replacing or resetting a switch); unset it afterwards."),
@@ -306,6 +315,9 @@ def validate(env):
             errors.append(f"FAKE_FEATURES_OFF: the Catalyst backend cannot withhold "
                           f"{', '.join(sorted(off - cisco.CiscoBackend.optional))}; it can withhold "
                           f"{', '.join(sorted(cisco.CiscoBackend.optional))}")
+        if not (uplink and int(uplink)) and "dot1x" not in off:
+            warnings.append("CISCO_UPLINK unset: 802.1X is not claimed (any port could be the uplink, which it must "
+                            "never close)")
         import cisco_dot1x
         try:
             cisco_dot1x.settings(env.get("CISCO_RADIUS_VRF", ""), env.get("CISCO_RADIUS_SOURCE", ""))

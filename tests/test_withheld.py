@@ -2,6 +2,7 @@
 Catalyst's translator for them skipped, so the switch's own setting is left alone, whatever keys arrive."""
 
 import os
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -11,11 +12,12 @@ import capabilities as caps
 import cisco
 import cisco_drift as drift
 import cisco_l3
+import cisco_objects
 import fakeswitch
 import settings
 from tests import test_dot1x
 
-ENV = {"CISCO_HOST": "192.0.2.1", "CISCO_USER": "u", "CISCO_PW": "p", "CISCO_PORTS": "Gi1/0/1-8"}
+ENV = {"CISCO_HOST": "192.0.2.1", "CISCO_USER": "u", "CISCO_PW": "p", "CISCO_PORTS": "Gi1/0/1-8", "CISCO_UPLINK": "8"}
 PORTS = cisco.expand_ports("Gi1/0/1-8")
 EDGE = fixture("system_cfg_edgeport_lab.txt")
 ALL = cisco.CiscoBackend.features
@@ -57,7 +59,7 @@ class ClaimsTest(unittest.TestCase):
         self.assertNotIn("stp", p.features)
 
     def test_settings_check_names_what_the_catalyst_cannot_withhold(self):
-        env = dict(ENV, FAKE_BACKEND="cisco", FAKE_FEATURES_OFF="dot1x,stp")
+        env = dict(ENV, FAKE_BACKEND="cisco", FAKE_MAC="74:83:c2:00:00:01", FAKE_FEATURES_OFF="dot1x,stp")
         errs = settings.validate(env)[0]
         self.assertEqual(len(errs), 1)
         self.assertIn("cannot withhold stp", errs[0])
@@ -109,6 +111,86 @@ class RenderTest(unittest.TestCase):
         record = dict(desired, **{k: full[k] for k in ("routing", "acl")},
                       **{k: v for k, v in full.items() if k.startswith("Vlan")})
         self.assertEqual([c for c in cisco.commands(desired, record) if c.startswith("no ")], [])
+
+
+def running_from(desired):
+    """A running config as IOS would show it after `desired` was pushed (the "on" lines; enough for removals)."""
+    out = []
+    for key, lines in desired.items():
+        if drift.is_interface(key):
+            out += [f"interface {key}"] + [f" {l}" for l in lines if not l.startswith("no ")]
+        elif key in ("global", "late", "monitor", "mrouter", "blocked") or key.startswith("@") \
+                or key in cisco_objects.KEYS:
+            out += [l for l in lines if not l.strip().startswith(("no ", "exit"))]
+    return "\n".join(out) + "\n"
+
+
+def vlan_brief(desired):
+    vids = {1} | {int(l.split()[1]) for l in desired["global"] if re.fullmatch(r"vlan \d+", l)}
+    return "".join(f"{v} VLAN{v:04d} active\n" for v in sorted(vids))
+
+
+class WithheldAfterUseTest(unittest.TestCase):
+    """The reviewed failure: withholding a feature that was in use removed what it had made (the routed VLANs, the
+    ACL's access groups, the egress policies' attachments), leaving SVIs on deleted VLANs and orphaned objects."""
+
+    def assert_left_alone(self, text, off, pattern):
+        """Nothing matching `pattern` is sent once `off` is withheld, with the record of a push that had it."""
+        full, _ = render(text)
+        desired, _ = render(text, off)
+        for base in (full, drift.live_base(desired, running_from(full), vlan_brief(full), full)):
+            cmds = cisco.commands(desired, base)
+            self.assertEqual([c.strip() for c in cmds if re.match(pattern, c.strip())], [], off)
+
+    def test_layer3(self):
+        # The routed VLANs as networks the switch does not otherwise carry: only routing put them there.
+        text = "".join(l for l in fixture("system_cfg_l3_relay_acl_qos.txt").splitlines(True)
+                       if not re.match(r"switch\.vlan\.[34]\.", l))
+        self.assert_left_alone(text, ["l3-routing"],
+                               r"no (vlan \d+|interface Vlan|ip rout|ip helper|ip dhcp (pool|excluded)|"
+                               r"ip access-list extended UNIFI-ISOLATE)")
+
+    def test_acl(self):
+        self.assert_left_alone(fixture("system_cfg_l3_relay_acl_qos.txt"), ["acl-ip"], r"no ip access-")
+
+    def test_egress(self):
+        self.assert_left_alone(EDGE, ["egress-rate-limit"], r"no (service-policy|policy-map)")
+
+    def test_igmp(self):
+        self.assert_left_alone(fixture("system_cfg_multicast_lab.txt"), ["igmp-snooping"], r".*igmp")
+
+    def test_the_record_keeps_a_withheld_features_blocks(self):
+        # So the agent still knows what it made when the feature is claimed again.
+        full, _ = render(fixture("system_cfg_l3_relay_acl_qos.txt"))
+        desired, _ = render(fixture("system_cfg_l3_relay_acl_qos.txt"), ["l3-routing", "acl-ip"])
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, ENV):
+            b = cisco.CiscoBackend(d)
+            b._write_record(full)
+            b.withhold(["l3-routing", "acl-ip"])
+            b._write_record(desired)
+            rec = b._applied()
+        for key in ("routing", "dhcp-pools", "isolation", "acl", "Vlan3913", "Vlan4040"):
+            self.assertEqual(rec[key], full[key], key)
+        self.assertIn("vlan 4040", rec["global"])
+
+
+class IgmpWithheldTest(unittest.TestCase):
+    def test_no_igmp_line_and_no_router_ports(self):
+        desired, _ = render(fixture("system_cfg_multicast_lab.txt"), ["igmp-snooping"])
+        self.assertFalse([l for l in desired["global"] if "igmp" in l])
+        self.assertNotIn("mrouter", desired)
+        # A switch's own IGMP lines are not drift while it is withheld.
+        running = "ip igmp snooping vlan 30 immediate-leave\nno ip igmp snooping vlan 1\n"
+        self.assertFalse([d for d in drift.diff(desired, running, "1 default active\n30 v active\n")
+                          .get("global", []) if "igmp" in d])
+
+    def test_withholding_it_takes_the_advanced_keys_too(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, ENV):
+            b = cisco.CiscoBackend(d)
+        b.withhold(["igmp-snooping"])
+        self.assertFalse({"igmp-snooping", "igmp-snooping-advanced"} & b.features)
+        env = dict(ENV, FAKE_BACKEND="cisco", FAKE_MAC="74:83:c2:00:00:01", FAKE_FEATURES_OFF="igmp-snooping")
+        self.assertEqual(settings.validate(env)[0], [])
 
 
 class AccessGroupTest(unittest.TestCase):

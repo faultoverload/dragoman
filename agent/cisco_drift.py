@@ -227,14 +227,28 @@ def compare(want_lines, have_lines):
     return out
 
 
-def leftovers(want_lines, have_lines, with_dot1x=True):
+# Interface lines of the features whose key render() leaves out of the desired config when they are withheld
+# (FAKE_FEATURES_OFF, or routing on a switch managed in band): they stay on the switch as they are.
+WITHHELD_LINES = (("acl", re.compile(r"ip access-group UNIFI-ACL in")),
+                  ("@egress", re.compile(r"service-policy output unifi-egress-port\d+")),
+                  (dot1x.BLOCK, re.compile(r"(authentication|dot1x|mab)\b.*")))
+
+
+def withheld(desired):
+    """A filter for a list of removal commands (`no <line>`): it drops those of a feature `desired` leaves out."""
+    rxs = [rx for key, rx in WITHHELD_LINES if key not in desired]
+    return lambda cmds: [c for c in cmds if not any(rx.fullmatch(c[3:].strip()) for rx in rxs)]
+
+
+def leftovers(want_lines, have_lines, desired=None):
     """Port-policy lines the switch has that the agent would not write (storm control, isolation, port security
-    left over from an earlier config or typed by hand), 802.1X lines likewise (unless 802.1X is withheld), and the
-    agent's access groups and relay servers, as the commands that remove them. render() writes only the "on" form
-    of these, so compare() alone never sees them."""
+    left over from an earlier config or typed by hand), 802.1X lines likewise, and the agent's access groups,
+    egress policies and relay servers, as the commands that remove them; none of a feature `desired` (the whole
+    rendered config) leaves out as withheld. render() writes only the "on" form of these, so compare() alone never
+    sees them."""
     have, want = [l.strip() for l in have_lines], [l.strip() for l in want_lines]
-    return (policy.undo(have, want, canonical) + (dot1x.undo(have, want) if with_dot1x else [])
-            + cisco_l3.undo(have_lines, want_lines))
+    keep = withheld(desired) if desired is not None else (lambda cmds: cmds)
+    return keep(policy.undo(have, want, canonical) + dot1x.undo(have, want) + cisco_l3.undo(have_lines, want_lines))
 
 
 def parse_running(text):
@@ -272,7 +286,7 @@ def diff(desired, running_text, vlan_text):
         if is_interface(key):
             have = sections.get(f"interface {key}", [])
             d = compare(lines, have) + [Diff(f"unwanted: {c[3:]}", "unwanted", line=c[3:])
-                                        for c in leftovers(lines, have, dot1x.BLOCK in desired)]
+                                        for c in leftovers(lines, have, desired)]
             if not any(l.startswith("channel-group ") for l in lines):
                 # A port the controller does not aggregate: the block goes again, led by `no channel-group`
                 # (lagmirror.leaving_lines), before a channel that goes is removed. Removing the channel first
@@ -384,13 +398,20 @@ def live_base(desired, running_text, vlan_text, record, found=None):
     base = repair_base(desired, found, sections)
     record = record or {}
     vlans = parse_vlans(vlan_text)
+    # A VLAN under an SVI that stays is not removed: an SVI made by hand, or the agent's own while routing is
+    # withheld (removed_svis() takes the agent's SVIs away only while it translates routing).
+    svis = {int(k[len("interface Vlan"):]) for k in sections if re.fullmatch(r"interface Vlan\d+", k)}
+    going = {int(k[4:]) for k in record if re.fullmatch(r"Vlan\d+", k) and k not in desired} \
+        if "routing" in desired else set()
     ours = [l for l in record.get("global", []) if re.fullmatch(r"vlan \d+", l)
-            and int(l.split()[1]) in vlans and l not in desired.get("global", [])]
+            and int(l.split()[1]) in vlans and l not in desired.get("global", [])
+            and (int(l.split()[1]) not in svis or int(l.split()[1]) in going)]
     # IOS keeps a VLAN's IGMP lines after `no vlan N`: those of a VLAN the agent set and the controller dropped are
     # recorded as present, so cisco_multicast.igmp_undo() puts them back to the defaults.
     igmp = multicast.IGMP_RE.fullmatch
     keep = {m.group(2) for m in map(igmp, desired.get("global", [])) if m}
-    mine = {m.group(2) for m in map(igmp, record.get("global", [])) if m} - keep
+    # (Only while IGMP snooping is translated: withheld, render() leaves out "mrouter" and the switch's lines stay.)
+    mine = {m.group(2) for m in map(igmp, record.get("global", [])) if m} - keep if "mrouter" in desired else set()
     ours += [l for l in top if (m := igmp(l)) and m.group(2) in mine]
     if ours:
         base["global"] = list(base.get("global", [])) + ours

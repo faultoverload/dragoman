@@ -42,6 +42,7 @@ class Pins:
         self.repinned = set()   # identities re-pinned in this run (CISCO_REPIN acts once per identity)
         self.lock = threading.Lock()
         self._said = {}
+        self._refused = set()   # identities whose last connection was refused (the health check reports them)
         try:
             with open(self.path) as fh:
                 self.pins = json.load(fh)
@@ -84,6 +85,7 @@ class Pins:
                 log.info("pin: first connection to %s, pinned %s", ident, shown)
                 return
             if old == value:
+                self._refused.discard(ident)
                 return
             self._loud(ident, f"pin: REFUSED {ident}: it presented {shown}, pinned is {self.pins[ident]['fingerprint']}"
                               f" (since {self.pins[ident].get('pinned')}). Someone may be intercepting the switch's "
@@ -92,6 +94,7 @@ class Pins:
         raise PinMismatch(f"{ident} presented {shown}, not the pinned identity")
 
     def _loud(self, ident, msg):
+        self._refused.add(ident)
         now = time.time()
         if now - self._said.get(ident, 0) >= LOUD_EVERY:
             self._said[ident] = now
@@ -100,6 +103,16 @@ class Pins:
     def mismatch(self, ident, msg):
         with self.lock:
             self._loud(ident, msg)
+
+    def ok(self, ident):
+        """A connection to ident presented the pinned identity."""
+        with self.lock:
+            self._refused.discard(ident)
+
+    def refused(self):
+        """The identities whose last connection was refused, sorted."""
+        with self.lock:
+            return sorted(self._refused)
 
     # --- SSH -----------------------------------------------------------------------------------------------
     def ssh(self, host, port=22, **kw):
@@ -140,7 +153,9 @@ class _PinnedSSH:
                                           "CISCO_REPIN=1")
                 raise PinMismatch(f"{ident}: no host key of the pinned type") from None
             raise
-        if not want:
+        if want:
+            self.pins.ok(ident)
+        else:
             key = conn.get_server_host_key()
             try:
                 self.pins.check(ident, key.export_public_key("openssh").decode().strip(), key.get_fingerprint("sha256"))

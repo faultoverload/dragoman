@@ -9,8 +9,10 @@ The agent keeps speaking UniFi's inform protocol; this backend supplies the trut
     change is found and put back (cisco_drift.py). The first config after an adoption is held until it matches
     the switch, and the controller is seeded from the switch to get there (cisco_seed.py, seed.py).
 
-The Catalyst's own management port is never in the port map, so a translation cannot cut off its management.
-Settings the translator does not handle yet are logged, not guessed. With CISCO_APPLY=0 it only logs the
+The agent reads from the running config how it reaches the switch (cisco_mgmt.py): out of band (Gi0/0 in
+Mgmt-vrf, never in the port map) nothing it writes is on that path; in band it does not route and keeps SSH and
+HTTPS to the management address open in its ACL; an SVI or `ip routing` it did not make is never rewritten or
+removed. Settings the translator does not handle yet are logged, not guessed. With CISCO_APPLY=0 it only logs the
 commands it would send. The switch's TLS certificate and SSH host key are pinned on first use (pin.py).
 """
 
@@ -43,6 +45,7 @@ import cisco_edgeport as edgeport
 import cisco_dot1x as dot1x
 import cisco_l3
 import cisco_acl
+import cisco_mgmt
 import cisco_objects
 import cisco_telemetry
 import cisco_cmd
@@ -163,17 +166,20 @@ WITHHELD_PORT_KEYS = {"lldp-med": ("lldpmed.opmode", "lldpmed.topology_notify", 
 
 
 def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, blocked=None, own_macs=frozenset(),
-           radius=(None, None), features=None):
+           radius=(None, None), features=None, keep_open=(), hand_svis=frozenset(), hand_routing=False):
     """Desired IOS config as blocks: "global" (sent line by line), "@stp", "@egress" and "@dot1x" (global blocks
     sent whole when they change), one block per mapped interface, a "Port-channelN" block per aggregation, "late"
     (global lines sent after the interfaces), "monitor" (SPAN lines) and the set blocks "mrouter" and "blocked"
     (drift.SET_BLOCKS: reconciled line by line against what the switch has in their scope). `uplink` is the UniFi
-    index of the uplink port (CISCO_UPLINK), which DHCP snooping trusts and 802.1X never closes. `blocked` is the
+    index of the uplink port (CISCO_UPLINK), which DHCP snooping trusts and 802.1X never closes (without it no port
+    gets 802.1X: any port could be the way up). `blocked` is the
     controller's blocked clients (None: not known yet, the switch's drop entries are left alone) and `own_macs` the
     switch's own addresses in IOS's dotted form, which are never dropped. `radius` is (CISCO_RADIUS_VRF,
     CISCO_RADIUS_SOURCE). `features` is what the backend claims (None: all): the translator of an optional feature
-    the operator withholds is skipped, and its blocks left out, so nothing is written or removed for it. Returns
-    (blocks, notes); commands() turns two of these into the IOS commands between them."""
+    the operator withholds is skipped, and its blocks left out, so nothing is written or removed for it.
+    `keep_open` (the management addresses of a switch managed in band), `hand_svis` and `hand_routing` (an SVI or
+    `ip routing` the agent did not make) come from the running config (cisco_mgmt.py). Returns (blocks, notes);
+    commands() turns two of these into the IOS commands between them."""
     out, notes = {}, []
     claimed = (lambda name: True) if features is None else features.__contains__
     # Port keys of the withheld edge-port features (the controller sends the voice line even without the LLDP-MED
@@ -190,13 +196,13 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
         g.append(f"qos queue-softmax-multiplier {softmax}")
     elif softmax == 0:   # IOS refuses the bare "no" form (Incomplete command); 100 is its default and not shown
         g.append("qos queue-softmax-multiplier 100")
-    svis, l3_blocks, l3_vlans, l3_notes = (cisco_l3.render(cfg["l3"], description) if claimed("l3-routing")
-                                           else ({}, {}, set(), []))
+    svis, l3_blocks, l3_vlans, l3_notes = (cisco_l3.render(cfg["l3"], description, hand_svis, hand_routing)
+                                           if claimed("l3-routing") else ({}, {}, set(), []))
     notes += l3_notes
     for vid in sorted({int(d["id"]) for d in cfg["vlans"].values()} | l3_vlans):
         if vid != 1:
             g += [f"vlan {vid}"]   # a routed network's VLAN, even if no port carries it
-    acl_block, acl_notes = cisco_acl.render(cfg["acl"]) if claimed("acl-ip") else (None, [])
+    acl_block, acl_notes = cisco_acl.render(cfg["acl"], keep_open=keep_open) if claimed("acl-ip") else (None, [])
     notes += acl_notes
     if cfg["qos"]:
         notes.append(f"QoS profiles {', '.join(cfg['qos'])} not translated (docs/cisco.md, \"QoS\")")
@@ -212,8 +218,9 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
     site_g, late, site_if, site_notes = cisco_site.site_lines(cfg, ifnames, uplink, trusted)
     g += site_g + edgeport.global_lines(cfg, len(port_names))
     notes += site_notes
-    mc_g, out["mrouter"] = multicast.render(cfg, port_names, member_of, masters, notes)
-    g += mc_g
+    if claimed("igmp-snooping"):   # withheld: no IGMP line and no "mrouter" block, so the switch's own are kept
+        mc_g, out["mrouter"] = multicast.render(cfg, port_names, member_of, masters, notes)
+        g += mc_g
     out["global"] = g
     if blocked is not None:
         vids = {int(d["id"]) for d in cfg["vlans"].values()} | {1}
@@ -261,6 +268,7 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
         # the switch above runs no supplicant, so closing the uplink would cut off every port behind it.
         why_not = ("an aggregated port" if lag else "a mirror destination" if p.get("opmode") == "mirror"
                    else "the uplink (CISCO_UPLINK)" if idx in uplinks else
+                   "a switch with no uplink set (CISCO_UPLINK)" if uplink is None else
                    "a port whose VLANs are left as is" if native is None else None)
         al = dot1x.port_lines(auth, p, idx, native is not None and not tagged, notes, why_not)
         mab = mab or "mab" in al
@@ -313,11 +321,10 @@ def commands(desired, applied):
                     + (cisco_l3.removed_svis(desired, applied) if "routing" in desired else [])
                     + [l for l in removals if l == "no ip routing"]
                     + obj["acl"][1] + obj["isolation"][1])
+    keep = drift.withheld(desired)   # the lines of a withheld feature stay, whatever the record says
     for ifname, lines in desired.items():
-        gone = (policy.undo(applied.get(ifname), lines, drift.canonical)
-                + (dot1x.undo(applied.get(ifname), lines) if dot1x.BLOCK in desired else [])
-                + cisco_l3.undo(applied.get(ifname), lines)
-                if drift.is_interface(ifname) else [])
+        gone = keep(policy.undo(applied.get(ifname), lines, drift.canonical) + dot1x.undo(applied.get(ifname), lines)
+                    + cisco_l3.undo(applied.get(ifname), lines)) if drift.is_interface(ifname) else []
         if gone:
             cmds += [f"interface {ifname}"] + [f" {l}" for l in gone] + [" exit"]
     old_vlans = {l for l in applied.get("global", []) if l.startswith("vlan ")}
@@ -325,8 +332,11 @@ def commands(desired, applied):
     if desired["global"] != applied.get("global"):
         cmds += multicast.querier_sequence([l for l in desired["global"] if l not in applied.get("global", [])],
                                            desired["global"])
-        cmds += multicast.igmp_undo(applied.get("global", []), desired["global"])
-        cmds += [f"no {l}" for l in sorted(old_vlans - new_vlans)]
+        if "mrouter" in desired:   # IGMP snooping withheld: the switch's IGMP lines stay
+            cmds += multicast.igmp_undo(applied.get("global", []), desired["global"])
+        # Not the VLAN of an SVI that stays (the agent's own while routing is withheld: removed_svis() leaves it).
+        stays = {b[4:] for b in applied if cisco_l3.SVI_RE.match(b) and (b in desired or "routing" not in desired)}
+        cmds += [f"no {l}" for l in sorted(old_vlans - new_vlans) if l.split()[1] not in stays]
     for key, lines in desired.items():
         if key.startswith("@") and lines != applied.get(key):
             cmds += dot1x.block_commands(lines, applied.get(key)) if key == dot1x.BLOCK else lines
@@ -414,7 +424,12 @@ class CiscoBackend(Backend):
         "l3-routing", "acl-ip"})
     # Features an operator may withhold (FAKE_FEATURES_OFF): render() then skips their translators, so the switch's
     # own setting for them is left alone (docs/cisco.md, "Withheld features").
-    optional = frozenset({"lldp-med", "egress-rate-limit", "loop-protection", "dot1x", "l3-routing", "acl-ip"})
+    optional = frozenset({"lldp-med", "egress-rate-limit", "loop-protection", "dot1x", "l3-routing", "acl-ip",
+                          "igmp-snooping", "igmp-snooping-advanced"})
+    # The record keys of each optional feature's blocks: kept as they were while the feature is withheld, so the
+    # agent still knows what it made when the feature is claimed again (_write_record).
+    RECORD_KEYS = {"dot1x": (dot1x.BLOCK,), "egress-rate-limit": ("@egress",), "acl-ip": ("acl",),
+                   "l3-routing": ("routing", "dhcp-pools", "isolation"), "igmp-snooping": ("mrouter",)}
 
     def __init__(self, state_dir, mac=None):
         self.host = os.environ["CISCO_HOST"]
@@ -427,6 +442,13 @@ class CiscoBackend(Backend):
             log.info("CISCO_UPLINK=%d is not a port in CISCO_PORTS (1-%d); ignored: no uplink is fixed and DHCP "
                      "snooping stays off", self.uplink, len(self.ports))
             self.uplink = None
+        if self.uplink is None:
+            # Any port could be the way up, and 802.1X on it would cut off every port behind it: not offered.
+            self.features = self.features - {"dot1x"}
+            log.info("802.1X not claimed: no uplink set (CISCO_UPLINK)")
+        # How the agent reaches the switch, and the SVIs and `ip routing` it did not make: read from the running
+        # config (cisco_mgmt.py) before the first render and with every later read. None until read.
+        self.mgmt, self._hand, self._rendered_mgmt = None, (frozenset(), False), None
         # A channel takes at least two ports; one SPAN session is all the agent was proven with.
         # Layer 3 as a USW Pro Aggregation claims it (64 routed networks, 256 routes): far inside a 3850's limits.
         self.limits = {"max_aggregate_sessions": min(len(self.ports) // 2, lagmirror.MAX_CHANNEL),
@@ -495,15 +517,17 @@ class CiscoBackend(Backend):
                 log.info("restconf read failed (%s); reporting the last port table", exc)
                 self.table_stale = True   # rates.py repeats the last rates instead of reading this as idle
             else:
-                # The last table may be hours old: links and clients as they were, so its traffic is not repeated.
+                # The last table may be hours old: the agent stops informing (offline()), so the controller shows
+                # the switch disconnected instead of its ports and clients as they once were.
                 if self.table_stale:
-                    log.info("WARNING: restconf reads of %s have failed for %d s (%s): port states and clients are "
-                             "as last read, rates read as idle until a read works (a refused TLS pin needs "
+                    log.info("WARNING: restconf reads of %s have failed for %d s (%s): not informing until a read "
+                             "works, so the controller shows the switch disconnected (a refused TLS pin needs "
                              "CISCO_REPIN=1)", self.host, int(now - self._stale_since), exc)
                 self.table_stale = False
             return self._rows or []
         if self._stale_since:
-            log.info("restconf reads of %s work again after %d s", self.host, int(time.time() - self._stale_since))
+            log.info("restconf reads of %s work again after %d s%s", self.host, int(time.time() - self._stale_since),
+                     "; informing again" if time.time() - self._stale_since >= STALE_MAX else "")
         self._stale_since, self.table_stale = 0, False
         macs = self._macs()
         stp = self._stp_ports()
@@ -559,6 +583,17 @@ class CiscoBackend(Backend):
             lagmirror.annotate(rows, {g: v["members"] for g, v in groups.items()}, groups)
         self._rows = rows
         return rows
+
+    def offline(self):
+        return bool(self._stale_since) and time.time() - self._stale_since >= STALE_MAX
+
+    def problem(self):
+        refused = self.pins.refused()
+        if refused:
+            return f"pin REFUSED: {', '.join(refused)} (docs/cisco.md, \"Identity pinning\")"
+        if self.offline():
+            return f"{self.host} unreachable for {int(time.time() - self._stale_since)} s: not informing"
+        return None
 
     def _stp_ports(self):
         """The once-a-minute read: per-port spanning-tree state (the oper model if the switch fills it in, else
@@ -703,6 +738,10 @@ class CiscoBackend(Backend):
             return {}
 
     def _render(self, system_cfg):
+        mgmt = self._rendered_mgmt = self.mgmt
+        # Not read yet: no routing (as if withheld: nothing written or removed), the ACL keeps CISCO_HOST open.
+        features = self.features if mgmt is not None else self.features - {"l3-routing"}
+        keep_open = mgmt.keep_open if mgmt is not None else tuple(sorted(cisco_mgmt.addresses(self.host)))
         blocked = self.blocklist.macs if self.blocklist.known else None
         own = frozenset()
         if blocked:
@@ -712,7 +751,7 @@ class CiscoBackend(Backend):
                          "are on the switch until they can")
                 blocked, own = None, frozenset()
         return render(parse_cfg(system_cfg), self.ports, self.stp_mode, self.uplink, self.softmax, blocked, own,
-                      self.radius, self.features)
+                      self.radius, features, keep_open, *self._hand)
 
     def _own_macs(self):
         """The MAC addresses of the switch's own interfaces (ports, VLAN interfaces, management), as IOS writes them;
@@ -745,10 +784,16 @@ class CiscoBackend(Backend):
         """Push what the switch's running config lacks of the controller's config. Returns what _send returns,
         True when nothing was sent, or None when the switch could not be read (nothing was sent)."""
         self._cfg = self.cmd.last_cfg = system_cfg
+        live = None
+        if self.mgmt is None:   # how the switch is managed decides what may be written (cisco_mgmt.py): read first
+            try:
+                live = self._read_running()
+            except (session.SessionError, OSError, asyncssh.Error) as exc:
+                log.info("translator: cannot read the running config of %s (%s)", self.host, exc)
         desired, notes = self._render(system_cfg)
         for n in notes:
             log.info("translator: %s", n)
-        return self._reconcile(desired)
+        return self._reconcile(desired, live)
 
     def _read_running(self):
         """(show running-config, show vlan brief): in VTP server mode VLANs are not in the running config. The
@@ -756,7 +801,23 @@ class CiscoBackend(Backend):
         the built-in copper ports of a 3850 run one without showing it."""
         running, vlans, keepalive = asyncio.run(self._show(["show running-config", "show vlan brief",
                                                             edgeport.KEEPALIVE_SHOW]))
+        self._observe(running)
         return edgeport.annotate_running(running, keepalive), vlans
+
+    def _observe(self, running):
+        """How the switch is managed and what of its layer 3 the agent did not make, from a running config read
+        (cisco_mgmt.py). A switch not managed out of band is not offered routing: `ip routing` would make IOS ignore
+        the `ip default-gateway` the agent may depend on."""
+        mgmt = cisco_mgmt.find(running, self.host)
+        if mgmt != self.mgmt:
+            log.info("management: %s", mgmt.describe(self.host))
+            if not mgmt.routing_ok and "l3-routing" in self.features:
+                self.features = self.features - {"l3-routing"}
+                log.info("WARNING: layer 3 routing no longer claimed: %s, and `ip routing` would make IOS ignore "
+                         "its `ip default-gateway`; manage it through its management port and restart the agent to route on it "
+                         "(docs/cisco.md, \"Management\")", self.host)
+            self.mgmt = mgmt
+        self._hand = cisco_mgmt.hand_made(running, self._applied())
 
     def _reconcile(self, desired, live=None, record=None):
         """Compare `desired` with the running config (`live`, as (running, vlans), or read now) and push the
@@ -767,6 +828,8 @@ class CiscoBackend(Backend):
         except (session.SessionError, OSError, asyncssh.Error) as exc:
             running = vlans = None
             log.info("translator: cannot read the running config of %s (%s)", self.host, exc)
+        if running is not None and self._rendered_mgmt is None and self._cfg:
+            desired = self._render(self._cfg)[0]   # rendered before the switch could be read: now it is known
         if self.first.held:
             return self._held(desired, running, vlans)
         if record is None:
@@ -851,11 +914,32 @@ class CiscoBackend(Backend):
         return lifecycle.HELD
 
     def _write_record(self, record):
+        record = self._keep_withheld(record, self._applied())
         tmp = self.applied_file + ".tmp"   # a stop mid-write keeps the previous record
         with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
             json.dump(record, fh, indent=1)
         os.replace(tmp, self.applied_file)
         self._lags = lagmirror.members_from_record(record, self.ports)
+
+    def _keep_withheld(self, record, old):
+        """The new record, with the old record's blocks of each feature not claimed now (withheld, or routing on a
+        switch not managed out of band): render() left them out, the switch still runs them, and the agent must
+        still know they are its own when the feature is claimed again. A kept SVI keeps its `vlan N` line."""
+        record = dict(record)
+        for feature, keys in self.RECORD_KEYS.items():
+            if feature in self.features:
+                continue
+            for k in keys:
+                if k in old and k not in record:
+                    record[k] = old[k]
+            if feature == "l3-routing":
+                for k in old:
+                    if cisco_l3.SVI_RE.match(k) and k not in record:
+                        record[k] = old[k]
+                        line = f"vlan {k[4:]}"
+                        if line in old.get("global", []) and line not in record.get("global", []):
+                            record["global"] = list(record.get("global", [])) + [line]
+        return record
 
     def adopted(self):
         """The agent was just adopted (fakeswitch.py): hold the controller's first config (seed.py). The config
@@ -909,8 +993,8 @@ class CiscoBackend(Backend):
         self._verify_t = time.time()
         if self.first.held:
             return
+        running, vlans = self._read_running()   # first: it may change how the config renders (cisco_mgmt.py)
         desired, _ = self._render(self._cfg)
-        running, vlans = self._read_running()
         found = drift.diff(desired, running, vlans)
         sections = drift.parse_running(running)[1]
         fresh, stuck = self.repairs.filter(desired, found)
@@ -938,7 +1022,9 @@ class CiscoBackend(Backend):
             self.repairs.pushed(desired, fresh)   # a broken session is tried again at the next check
 
     def _connect(self):
-        return self.pins.ssh(self.host, 22, username=self.user, password=self.password, client_keys=None)
+        # connect_timeout: an unreachable switch fails the read in seconds, not after the system's TCP timeout.
+        return self.pins.ssh(self.host, 22, username=self.user, password=self.password, client_keys=None,
+                             connect_timeout=self.ssh_timeout)
 
     async def _open(self, conn):
         proc = await conn.create_process(term_type="vt100", term_size=(511, 50))

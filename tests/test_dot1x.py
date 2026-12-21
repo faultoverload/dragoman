@@ -39,6 +39,7 @@ def cfg_text(extra=ON, more=""):
 
 
 def render(extra=ON, more="", **kw):
+    kw.setdefault("uplink", 12)   # without an uplink no port gets 802.1X (test_no_uplink_no_dot1x)
     return cisco.render(cisco.parse_cfg(cfg_text(extra, more)), PORTS, **kw)
 
 
@@ -115,6 +116,19 @@ class RenderTest(unittest.TestCase):
     def test_no_mab_format_without_a_mac_port(self):
         desired, _ = render(ON.replace("dot1x.mode=mac_based", "dot1x.mode=auto"))
         self.assertFalse([l for l in desired["@dot1x"] if l.startswith("mab")])
+
+    def test_no_uplink_no_dot1x(self):
+        # Without CISCO_UPLINK any port could be the way up (the reviewed failure: every port closed, the real
+        # uplink with them): no port gets 802.1X, and the backend does not claim it at all.
+        desired, notes = render(uplink=None)
+        self.assertFalse([l for k, v in desired.items() if drift.is_interface(k) for l in v
+                          if l.startswith(("authentication", "dot1x", "mab"))])
+        self.assertTrue(any("no uplink set (CISCO_UPLINK)" in n for n in notes))
+        env = {"CISCO_HOST": "192.0.2.1", "CISCO_USER": "u", "CISCO_PW": "p", "CISCO_PORTS": "Te2/0/1-12"}
+        with tempfile.TemporaryDirectory() as state, mock.patch.dict(os.environ, env):
+            self.assertNotIn("dot1x", cisco.CiscoBackend(state).features)
+            with mock.patch.dict(os.environ, {"CISCO_UPLINK": "12"}):
+                self.assertIn("dot1x", cisco.CiscoBackend(state).features)
 
     def test_ports_that_cannot_authenticate(self):
         more = ("switch.port.1.opmode=aggregate\nswitch.port.1.lag=1\nswitch.port.5.opmode=aggregate\n"
@@ -255,7 +269,7 @@ class SecretTest(unittest.TestCase):
 
     def test_a_dry_run_logs_no_secret(self):
         env = {"CISCO_HOST": "192.0.2.1", "CISCO_USER": "u", "CISCO_PW": "p", "CISCO_PORTS": "Te2/0/1-12",
-               "CISCO_APPLY": "0"}
+               "CISCO_APPLY": "0", "CISCO_UPLINK": "12"}
         with tempfile.TemporaryDirectory() as state, mock.patch.dict(os.environ, env):
             b = cisco.CiscoBackend(state)
             b.first.release()

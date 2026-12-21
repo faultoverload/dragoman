@@ -169,6 +169,16 @@ class Backend(abc.ABC):
     def adopted(self):
         """A new adoption: forget anything tied to the previous controller's config."""
 
+    def problem(self):
+        """Why the agent cannot do its job for this switch right now (unreachable, identity refused), or None. The
+        heartbeat carries it and the image's health check fails on it (healthcheck.py)."""
+        return None
+
+    def offline(self):
+        """True while the switch has been unreachable for so long that its last reading would be a lie: the agent
+        then stops informing, and the controller shows the device disconnected, as it would a real one."""
+        return False
+
     def adopt_guard(self, login, url=None):
         """Why an adoption must be refused, or None to allow it. `login` is "factory" or "site" (SSH set-adopt) or
         "inform" (a key in mgmt_cfg); `url` is the inform URL the adoption leaves the agent on."""
@@ -184,7 +194,11 @@ class Backend(abc.ABC):
         backend leaves the switch's own setting for them alone. Raises ValueError for a feature the backend does
         not claim or cannot leave alone (`optional`)."""
         names = set(names)
-        allowed = self.features if self.optional is None else self.features & self.optional
+        # What the backend honours, even a claim it already dropped because its settings rule it out.
+        claims = self.features | type(self).features
+        if "igmp-snooping" in names and "igmp-snooping-advanced" in claims:   # the advanced keys need the basic ones
+            names.add("igmp-snooping-advanced")
+        allowed = claims if self.optional is None else claims & self.optional
         bad = sorted(names - allowed)
         if bad:
             raise ValueError(f"FAKE_FEATURES_OFF: {', '.join(bad)} cannot be withheld by this backend; it can withhold "

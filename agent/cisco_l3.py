@@ -72,15 +72,18 @@ def _lease(seconds):
     return None if fields == [1] else "lease " + " ".join(map(str, fields))
 
 
-def render(l3, describe=lambda name: name):
+def render(l3, describe=lambda name: name, hand_svis=frozenset(), hand_routing=False):
     """({SVI block: lines}, {"routing": [...], "dhcp-pools": [...], "isolation": [...]}, extra VLAN ids, notes).
     `describe` turns a network name into an IOS description (or None). Nothing is rendered while routing is off:
-    `ip routing` and everything else the agent made is then removed through the applied record."""
+    `ip routing` and everything else the agent made is then removed through the applied record. `hand_svis` are
+    the VLANs whose SVI the switch has and the agent did not make (cisco_mgmt.hand_made): such a network is not
+    routed by the agent, so an operator's SVI (a management address) is never rewritten or later deleted.
+    `hand_routing`: the switch ran `ip routing` before the agent wanted it, so the agent never writes or removes it."""
     svis, notes, vlans = {}, [], set()
     blocks = {"routing": [], "dhcp-pools": [], "isolation": []}
     if not l3["enabled"]:
         return svis, blocks, vlans, notes
-    routing, pools, isolation = ["ip routing"], [], []
+    routing, pools, isolation = ([] if hand_routing else ["ip routing"]), [], []
     excluded = []
     by_id, routed = {}, []   # routing_interface id -> VLAN id; the networks a guest network is isolated from
     for n, i in sorted(l3["ifaces"].items()):
@@ -94,6 +97,11 @@ def render(l3, describe=lambda name: name):
             # VLAN 1's SVI is the switch's own in-band address (cisco/base-config.txt); 1002-1005 are IOS's.
             notes.append(f"routed network {i.get('name', n)!r}: VLAN {vid} cannot be routed by the agent; "
                          "not translated")
+            continue
+        if vid in hand_svis:
+            notes.append(f"routed network {i.get('name', n)!r}: the switch already has interface Vlan{vid}, which "
+                         "the agent did not make; left as it is and not routed by the agent (remove it by hand to "
+                         "let UniFi route this network)")
             continue
         by_id[i.get("id", str(n))] = vid
         vlans.add(vid)

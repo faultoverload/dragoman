@@ -20,8 +20,9 @@ AGENT = os.path.join(tests.util.ROOT, "agent")
 DOCS = os.path.join(tests.util.ROOT, "docs")
 # A variable name read from the environment: os.environ["X"], os.environ.get("X"), env.get("X"), env["X"].
 READ = re.compile(r"""\b(?:environ|env)(?:\.get\(|\[)\s*["']([A-Z][A-Z0-9_]+)["']""")
-CISCO = {"FAKE_BACKEND": "cisco", "CISCO_HOST": "192.0.2.10", "CISCO_USER": "admin", "CISCO_PW": "s3cret-value",
-         "CISCO_PORTS": "Gi1/0/1-24,Te1/1/3-4"}
+SIM = {"FAKE_MAC": "74:83:c2:00:00:31"}
+CISCO = dict(SIM, FAKE_BACKEND="cisco", CISCO_HOST="192.0.2.10", CISCO_USER="admin", CISCO_PW="s3cret-value",
+             CISCO_PORTS="Gi1/0/1-24,Te1/1/3-4", CISCO_UPLINK="25")
 
 
 def read_names():
@@ -90,8 +91,10 @@ class Validate(unittest.TestCase):
     def errors(self, env):
         return settings.validate(env)[0]
 
-    def test_empty_environment_runs_the_simulated_switch(self):
-        self.assertEqual(settings.validate({}), ([], []))
+    def test_the_simulated_switch_needs_only_its_mac(self):
+        self.assertEqual(settings.validate(SIM), ([], []))
+        # No default: two agents left on one would be one device to the controller.
+        self.assertEqual(settings.validate({}), (["FAKE_MAC: required with FAKE_BACKEND=sim"], []))
 
     def test_a_complete_catalyst_setup_passes(self):
         env = dict(CISCO, CISCO_APPLY="1", CISCO_UPLINK="26", CISCO_QOS_SOFTMAX="1200", CISCO_STP_MODE="mst",
@@ -100,7 +103,7 @@ class Validate(unittest.TestCase):
         self.assertEqual(settings.validate(env), ([], []))
 
     def test_catalyst_needs_its_login_and_port_map(self):
-        errs = self.errors({"FAKE_BACKEND": "cisco"})
+        errs = self.errors(dict(SIM, FAKE_BACKEND="cisco"))
         self.assertEqual(sorted(e.split(":")[0] for e in errs), ["CISCO_HOST", "CISCO_PORTS", "CISCO_PW", "CISCO_USER"])
 
     def test_flags_take_only_0_or_1(self):
@@ -117,14 +120,16 @@ class Validate(unittest.TestCase):
                      "HEARTBEAT_MAX_AGE='5': must be at least 30"):
             self.assertIn(name, errs)
         self.assertIn("FAKE_FEATURES='stp,routing': unknown features routing",
-                      self.errors({"FAKE_FEATURES": "stp,routing"})[0])
+                      self.errors(dict(SIM, FAKE_FEATURES="stp,routing"))[0])
+        self.assertEqual(self.errors(dict(SIM, FAKE_UPGRADE_SILENCE="7200")),
+                         ["FAKE_UPGRADE_SILENCE='7200': must be 0-3600"])
         self.assertEqual(self.errors(dict(CISCO, FIRST_PUSH="later")),
                          ["FIRST_PUSH='later': must be one of hold, apply"])
 
     def test_a_typo_is_an_error_with_a_hint(self):
-        self.assertEqual(self.errors({"CISCO_APLY": "1"}),
+        self.assertEqual(self.errors(dict(SIM, CISCO_APLY="1")),
                          ["CISCO_APLY: not a setting of this agent (did you mean CISCO_APPLY?)"])
-        self.assertEqual(self.errors({"FAKE_COLOUR": "red"}), ["FAKE_COLOUR: not a setting of this agent"])
+        self.assertEqual(self.errors(dict(SIM, FAKE_COLOUR="red")), ["FAKE_COLOUR: not a setting of this agent"])
 
     def test_secret_values_are_never_shown(self):
         errs = self.errors(dict(CISCO, CISCO_PW=" s3cret-value "))
@@ -132,12 +137,12 @@ class Validate(unittest.TestCase):
         self.assertNotIn("s3cret", "\n".join(errs))
 
     def test_empty_values(self):
-        self.assertEqual(self.errors({"FAKE_SSH_PORT": ""}),
+        self.assertEqual(self.errors(dict(SIM, FAKE_SSH_PORT="")),
                          ["FAKE_SSH_PORT: set but empty; remove it to use the default (22)"])
-        self.assertEqual(self.errors({"FAKE_IP": "", "FAKE_FEATURES": ""}), [])
+        self.assertEqual(self.errors(dict(SIM, FAKE_IP="", FAKE_FEATURES="")), [])
 
     def test_other_backend_settings_only_warn(self):
-        errs, warns = settings.validate({"CISCO_APPLY": "1"})
+        errs, warns = settings.validate(dict(SIM, CISCO_APPLY="1"))
         self.assertEqual((errs, warns), ([], ["CISCO_APPLY: ignored with FAKE_BACKEND=sim"]))
 
     def test_port_map_uplink_and_softmax_use_the_backend_parsers(self):
@@ -149,6 +154,11 @@ class Validate(unittest.TestCase):
         self.assertEqual(self.errors(dict(CISCO, CISCO_QOS_SOFTMAX="max")),
                          ["CISCO_QOS_SOFTMAX='max': must be 100-1200 or default"])
         self.assertEqual(self.errors(dict(CISCO, CISCO_QOS_SOFTMAX="default", CISCO_UPLINK="0")), [])
+        # Without an uplink 802.1X is not claimed (it would close whichever port is the way up): said at start.
+        self.assertEqual(settings.validate(dict(CISCO, CISCO_UPLINK="0"))[1],
+                         ["CISCO_UPLINK unset: 802.1X is not claimed (any port could be the uplink, which it must "
+                          "never close)"])
+        self.assertEqual(settings.validate(dict(CISCO, CISCO_UPLINK="0", FAKE_FEATURES_OFF="dot1x"))[1], [])
 
     def test_controller_access_is_checked_whole(self):
         self.assertEqual(self.errors(dict(CISCO, CONTROLLER_URL="https://192.0.2.1", CONTROLLER_USER="admin")),
@@ -163,7 +173,7 @@ class CheckOrExit(unittest.TestCase):
     def test_exits_78_and_names_every_problem(self):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(SystemExit) as cm:
-            settings.check_or_exit({"STATE_DIR": tmp, "FAKE_CONSOLE": "yes", "CISCO_SAVE": "1"}, out=out)
+            settings.check_or_exit(dict(SIM, STATE_DIR=tmp, FAKE_CONSOLE="yes", CISCO_SAVE="1"), out=out)
         self.assertEqual(cm.exception.code, 78)
         self.assertEqual(out.getvalue().splitlines(), [
             "settings: warning: CISCO_SAVE: ignored with FAKE_BACKEND=sim",
@@ -173,7 +183,7 @@ class CheckOrExit(unittest.TestCase):
     def test_passes_quietly_with_a_writable_state_dir(self):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
-            settings.check_or_exit({"STATE_DIR": os.path.join(tmp, "new")}, out=out)
+            settings.check_or_exit(dict(SIM, STATE_DIR=os.path.join(tmp, "new")), out=out)
             self.assertEqual(os.listdir(os.path.join(tmp, "new")), [])
         self.assertEqual(out.getvalue(), "")
 
@@ -224,6 +234,14 @@ class Heartbeat(unittest.TestCase):
         code, line = self.check()
         self.assertEqual(code, 0)
         self.assertRegex(line, r"^loop \d+ s ago, last inform no answer, last answered never$")
+
+    def test_a_problem_with_the_switch_is_unhealthy(self):
+        # The loop runs, the controller answers, but the switch behind the agent is out of reach or refused.
+        with mock.patch.object(fakeswitch, "STATE_DIR", self.tmp.name):
+            fakeswitch.beat("not informing: switch unreachable", None, "192.0.2.1 unreachable for 700 s")
+        code, line = self.check()
+        self.assertEqual(code, 1)
+        self.assertIn("PROBLEM: 192.0.2.1 unreachable for 700 s", line)
 
     def test_stale_or_missing_heartbeat_is_unhealthy(self):
         self.assertEqual(self.check()[0], 1)

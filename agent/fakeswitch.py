@@ -40,7 +40,7 @@ import oneoff
 import rates
 import sshd
 from devauth import DeviceAuth
-from redact import redact
+from redact import redact, redact_text
 
 INFORM_URL = os.environ.get("INFORM_URL", "http://controller:8080/inform")
 STATE_DIR = os.environ.get("STATE_DIR", "/state")
@@ -76,6 +76,9 @@ SIM_FEATURES = [f for f in os.environ.get("FAKE_FEATURES", ",".join(
 FLAGS = inform.ENCRYPTED | inform.GCM | inform.ZLIB
 # A run of empty-body HTTP 400s on the adopted key means the controller forgot the device (lifecycle.py).
 FORGET_ON_REJECT = os.environ.get("FAKE_FORGET_ON_REJECT", "1") == "1"
+CFG_HISTORY = int(os.environ.get("FAKE_CFG_HISTORY", "0"))   # past config texts kept under cfg/, secrets redacted
+MESSAGE_LOG_MAX = 4 << 20   # bytes: a fuller messages.jsonl becomes messages.jsonl.1, replacing the older one
+BEAT_EVERY = 30             # seconds between heartbeats while the loop waits (an accepted upgrade's silence)
 
 log = logging.getLogger("fakeswitch")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
@@ -372,17 +375,65 @@ def take_mgmt(mgmt, state, backend):
 
 
 def record(reply, state):
-    """Keep every non-noop reply for study: messages.jsonl (secrets redacted), and each system_cfg in full
-    under cfg/ (mode 0600; it holds the device login hash) so successive versions can be diffed."""
+    """Keep every non-noop reply for reading: messages.jsonl (secrets redacted), and with FAKE_CFG_HISTORY=N the
+    last N system_cfg texts under cfg/ (secrets redacted too) so successive versions can be compared. Only the
+    current config, system_cfg.txt, is kept whole: the agent applies it again at start."""
     entry = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "cfgversion_before": state["cfgversion"],
              "reply": redact({k: v for k, v in reply.items() if k != "system_cfg"})}
-    if "system_cfg" in reply:
+    if "system_cfg" in reply and CFG_HISTORY:
         os.makedirs(os.path.join(STATE_DIR, "cfg"), mode=0o700, exist_ok=True)
         name = time.strftime("%Y%m%d-%H%M%S") + ".txt"
-        save_text(os.path.join("cfg", name), reply["system_cfg"])
+        save_text(os.path.join("cfg", name), redact_text(reply["system_cfg"]))
         entry["system_cfg_saved"] = name
-    with open(os.path.join(STATE_DIR, "messages.jsonl"), "a") as fh:
+        prune_history(CFG_HISTORY)
+    log_message(entry)
+
+
+def log_message(entry):
+    """One line in messages.jsonl (mode 0600). A file over MESSAGE_LOG_MAX moves to messages.jsonl.1 first, so the
+    log never holds more than twice that."""
+    path = os.path.join(STATE_DIR, "messages.jsonl")
+    try:
+        if os.path.getsize(path) >= MESSAGE_LOG_MAX:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as fh:
         fh.write(json.dumps(entry) + "\n")
+
+
+def prune_history(keep):
+    """Delete all but the newest `keep` config copies in cfg/ (and the folder when none is left); returns how many
+    went. Copies an older agent kept whole are redacted in place."""
+    folder = os.path.join(STATE_DIR, "cfg")
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.endswith(".txt"))
+    except FileNotFoundError:
+        return 0
+    gone = names[:max(0, len(names) - keep)]
+    for n in gone:
+        os.remove(os.path.join(folder, n))
+    for n in names[len(gone):]:
+        with open(os.path.join(folder, n)) as fh:
+            text = fh.read()
+        if redact_text(text) != text:
+            save_text(os.path.join("cfg", n), redact_text(text))
+    if keep == 0 and not os.listdir(folder):
+        os.rmdir(folder)
+    return len(gone)
+
+
+def tidy_state():
+    """At start: the config copies beyond FAKE_CFG_HISTORY go (they hold old RADIUS secrets and login hashes), and
+    the message log is made private."""
+    gone = prune_history(CFG_HISTORY)
+    if gone:
+        log.info("removed %d old config copies from %s/cfg (FAKE_CFG_HISTORY=%d)", gone, STATE_DIR, CFG_HISTORY)
+    for name in ("messages.jsonl", "messages.jsonl.1"):
+        try:
+            os.chmod(os.path.join(STATE_DIR, name), 0o600)
+        except FileNotFoundError:
+            pass
 
 
 def answered(status, body_len, sent_key, state, backend):
@@ -487,16 +538,27 @@ def handle(reply, state, backend):
     return 10
 
 
-def beat(outcome, last_ok):
-    """The heartbeat file the image's health check reads (healthcheck.py): written once per inform cycle, whatever
-    the controller answered, so its age says whether the loop runs. The text says how the last inform went."""
+def beat(outcome, last_ok, problem=None):
+    """The heartbeat file the image's health check reads (healthcheck.py): written once per inform cycle and every
+    BEAT_EVERY seconds of a longer wait, whatever the controller answered, so its age says whether the loop runs.
+    The text says how the last inform went; `problem` (Backend.problem()) why the switch behind it is not served."""
     path = os.path.join(STATE_DIR, "heartbeat")
     try:
         with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
-            json.dump({"time": int(time.time()), "inform": outcome, "last_answered": last_ok}, fh)
+            json.dump({"time": int(time.time()), "inform": outcome, "last_answered": last_ok, "problem": problem}, fh)
         os.replace(path + ".tmp", path)
     except OSError as exc:
         log.info("heartbeat not written: %s", exc)
+
+
+def pause(seconds, wake, heartbeat):
+    """Wait `seconds`, or until `wake` is set (an adoption), calling heartbeat() every BEAT_EVERY seconds."""
+    while seconds > BEAT_EVERY:
+        if wake.wait(BEAT_EVERY):
+            return
+        heartbeat()
+        seconds -= BEAT_EVERY
+    wake.wait(seconds)
 
 
 def console(backend):
@@ -540,6 +602,7 @@ def main():
         log.info("adoption over SSH: inform url set, new key %s", "received" if key else "not sent")
         adopt_now.set()
 
+    tidy_state()
     LEARN.load(os.path.join(STATE_DIR, "mac-learned.json"))
     saved = os.path.join(STATE_DIR, "system_cfg.txt")
     if state["adopted"] and os.path.exists(saved):
@@ -565,10 +628,18 @@ def main():
     log.info("fake %s %s at %s, adopted=%s", MODEL, MAC, INFORM_URL, state["adopted"])
     wait, outcome, last_ok = 1, "starting", None
     while True:
-        beat(outcome, last_ok)
-        adopt_now.wait(wait)   # an adoption cuts the wait short, as a real device informs at once
+        beat(outcome, last_ok, ports.problem())
+        # An adoption cuts the wait short, as a real device informs at once.
+        pause(wait, adopt_now, lambda: beat(outcome, last_ok, ports.problem()))
         adopt_now.clear()
         ports.tick()
+        if ports.offline():
+            ports.table()   # a read: if it works, the switch is back and this inform goes out
+            if ports.offline():
+                # The switch has been unreachable too long to report its last reading as current: no inform, so
+                # the controller shows the device disconnected, as it would a real switch that went away.
+                wait, outcome = 15, "not informing: switch unreachable"
+                continue
         try:
             ip = local_ip()
             # Only the state copy needs the lock: building the payload reads the switch (seconds, at worst a

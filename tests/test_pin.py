@@ -35,6 +35,18 @@ class _Recording(asyncssh.SSHServer):
         return True
 
 
+class RefusedTest(unittest.TestCase):
+    def test_a_refusal_is_reported_until_the_pinned_identity_returns(self):
+        with tempfile.TemporaryDirectory() as d:
+            pins = pin.Pins(d, repin=False)
+            pins.check("tls x:443", "aa", "aa")
+            with self.assertRaises(pin.PinMismatch), self.assertLogs("fakeswitch.pin", "ERROR"):
+                pins.check("tls x:443", "bb", "bb")
+            self.assertEqual(pins.refused(), ["tls x:443"])   # the health check fails on it
+            pins.check("tls x:443", "aa", "aa")
+            self.assertEqual(pins.refused(), [])
+
+
 class SSHPinTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

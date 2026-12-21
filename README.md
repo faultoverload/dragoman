@@ -54,7 +54,9 @@ One container per switch, next to (or with a route to) the controller, from the 
 (`docker build -t unifi-switch-bridge agent/`, or the one CI publishes for a version tag). All settings are
 environment variables; `docs/deploy.md` has the table of every one, a compose example (`examples/`), the networking
 (informs, the published adoption SSH port, `FAKE_IP`), secrets and the health check. The agent checks every setting
-before it starts and exits with code 78, one line per problem, on a wrong one.
+before it starts and exits with code 78, one line per problem, on a wrong one. Manage a Catalyst through its
+management port (out of band): on a switch managed in band the agent does not route, so nothing it writes can cut
+off its own access (`docs/cisco.md`, "Management").
 
 Changing `FAKE_MAC` makes a new device: the controller must adopt it again and starts it from default port
 settings. The agent holds that first config until it matches the switch, and with `CONTROLLER_URL` set it writes
