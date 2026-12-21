@@ -84,6 +84,19 @@ def fit(line):
     return out
 
 
+# IOS shows at most this many characters of the hostname in a configuration-mode prompt (proven on 16.12: hostname
+# "labswitch-access-0001xyz" gives "labswitch-access-000(config)#"); the exec prompt shows it whole.
+PROMPT_HOST_MAX = 20
+
+
+def same_host(seen, host):
+    """True when a prompt's hostname `seen` is `host`, allowing for IOS's cut in configuration mode."""
+    if not seen or not host:
+        return False
+    short, long_ = sorted((seen, host), key=len)
+    return seen == host or (len(short) == PROMPT_HOST_MAX and long_.startswith(short))
+
+
 class SessionError(Exception):
     def __init__(self, msg, tail=""):
         super().__init__(msg)
@@ -157,8 +170,11 @@ class Session:
             if pos >= 0:
                 after = self.buf[pos + len(tail):]
                 m = PROMPT_RE.search(after)
-                if m and "\n" in after and m.group(1) in (self.host, new_host):
-                    self.host = m.group(1)
+                if m and "\n" in after and (same_host(m.group(1), self.host) or same_host(m.group(1), new_host)):
+                    if same_host(m.group(1), new_host):
+                        self.host = new_host
+                    elif len(m.group(1)) > len(self.host):
+                        self.host = m.group(1)   # learned from a cut prompt; the exec prompt has it whole
                     self.raw = self.buf = ""
                     return Result(cmd, after[:m.start()].strip("\n"), m.group(2))
             await self._more(timeout)

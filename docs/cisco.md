@@ -299,6 +299,10 @@ error with the next command. Behaviour proven on the 3850-12XS (16.12.07):
   counts as failed.
 - `interface TenGigabitEthernet2/0/13` (no such port) leaves the prompt at `(config)`; the block's lines would
   then run as global commands, so they are not sent. The same applies to any line that should open a sub-mode.
+- In configuration mode IOS shows only the first 20 characters of the hostname (`a-hostname-of-twenty(config)#`
+  for a longer name; the exec prompt shows it whole). The session takes a 20-character prompt name as the hostname
+  it starts with; before this, a UniFi name longer than 20 characters stalled every push at its `hostname` line
+  (found on a 3850-24T).
 - A prompt that leaves configuration mode, no answer within 15 s, or a closed session stops the push. Nothing is
   recorded and the next config or drift check sends it again.
 

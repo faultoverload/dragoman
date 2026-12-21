@@ -177,6 +177,32 @@ class FalseDriftTest(unittest.TestCase):
                          ["missing: ip dhcp snooping information option"])
 
 
+class LongHostnameTest(unittest.TestCase):
+    """IOS shows only 20 characters of the hostname in a configuration prompt (found on the live 3850-24T, whose
+    UniFi name became the 24-character hostname: the push stopped at the hostname line)."""
+
+    def test_rename_to_a_long_hostname_mid_push(self):
+        from tests.test_drift import run_push
+        fake = FakeIOS(chunk=4096)
+        res, failed = run_push(fake, ["hostname labswitch-access-0001xyz", "interface Te1/0/1", " description a",
+                                      " exit"])
+        self.assertEqual(failed, set())
+        self.assertIn("description a", fake.sent)
+
+    def test_session_on_a_switch_with_a_long_hostname(self):
+        from tests.test_drift import run_push
+        fake = FakeIOS(host="labswitch-access-0001xyz", chunk=4096)
+        res, failed = run_push(fake, ["interface Te1/0/1", " description a", " exit"])
+        self.assertEqual(failed, set())
+        self.assertEqual(res[1].mode, "config-if")
+
+    def test_same_host(self):
+        import cisco_session as session
+        self.assertTrue(session.same_host("labswitch-access-000", "labswitch-access-0001xyz"))
+        self.assertFalse(session.same_host("labswitch-acces", "labswitch-access-0001xyz"))
+        self.assertFalse(session.same_host("other", "switch-a"))
+
+
 class AdoptGuardSshTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

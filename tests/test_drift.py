@@ -37,7 +37,8 @@ class FakeIOS:
         self.stdin, self.stdout = self, self
 
     def prompt(self):
-        return f"{self.host}({self.mode})#" if self.mode else f"{self.host}#"
+        # IOS cuts the hostname to 20 characters in a configuration-mode prompt.
+        return f"{self.host[:20]}({self.mode})#" if self.mode else f"{self.host}#"
 
     # stdin
     def write(self, data):
