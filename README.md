@@ -2,9 +2,6 @@
 
 Manage the switches you already own from a UniFi Network controller, alongside your UniFi gear.
 
-A dragoman was the interpreter who stood between two courts that did not share a language. This one speaks UniFi
-to the controller and the switch's own language (IOS on a Catalyst) to the switch.
-
 An agent speaks UniFi's device protocol to the controller (inform, adoption, configuration) and drives the real
 switch behind it: it reports the switch's ports, counters, MAC table and LLDP neighbours, and turns the
 controller's configuration into the switch's own commands. The controller adopts it, shows it in its device list
