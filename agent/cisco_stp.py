@@ -6,9 +6,9 @@ Write: UniFi's switch.stp.* and per-port switch.port.N.stp.* lines become IOS sp
   * stp.edge: enabled -> portfast (portfast trunk on a trunk), disabled -> no portfast, auto -> portfast on access
     ports only. An access port that hears a BPDU drops its edge status at once, so auto is safe there; a trunk
     is likely another switch, so auto never makes a trunk an edge.
-  * stp.bpdu_guard -> bpduguard enable, with errdisable recovery so the port comes back by itself: the controller
-    offers its Re-enable (cmd port-recovery, cisco_cmd.py) only to a switch that claims loop protection, which
-    the agent does not (docs/cisco.md, "Alerts and aggregation state").
+  * stp.bpdu_guard -> bpduguard enable, with errdisable recovery so the port comes back by itself; the
+    controller's Re-enable (cmd port-recovery, cisco_cmd.py) brings it back at once (docs/cisco.md, "Alerts and
+    aggregation state").
   * stp.port_mode=disabled -> bpdufilter enable plus portfast: the port neither sends nor listens to BPDUs and
     forwards at once, which is what UniFi means by STP off on a port. A loop through it is never detected.
 

@@ -476,7 +476,7 @@ class BackendTest(unittest.TestCase):
         fake = FakeIOS(running=running_config(blocks), width=511)
         b = self.backend(fake)
         b._cfg = lab_cfg()
-        b._show = lambda cmds: asyncio.sleep(0, [running_config(blocks), VLANS])
+        b._show = lambda cmds: asyncio.sleep(0, [running_config(blocks), VLANS, ""])
         b.verify()
         pushed_ifs = [t for t in fake.typed if t.startswith("interface")]
         self.assertEqual(pushed_ifs, ["interface TenGigabitEthernet1/0/5"])
@@ -491,7 +491,7 @@ class BackendTest(unittest.TestCase):
         blocks["TenGigabitEthernet1/0/5"] = ["description by hand"] + TRUNK_SHOWN
         b = self.backend(FakeIOS(hang_on="no description"))
         b._cfg = lab_cfg()
-        b._show = lambda cmds: asyncio.sleep(0, [running_config(blocks), VLANS])
+        b._show = lambda cmds: asyncio.sleep(0, [running_config(blocks), VLANS, ""])
         b.ssh_timeout = 0.3
         b.verify()
         self.assertFalse(os.path.exists(b.applied_file))   # nothing recorded
@@ -505,7 +505,7 @@ class BackendTest(unittest.TestCase):
             fake = FakeIOS()
             b = self.backend(fake)
             b._cfg = lab_cfg()
-            b._show = lambda cmds: asyncio.sleep(0, [running_config({}), VLANS])
+            b._show = lambda cmds: asyncio.sleep(0, [running_config({}), VLANS, ""])
             with self.assertLogs("fakeswitch.cisco", "INFO") as logs:
                 logging.disable(logging.NOTSET)
                 b.verify()

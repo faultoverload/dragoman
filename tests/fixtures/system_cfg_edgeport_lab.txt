@@ -1,0 +1,53 @@
+# Edge-port lines from a UniFi Network 10.6.109 lab controller for a simulated switch claiming LLDP_MED,
+# EGRESS_RATE_LIMIT and KEEPALIVE_LOOP_PROTECTION (2026-12-21), ports 5-8 and the VLANs only, assembled from the
+# configs it sent as each setting was made (every line as sent). Port 5: voice VLAN 30
+# (Allow All tagging); port 6: LLDP-MED off; port 7: topology notification on and a 2.5 Gbit/s egress limit; port 8:
+# loop protection on, 5 Mbit/s egress limit. Every port of such a device carries lldpmed.* and keepalive.
+switch.vlan.1.id=1
+switch.vlan.1.mode=untagged
+switch.vlan.1.status=enabled
+switch.vlan.2.id=30
+switch.vlan.2.mode=tagged
+switch.vlan.2.status=enabled
+switch.port.5.name=Port 5
+switch.port.5.lldpmed.opmode=enabled
+switch.port.5.lldpmed.topology_notify=disabled
+switch.port.5.stp.port_mode=enabled
+switch.port.5.stp.edge=auto
+switch.port.5.stp.bpdu_guard=disabled
+switch.port.5.keepalive=disabled
+switch.port.5.opmode=switch
+switch.port.5.poe=auto
+switch.port.5.port-security=disabled
+switch.vlan.2.port.5.voice=enabled
+switch.port.6.name=Port 6
+switch.port.6.lldpmed.opmode=disabled
+switch.port.6.stp.port_mode=enabled
+switch.port.6.stp.edge=auto
+switch.port.6.stp.bpdu_guard=disabled
+switch.port.6.keepalive=disabled
+switch.port.6.opmode=switch
+switch.port.6.poe=auto
+switch.port.6.port-security=disabled
+switch.port.7.name=Port 7
+switch.port.7.lldpmed.opmode=enabled
+switch.port.7.lldpmed.topology_notify=enabled
+switch.port.7.stp.port_mode=enabled
+switch.port.7.stp.edge=auto
+switch.port.7.stp.bpdu_guard=disabled
+switch.port.7.keepalive=disabled
+switch.port.7.egress_rate_limit_kbps=2500000
+switch.port.7.opmode=switch
+switch.port.7.poe=auto
+switch.port.7.port-security=disabled
+switch.port.8.name=Port 8
+switch.port.8.lldpmed.opmode=enabled
+switch.port.8.lldpmed.topology_notify=disabled
+switch.port.8.stp.port_mode=enabled
+switch.port.8.stp.edge=auto
+switch.port.8.stp.bpdu_guard=disabled
+switch.port.8.keepalive=enabled
+switch.port.8.egress_rate_limit_kbps=5000
+switch.port.8.opmode=switch
+switch.port.8.poe=auto
+switch.port.8.port-security=disabled

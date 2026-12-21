@@ -180,6 +180,18 @@ Settings arrive as a whole new `system_cfg` in `setparam`. Lines that changed, p
 | Port BPDU guard | `switch.port.6.stp.bpdu_guard=enabled` (override `stp_bpdu_guard_enabled: true`) |
 | Port STP off | `switch.port.1.stp.port_mode=disabled`, and its `stp.edge` and `stp.bpdu_guard` lines disappear (override `stp_port_mode: false`) |
 | Jumbo frames (site setting) | `switch.jumboframes=enabled` |
+| Voice VLAN (override `voice_networkconf_id`) | `switch.vlan.<slot>.port.5.voice=enabled`, beside that VLAN tagged on the port; absent when off |
+| LLDP-MED off / topology notification on (`lldpmed_enabled`, `lldpmed_notify_enabled`) | `switch.port.6.lldpmed.opmode=disabled` (its `topology_notify` line disappears) / `switch.port.7.lldpmed.topology_notify=enabled`; default `opmode=enabled`, `topology_notify=disabled` |
+| Egress rate limit (`egress_rate_limit_kbps_enabled`, `egress_rate_limit_kbps`) | `switch.port.7.egress_rate_limit_kbps=100000` (kbit/s); absent when off |
+| Loop protection (`port_keepalive_enabled`) | `switch.port.8.keepalive=enabled`; default `disabled` |
+
+The last four (lab, 10.6.109, 2026-12-21, with a scratch simulated switch claiming `LLDP_MED`, `EGRESS_RATE_LIMIT`
+and `KEEPALIVE_LOOP_PROTECTION`): with those claims every port carries `lldpmed.opmode`, `lldpmed.topology_notify`
+and `keepalive`. The voice VLAN is sent without the LLDP-MED claim too (the simulated switch without it got the
+line), but to a device with the claim only while the port's LLDP-MED is on, and the API clears the voice network
+of a port whose tagged VLANs are blocked. Removing a voice network from an override (the key left out, or set to
+`""`) sent no new config at all until a force-provision. The API takes an egress limit of 64 to 9,999,999 kbit/s
+(`api.err.InvalidPayload` with the pattern otherwise).
 
 VLAN membership: each `switch.vlan.N` has a default `mode` for every port (VLAN 1 `untagged`, other networks
 `tagged`, i.e. "allow all"); `switch.vlan.N.port.P.mode` overrides it per port (`untagged`, `tagged`, `exclude`)
@@ -457,13 +469,14 @@ Checked on the lab controller (Network 10.6.109) with scratch agents (a simulate
 - A firmware update is still offered (`upgradable: true`) without `fw_caps` FWUPDATE.
 
 The Catalyst backend claims `fw_caps` 1025 (SSH with SHA-512 passwords: the site's device login, `devauth.py`),
-`feature_caps` 67642316 (STP, storm control, isolation, port security, LACP, jumbo frames, DHCP snooping, IGMP
-snooping and advanced IGMP snooping), `stp_caps` 3 (BPDU guard, auto edge), `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 (its
-`overheating` comes from the switch's sensors), one mirror session and channels up to half its mapped ports.
-Partly honoured, noted in `docs/cisco.md`: unknown-unicast storm control is logged, port security with no MAC
-leaves the port open, and advanced IGMP snooping's flood-unknown-multicast is logged. Not claimed and not
-honoured: L3 routing, 802.1X, LLDP-MED, egress rate limits, loop protection, FEC, flooding known multicast
-protocols, per-port STP cost, SNMP, syslog, the touch screen and power port. The
+`feature_caps` 68690940 (STP, storm control, isolation, port security, LACP, jumbo frames, DHCP snooping, IGMP
+snooping, advanced IGMP snooping, LLDP-MED, egress rate limit, keepalive loop protection), `stp_caps` 3 (BPDU guard,
+auto edge), `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 (its `overheating` comes from the switch's
+sensors), one mirror session and channels up to half its mapped ports. Partly honoured, noted in `docs/cisco.md`:
+unknown-unicast storm control is logged, port security with no MAC leaves the port open, advanced IGMP snooping's
+flood-unknown-multicast is logged, a voice VLAN is advertised only on a port that tags nothing else, and LLDP-MED
+topology notification (SNMP) is logged. Not claimed and not honoured: L3 routing, 802.1X, FEC, flooding known
+multicast protocols, per-port STP cost, SNMP, syslog, the touch screen and power port. The
 simulated switch claims the Catalyst's set without `overheating` (its temperature is made up), or `FAKE_FEATURES`
 (a comma list of `capabilities.FEATURES` names).
 
@@ -483,7 +496,8 @@ What the port table reports about trouble, and what the lab controller (10.6.109
   `custom_anomalies` 2048 and a HIGH `BPDU_GUARD_TRIGGERED` system-log alert ("UniFi disabled ... because it detected
   a network loop"), STALED once the port stopped reporting it.
 - Re-enable: the UI's action on those alerts is `cmd/devmgr port-recovery` with `port_idx`. The controller answers
-  `api.err.NotSupported` unless the device claims `KEEPALIVE_LOOP_PROTECTION` in `feature_caps`, and
+  `api.err.NotSupported` unless the device claims `KEEPALIVE_LOOP_PROTECTION` in `feature_caps` (the Catalyst
+  backend does since round 3), and
   `api.err.InvalidTargetPort` for a port without `error_disabled`; otherwise the device receives
   `{"cmd": "port-recovery", "port": N}`. Network 11.2.51 the same (NotSupported without the loop-protection claim;
   with it, the command reached the device on its next inform).

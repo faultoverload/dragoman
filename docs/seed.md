@@ -55,8 +55,7 @@ of ports changed by hand, and skipped seeding the device name because the old co
 
 With API access to the controller, the agent writes the switch's own settings for what differs into the device's
 record, so the controller's next config describes the switch as it is and passes the hold. Only ports with a
-blocking difference are written, each with every field below; other keys of an override (PoE, 802.1X, a voice
-network) are kept.
+blocking difference are written, each with every field below; other keys of an override (PoE, 802.1X) are kept.
 
 | Setting | Meaning |
 |---|---|
@@ -78,7 +77,8 @@ The agent reads only its own device record (`stat/device`; Network 11 has no GET
 networks (`rest/networkconf`), and writes only its own record (`PUT rest/device/<id>`, `port_overrides` sent whole
 because the controller replaces it whole). A device record holds the device's authkey: records are never logged.
 
-From the running config to the override (fields as a Network 10.6.109 controller takes them):
+From the running config to the override (fields as a Network 10.6.109 controller takes them; the edge-port fields
+were written and read back there on 2026-12-21 and are stored as sent):
 
 | Switch | Override |
 |---|---|
@@ -94,6 +94,10 @@ From the running config to the override (fields as a Network 10.6.109 controller
 | `storm-control broadcast/multicast level pps N` or `level P` | `stormctrl_type: rate` or `level`, `stormctrl_{bcast,mcast}_enabled`, `_rate` or `_level` |
 | `switchport port-security` with fixed MACs | `port_security_enabled: true`, `port_security_mac_address` |
 | `speed`, `duplex` | `autoneg: false`, `speed`, `full_duplex` |
+| `keepalive <n>` (written in for a port that runs one by default, docs/cisco.md "Edge ports") / none | `port_keepalive_enabled: true` / `false` |
+| `no lldp med-tlv-select ...` / none | `lldpmed_enabled: false` / `true` |
+| `service-policy output unifi-egress-port<N>` (the agent's shaper) | `egress_rate_limit_kbps_enabled: true`, `egress_rate_limit_kbps` from its `shape average`; none: `egress_rate_limit_kbps_enabled: false` |
+| access port with `switchport voice vlan V` | VLAN V tagged on the port and `voice_networkconf_id` its network; none: `voice_networkconf_id: ""` |
 | `hostname`, when the controller names no device (its config has no `resolv.host.1.name`) or another one | device `name` |
 | `spanning-tree vlan ... priority N` (MST: `mst 0 priority`) | device `stp_priority`; not seeded when VLANs run different priorities (UniFi has one per device, and a later push would set it on every VLAN) |
 
@@ -125,7 +129,12 @@ Not seeded, so the push stays held until the operator decides (the notes say why
 - multicast router ports (static `mrouter` lines) the switch has and the controller does not;
 - a trunk carrying only its native VLAN (UniFi makes that an access port, and the mode change bounces the port), a
   port in DTP mode (no `switchport mode`), port security without fixed MACs or with another violation mode,
-  unicast storm control, storm control mixing pps and percent, an EtherChannel (aggregation is not seeded).
+  unicast storm control, storm control mixing pps and percent, an EtherChannel (aggregation is not seeded);
+- a voice VLAN typed on a trunk (IOS takes it there but does not support it, and the agent writes none), and a voice
+  VLAN on a port with LLDP-MED off (the controller sends a port's voice VLAN only while its LLDP-MED is on).
+
+An output service policy other than the agent's shaper is noted and left alone: it is no difference, but an egress
+limit set on that port in UniFi cannot be attached until the operator removes it.
 
 Without `CONTROLLER_URL` the log names every difference and says to set those ports in the controller, or to set
 `FIRST_PUSH=apply`.

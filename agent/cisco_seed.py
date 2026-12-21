@@ -14,16 +14,19 @@ import re
 
 import cisco_drift as drift
 import cisco_multicast as multicast
+import cisco_edgeport as edgeport
 import seed
 
 RESERVED_VLANS = frozenset(range(1002, 1006))   # IOS's FDDI and Token Ring VLANs: listed, never carry traffic
-HARMLESS_MISSING = re.compile(r"lldp run|switchport nonegotiate|vlan \d+|errdisable recovery cause bpduguard")
+HARMLESS_MISSING = re.compile(r"lldp run|switchport nonegotiate|vlan \d+|errdisable recovery cause (bpduguard|loopback)"
+                              r"|no ip dhcp snooping information option")
 
 
 def harmless(d, switch_vlans):
     """True for a difference that a push may make on a switch carrying traffic: it adds LLDP, a VLAN,
-    `nonegotiate` (no DTP; every port gets an explicit mode) or the recovery of BPDU-guarded ports (it acts only on
-    a port that is already err-disabled), or narrows a trunk's allowed list by VLANs that do not exist on the
+    `nonegotiate` (no DTP; every port gets an explicit mode), the recovery of BPDU-guarded or loop-detected ports
+    (it acts only on a port that is already err-disabled), or turns off DHCP option 82 under snooping (a plain DHCP
+    server rejects requests that carry it), or narrows a trunk's allowed list by VLANs that do not exist on the
     switch, so nothing on that trunk loses its VLAN."""
     if d.kind in ("missing", "unwanted") and multicast.DROP_RE.fullmatch(d.line or ""):
         return True   # blocked clients: the site's list, not the defaults of a newly adopted device
@@ -52,8 +55,10 @@ STORM_RE = re.compile(r"storm-control (broadcast|multicast|unicast) level (pps )
 PORTFAST_RE = re.compile(r"spanning-tree portfast(?: edge)?( trunk)?")
 
 
-def port_state(lines):
-    """(seed.port_state, notes) for one interface as `show running-config` shows it (IOS leaves defaults out)."""
+def port_state(lines, rates=None):
+    """(seed.port_state, notes) for one interface as `show running-config` shows it (IOS leaves defaults out; the
+    keepalive a port runs by default is written in, cisco_edgeport.annotate_running). `rates` are the agent's
+    egress policies (cisco_edgeport.policies)."""
     notes = []
     mode, access, native, allowed = None, 1, 1, drift.ALL_VLANS
     desc, shut, speed, duplex = None, False, None, None
@@ -114,16 +119,27 @@ def port_state(lines):
             notes.append("sticky secure MACs cannot be expressed in UniFi")
         elif l.startswith("channel-group "):
             notes.append(f"in an EtherChannel ({l}); aggregation is not seeded")
+        elif l.startswith("service-policy output ") and not (rates and l.split()[2] in rates):
+            notes.append(f"{l}: a service policy UniFi has no setting for")
+    edge = edgeport.port_state(lines, rates)
+    voice = edge["voice"] or 0
     if mode == "trunk":
         tagged = seed.ALL if allowed == drift.ALL_VLANS else frozenset(allowed) - {native}
         if isinstance(allowed, frozenset) and native not in allowed:
             notes.append(f"trunk does not carry its native VLAN {native}; UniFi always does")
         elif not tagged:
             notes.append("trunk carrying only its native VLAN; UniFi makes that an access port")
+        if voice:
+            notes.append(f"voice VLAN {voice} on a trunk, where IOS does not support it; not seeded")
+            voice = 0
     else:
         if mode != "access":
             notes.append(f"no switchport mode (DTP {mode or 'dynamic'}); seeded as an access port in VLAN {access}")
         native, tagged = access, frozenset()
+        if voice == access:
+            voice = 0
+        if voice:   # UniFi's voice VLAN is a tagged VLAN of the port
+            tagged = frozenset({voice})
     if "unicast" in storm:
         notes.append("unicast storm control has no UniFi equivalent (UniFi's limits unknown unicast)")
     kinds = {t for t, _ in (storm[k] for k in ("broadcast", "multicast") if k in storm)}
@@ -141,11 +157,12 @@ def port_state(lines):
         notes.append("port security without fixed MACs cannot be expressed (UniFi reads an empty list as disabled)")
     if speed is not None and duplex not in ("full", "half"):
         notes.append(f"forced speed {speed} with duplex {duplex or 'auto'}; UniFi forces both")
-    edge = "enabled" if portfast == ("trunk" if mode == "trunk" else "access") else "disabled"
+    stp_edge = "enabled" if portfast == ("trunk" if mode == "trunk" else "access") else "disabled"
     return seed.port_state(
         enabled=not shut, name=desc, native=native, tagged=tagged, speed=speed, full_duplex=duplex != "half",
-        edge=edge, bpdu_guard=guard and not bpdufilter, stp=not bpdufilter, isolation=protected, storm=storm_state,
-        secure_macs=macs if portsec and macs else None), notes
+        edge=stp_edge, bpdu_guard=guard and not bpdufilter, stp=not bpdufilter, isolation=protected,
+        storm=storm_state, secure_macs=macs if portsec and macs else None, keepalive=edge["keepalive"],
+        lldpmed=edge["lldpmed"], egress_kbps=edge["egress_kbps"] or 0, voice=voice), notes
 
 
 def device_state(top, stp_mode):
@@ -177,9 +194,10 @@ def plan(found, running_text, port_names, stp_mode, named=True):
     ports, device, notes = {}, {}, []
     if not named and device_state(top, stp_mode)["name"]:
         device["name"] = device_state(top, stp_mode)["name"]
+    rates = edgeport.policies(sections)
     for idx, name in enumerate(port_names, start=1):
         if name in found:
-            state, n = port_state(sections.get(f"interface {name}", []))
+            state, n = port_state(sections.get(f"interface {name}", []), rates)
             ports[idx] = state
             notes += [f"port {idx} ({name}): {x}" for x in n]
     live = device_state(top, stp_mode)

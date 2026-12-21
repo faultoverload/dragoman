@@ -72,13 +72,12 @@ class CapabilitiesTest(unittest.TestCase):
 
     def test_unknown_feature_is_refused(self):
         with self.assertRaises(ValueError):
-            caps.bits({"loop-protection"})
+            caps.bits({"dot1x"})
 
     def test_never_the_debug_terminal_or_firmware_updates(self):
         everything = caps.inform_fields(set(caps.FEATURES))
         self.assertFalse(everything["fw_caps"] & (caps.FW_UTERM | caps.FW_FWUPDATE | caps.FW_HTTPS_UPGRADE))
-        self.assertFalse(everything["switch_caps"]["feature_caps"] & (
-            caps.SW_DOT1X | caps.SW_L3_ROUTING | caps.SW_KEEPALIVE_LOOP_PROTECTION | caps.SW_LLDP_MED))
+        self.assertFalse(everything["switch_caps"]["feature_caps"] & (caps.SW_DOT1X | caps.SW_L3_ROUTING))
         self.assertEqual(everything["hw_caps"], 0)
 
     def test_catalyst_claims(self):
@@ -90,7 +89,8 @@ class CapabilitiesTest(unittest.TestCase):
         # IGMP_SNOOPING_ADVANCED added: feature_caps 67642316, as it stored for the multicast scratch agent.
         self.assertEqual(f["fw_caps"], 1025)
         self.assertEqual(f["sys_error_caps"], 2)
-        self.assertEqual(f["switch_caps"], {"feature_caps": 67642316, "feature_caps2": 0, "stp_caps": 3,
+        # Since round 3 also LLDP-MED, egress rate limit and loop protection (docs/cisco.md, "Edge ports").
+        self.assertEqual(f["switch_caps"], {"feature_caps": 68690940, "feature_caps2": 0, "stp_caps": 3,
                                             "storm_control_caps": 1, "vlan_caps": 6, "igmp_snoop_caps": 0,
                                             "max_aggregate_sessions": 6, "max_mirror_sessions": 1,
                                             "max_vlan_count": 1000})
@@ -98,7 +98,7 @@ class CapabilitiesTest(unittest.TestCase):
 
     def test_simulated_switch_claims_what_the_catalyst_does_without_sensors(self):
         sim = fakeswitch.caps_fields(fakeswitch.Ports())
-        self.assertEqual(sim["switch_caps"]["feature_caps"], 67642316)
+        self.assertEqual(sim["switch_caps"]["feature_caps"], 68690940)
         self.assertEqual(sim["sys_error_caps"], 0)
         self.assertEqual(caps.names("stp_caps", sim["switch_caps"]["stp_caps"]), ["stp-auto-edge", "stp-bpdu-guard"])
 

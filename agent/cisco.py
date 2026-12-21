@@ -38,6 +38,7 @@ import cisco_lagmirror as lagmirror
 import cisco_site
 import cisco_multicast as multicast
 import blocklist
+import cisco_edgeport as edgeport
 import cisco_telemetry
 import cisco_cmd
 import pin
@@ -52,7 +53,8 @@ GE_CAPS, SFP_CAPS = 1048623, 1048928   # what a real US24PRO reports for a gigab
 def ios_error(line):
     """An output line that means IOS refused a command; known harmless notices are not errors."""
     line = line.strip()
-    return (session.is_error(line) or bool(policy.ERROR_RE.match(line))) and not cisco_stp.BENIGN.match(line)
+    return (session.is_error(line) or bool(policy.ERROR_RE.match(line) or edgeport.ERROR_RE.match(line))) \
+        and not cisco_stp.BENIGN.match(line)
 
 
 def expand_ports(spec):
@@ -89,6 +91,7 @@ def parse_cfg(text):
         m = re.fullmatch(r"switch\.vlan\.(\d+)\.port\.(\d+)\.mode", k)
         if m:
             ports.setdefault(int(m.group(2)), {}).setdefault("vlan_modes", {})[int(m.group(1))] = v
+    edgeport.parse_voice(kv, vlans, ports)
     return {"vlans": vlans, "ports": ports, "site": cisco_site.parse(kv, vlans),
             "multicast": multicast.parse(kv, vlans),
             "stp_status": kv.get("switch.stp.status"), "stp_version": kv.get("switch.stp.version"),
@@ -176,7 +179,7 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
         lag = member_of[uplink]
         trusted = {port_names[i - 1] for i, l in member_of.items() if l == lag} | {lagmirror.channel_block(lag)}
     site_g, late, site_if, site_notes = cisco_site.site_lines(cfg, ifnames, uplink, trusted)
-    g += site_g
+    g += site_g + edgeport.global_lines(cfg, len(port_names))
     notes += site_notes
     mc_g, out["mrouter"] = multicast.render(cfg, port_names, member_of, masters, notes)
     g += mc_g
@@ -186,6 +189,7 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
         out["blocked"] = multicast.blocked_lines(blocked, vids, own_macs, notes)
     guarded = any(cisco_stp.bpdu_guard(cfg["ports"].get(i, {})) for i in range(1, len(port_names) + 1))
     out["@stp"] = cisco_stp.global_block(cfg, stp_mode, guarded, notes)
+    out["@egress"] = edgeport.egress_block(cfg, len(port_names))   # policy-maps before the ports that use them
     for idx, ifname in enumerate(port_names, start=1):
         p = cfg["ports"].get(idx, {})
         lines = []
@@ -195,12 +199,16 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
         lag = member_of.get(idx)
         master = cfg["ports"].get(masters[lag], {}) if lag else p
         native, tagged = port_vlans(cfg, masters[lag] if lag else idx)
+        voice = edgeport.voice_access(p, idx, native, tagged, bool(lag), notes)
         if native is None:
             # IOS has no trunk without a native VLAN; the port's VLAN and spanning-tree lines stay as they are
             # (portfast written to a port of unknown mode could be a trunk's, which IOS takes but ignores).
             notes.append(f"port {idx}: no untagged VLAN in UniFi (native None); VLANs and spanning tree left as is")
+        elif voice:   # native untagged and only the voice VLAN tagged: an access port with a voice VLAN
+            lines += edgeport.voice_lines(native, voice)
+            lines += cisco_stp.port_lines(master, False)
         else:
-            lines += vlan_lines(native, tagged)
+            lines += vlan_lines(native, tagged) + ["no switchport voice vlan"]
             lines += cisco_stp.port_lines(master, bool(tagged))
         lines += cisco_site.port_lines(p) + site_if.get(ifname, [])
         if ifname.startswith("GigabitEthernet"):
@@ -213,7 +221,7 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
             else:
                 lines += ["speed auto", "duplex auto"]
         pl, pn = policy.port_lines(p, idx, native, tagged)
-        lines += pl
+        lines += pl + edgeport.port_lines(p, idx, notes)
         notes += pn
         if lag:
             lines.append(f"channel-group {lag} mode active")   # last: the channel must already exist and match
@@ -332,11 +340,12 @@ def mbps(speed_bps):
 class CiscoBackend(Backend):
     # What the translator honours (capabilities.py); each is in docs/cisco.md with its IOS form. Partly: storm
     # control (unknown unicast is logged, not sent), port security (an empty MAC list leaves the port open) and
-    # advanced IGMP snooping (flood unknown multicast is logged, not sent).
+    # advanced IGMP snooping (flood unknown multicast is logged, not sent) and LLDP-MED (the voice VLAN is advertised
+    # only on a port that tags nothing else; topology notification is SNMP and logged).
     features = frozenset({
         "device-ssh", "stp", "stp-bpdu-guard", "stp-auto-edge", "storm-control", "storm-control-percent",
         "isolation", "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "igmp-snooping-advanced",
-        "vlan-access", "vlan-tagging", "overheating"})
+        "vlan-access", "vlan-tagging", "overheating", "lldp-med", "egress-rate-limit", "loop-protection"})
 
     def __init__(self, state_dir, mac=None):
         self.host = os.environ["CISCO_HOST"]
@@ -653,9 +662,12 @@ class CiscoBackend(Backend):
         return self._reconcile(desired)
 
     def _read_running(self):
-        """(show running-config, show vlan brief): in VTP server mode VLANs are not in the running config."""
-        running, vlans = asyncio.run(self._show(["show running-config", "show vlan brief"]))
-        return running, vlans
+        """(show running-config, show vlan brief): in VTP server mode VLANs are not in the running config. The
+        running config gets the keepalive each port runs by default written in (cisco_edgeport.annotate_running):
+        the built-in copper ports of a 3850 run one without showing it."""
+        running, vlans, keepalive = asyncio.run(self._show(["show running-config", "show vlan brief",
+                                                            edgeport.KEEPALIVE_SHOW]))
+        return edgeport.annotate_running(running, keepalive), vlans
 
     def _reconcile(self, desired, live=None, record=None):
         """Compare `desired` with the running config (`live`, as (running, vlans), or read now) and push the

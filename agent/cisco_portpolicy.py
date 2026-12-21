@@ -30,6 +30,9 @@ _FAMILIES = (
     (re.compile(r"switchport port-security maximum"), lambda m, l: "no switchport port-security maximum"),
     (re.compile(r"switchport port-security violation"), lambda m, l: "no switchport port-security violation"),
     (re.compile(r"switchport port-security$"), lambda m, l: "no switchport port-security"),
+    # The egress shaper's attachment (cisco_edgeport.py): removed before its policy-map goes, which IOS would refuse
+    # afterwards ("% policy map ... not configured"). Other service policies are the operator's and left alone.
+    (re.compile(r"service-policy output (unifi-egress-port\d+)$"), lambda m, l: f"no service-policy output {m.group(1)}"),
 )
 _MAC_LINE = re.compile(r"switchport port-security mac-address ")
 

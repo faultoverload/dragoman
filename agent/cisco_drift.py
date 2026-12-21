@@ -55,13 +55,16 @@ FAMILIES = [
     (r"switchport port-security maximum", r"\d+", "1"),
     (r"ip dhcp snooping vlan", r".+", None),
     (r"qos queue-softmax-multiplier", r"\d+", "100"),
+    (r"switchport voice vlan", r"\S+", None),
+    (r"keepalive", r"\d+", None),   # the running config is annotated with a port's default (cisco_edgeport.py)
 ]
 VLAN_FAMILIES = {"switchport trunk allowed vlan", "ip dhcp snooping vlan"}   # values compared as VLAN sets
 _FAM = [(re.compile(rf"(?P<key>{k})(?: (?P<val>{v}))?"), d) for k, v, d in FAMILIES]
 
 # Lines that are on by IOS default: the running config shows only their "no" form, so a wanted "no" form must be
 # shown. A VLAN's querier is on by default in that sense: it follows the global `ip igmp snooping querier`.
-DEFAULT_ON = re.compile(r"ip igmp snooping vlan \d+(?: querier)?|ip dhcp snooping information option")
+DEFAULT_ON = re.compile(r"ip igmp snooping vlan \d+(?: querier)?|ip dhcp snooping information option"
+                        r"|lldp med-tlv-select (network-policy|location|inventory-management)")
 
 # Set blocks: global lines reconciled one by one against the lines the switch has in the block's scope, so a line
 # the controller drops is removed and one typed by hand in that scope goes too. "mrouter": static multicast router
@@ -207,7 +210,7 @@ def compare(want_lines, have_lines):
     out += [Diff(f"missing: {l}", "missing", line=l) for l in verbatim
             if l not in shown and not (DEFAULT_ON.fullmatch(l) and f"no {l}" not in shown)]
     for body in absent:
-        if DEFAULT_ON.fullmatch(body):
+        if DEFAULT_ON.fullmatch(body):   # off is shown as its `no` form; nothing shown means on
             if f"no {body}" not in shown:
                 out.append(Diff(f"missing: no {body}", "missing", line=f"no {body}"))
             continue
