@@ -253,6 +253,29 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(sorted(found["global"]), ["missing: lldp run", "missing: vlan 30"])
         self.assertEqual(cisco.commands(desired, drift.repair_base(desired, found)), ["lldp run", "vlan 30"])
 
+    def test_lines_ios_rewrites(self):
+        # As the 12XS showed them after the agent's push.
+        want = {"monitor": ["monitor session 11 source interface TenGigabitEthernet2/0/8 both",
+                            "monitor session 11 destination interface TenGigabitEthernet2/0/11"],
+                "TenGigabitEthernet2/0/7": ["switchport mode trunk", "switchport trunk native vlan 1",
+                                            "switchport port-security mac-address 02:00:00:00:00:07 vlan 1",
+                                            "switchport port-security mac-address 02:00:00:00:00:07 vlan 30"]}
+        run = running_config({"TenGigabitEthernet2/0/7": [
+            "switchport mode trunk", "switchport port-security mac-address 0200.0000.0007",
+            "switchport port-security mac-address 0200.0000.0007 vlan 30"]},
+            top=["monitor session 11 source interface Te2/0/8", "monitor session 11 destination interface Te2/0/11"])
+        self.assertEqual(drift.diff(want, run, VLANS), {})
+        storm = {"Te1/0/5": ["storm-control broadcast level 10", "storm-control multicast level pps 200"]}
+        shown = running_config({"Te1/0/5": ["storm-control broadcast level 10.00", "storm-control multicast level pps 200"]})
+        self.assertEqual(drift.diff(storm, shown, VLANS), {})
+        native30 = {"Te1/0/7": ["switchport trunk native vlan 30", "switchport port-security mac-address 02:00:00:00:00:17 vlan 30",
+                                "switchport port-security mac-address 02:00:00:00:00:17 vlan 1"]}
+        shown = running_config({"Te1/0/7": ["switchport trunk native vlan 30", "switchport port-security mac-address 0200.0000.0017 vlan 1",
+                                            "switchport port-security mac-address 0200.0000.0017"]})
+        self.assertEqual(drift.diff(native30, shown, VLANS), {})
+        run2 = run.replace("Te2/0/8", "Te2/0/9").replace(" vlan 30", " vlan 40")
+        self.assertEqual(set(drift.diff(want, run2, VLANS)), {"monitor", "TenGigabitEthernet2/0/7"})
+
     def test_lines_ios_shows_only_when_off(self):
         # IGMP snooping per VLAN is on by default and shown only as "no ..."; system mtu 1500 is never shown.
         want = {"global": ["system mtu 1500", "ip igmp snooping vlan 1"]}

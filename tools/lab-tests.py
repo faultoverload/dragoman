@@ -26,7 +26,7 @@ import urllib.error
 import urllib.request
 import http.cookiejar
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "emulator"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "agent"))
 from redact import redact_text  # noqa: E402
 
 BASE = os.environ["LAB_URL"].rstrip("/")

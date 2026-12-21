@@ -89,8 +89,44 @@ def _show(value):
     return value
 
 
+SPAN_RE = re.compile(r"(monitor session \d+ (?:source|destination) interface )(\S+)(?: both)?")
+STORM_PCT_RE = re.compile(r"(storm-control \w+ level )(\d+(?:\.\d+)?)")
+SECURE_MAC_RE = re.compile(r"(no )?switchport port-security mac-address ([0-9a-fA-F:.]+)(?: vlan (\d+))?")
+
+
+def canonical(lines):
+    """Lines as IOS shows them where it rewrites what the agent typed (proven on 16.12): a SPAN line with the short
+    interface name and without the default `both`; a storm-control percentage with two decimals; a secure MAC in
+    dotted form (0200.0000.0007), without `vlan N` for the port's native VLAN."""
+    native = "1"
+    for l in lines:
+        m = re.fullmatch(r"\s*switchport trunk native vlan (\d+)", l)
+        if m:
+            native = m.group(1)
+    out = []
+    for l in lines:
+        m = SPAN_RE.fullmatch(l.strip())
+        if m:   # IOS shortens the interface name and leaves out the default direction
+            name = re.sub(r"^TenGigabitEthernet", "Te", re.sub(r"^GigabitEthernet", "Gi", m.group(2)))
+            out.append(f"{m.group(1)}{name}")
+            continue
+        m = STORM_PCT_RE.fullmatch(l.strip())
+        if m:   # a percentage is shown with two decimals: level 10 -> level 10.00
+            out.append(f"{m.group(1)}{float(m.group(2)):.2f}")
+            continue
+        m = SECURE_MAC_RE.fullmatch(l.strip())
+        if m:
+            hexd = re.sub(r"[^0-9a-f]", "", m.group(2).lower())
+            mac = ".".join(hexd[i:i + 4] for i in range(0, 12, 4)) if len(hexd) == 12 else m.group(2)
+            vlan = f" vlan {m.group(3)}" if m.group(3) and m.group(3) != native else ""
+            l = f"{m.group(1) or ''}switchport port-security mac-address {mac}{vlan}"
+        out.append(l)
+    return out
+
+
 def compare(want_lines, have_lines):
     """Differences between the lines the agent would send for a block and the lines the switch shows for it."""
+    want_lines, have_lines = canonical(want_lines), canonical(have_lines)
     have = {}
     for l in have_lines:
         m = re.fullmatch(r"switchport trunk allowed vlan add (.+)", l)
