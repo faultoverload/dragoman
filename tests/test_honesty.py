@@ -86,10 +86,11 @@ class CapabilitiesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env):
             b = cisco.CiscoBackend(d)
         f = fakeswitch.caps_fields(b)
-        # What the lab controller stored for a scratch agent on the 12XS (docs/protocol.md, "Capabilities").
+        # What the lab controller stored for a scratch agent on the 12XS (docs/protocol.md, "Capabilities"), with
+        # IGMP_SNOOPING_ADVANCED added: feature_caps 67642316, as it stored for the multicast scratch agent.
         self.assertEqual(f["fw_caps"], 1025)
         self.assertEqual(f["sys_error_caps"], 2)
-        self.assertEqual(f["switch_caps"], {"feature_caps": 533452, "feature_caps2": 0, "stp_caps": 3,
+        self.assertEqual(f["switch_caps"], {"feature_caps": 67642316, "feature_caps2": 0, "stp_caps": 3,
                                             "storm_control_caps": 1, "vlan_caps": 6, "igmp_snoop_caps": 0,
                                             "max_aggregate_sessions": 6, "max_mirror_sessions": 1,
                                             "max_vlan_count": 1000})
@@ -97,7 +98,7 @@ class CapabilitiesTest(unittest.TestCase):
 
     def test_simulated_switch_claims_what_the_catalyst_does_without_sensors(self):
         sim = fakeswitch.caps_fields(fakeswitch.Ports())
-        self.assertEqual(sim["switch_caps"]["feature_caps"], 533452)
+        self.assertEqual(sim["switch_caps"]["feature_caps"], 67642316)
         self.assertEqual(sim["sys_error_caps"], 0)
         self.assertEqual(caps.names("stp_caps", sim["switch_caps"]["stp_caps"]), ["stp-auto-edge", "stp-bpdu-guard"])
 

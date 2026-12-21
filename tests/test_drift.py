@@ -178,7 +178,12 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(failed, set())
 
 
-def running_config(blocks, top=("spanning-tree mode rapid-pvst", "spanning-tree extend system-id", "lldp run")):
+# lab_cfg() sends no IGMP keys, so snooping is off on its VLANs: IOS shows only that, in the "no" form.
+IGMP_OFF = ("no ip igmp snooping vlan 1", "no ip igmp snooping vlan 30")
+
+
+def running_config(blocks, top=("spanning-tree mode rapid-pvst", "spanning-tree extend system-id", "lldp run")
+                   + IGMP_OFF):
     """A running config as IOS 16.12 prints it: defaults left out, the lines in IOS's own order."""
     out = ["Building configuration...", "", "Current configuration : 9509 bytes", "!", "version 16.12",
            "hostname sw1", "!"] + list(top) + ["!"]
@@ -249,7 +254,7 @@ class CompareTest(unittest.TestCase):
 
     def test_missing_vlan_and_global_line(self):
         desired = self.desired()
-        running = running_config({p: TRUNK_SHOWN for p in PORTS_12}, top=("spanning-tree mode rapid-pvst",))
+        running = running_config({p: TRUNK_SHOWN for p in PORTS_12}, top=("spanning-tree mode rapid-pvst",) + IGMP_OFF)
         found = drift.diff(desired, running, VLANS.replace("30   VLAN0030", "31   VLAN0031"))
         self.assertEqual(sorted(found["global"]), ["missing: lldp run", "missing: vlan 30"])
         self.assertEqual(cisco.commands(desired, drift.repair_base(desired, found)), ["lldp run", "vlan 30"])
@@ -280,7 +285,7 @@ class CompareTest(unittest.TestCase):
     def test_lines_ios_shows_only_when_off(self):
         # IGMP snooping per VLAN is on by default and shown only as "no ..."; system mtu 1500 is never shown.
         want = {"global": ["system mtu 1500", "ip igmp snooping vlan 1"]}
-        self.assertEqual(drift.diff(want, running_config({}), VLANS), {})
+        self.assertEqual(drift.diff(want, running_config({}, top=()), VLANS), {})
         off = running_config({}, top=["no ip igmp snooping vlan 1", "system mtu 9198"])
         self.assertEqual(sorted(drift.diff(want, off, VLANS)["global"]),
                          ["missing: ip igmp snooping vlan 1", "system mtu: switch has 9198, wanted the IOS default"])
@@ -313,8 +318,10 @@ class CompareTest(unittest.TestCase):
                 shown.append(l)
             blocks[name] = shown
         vlans = "\n".join(f"{l.split()[1]}   VLAN   active" for l in desired["global"] if l.startswith("vlan "))
+        # IOS shows a default-on line only in its "no" form, and no other "no" line.
         top = [l for k, ls in desired.items() if not drift.is_interface(k) for l in ls
-               if not l.startswith(("vlan ", "no ")) and not drift.DEFAULT_ON.fullmatch(l)] + ["spanning-tree extend system-id"]
+               if not l.startswith("vlan ") and not drift.DEFAULT_ON.fullmatch(l)
+               and (not l.startswith("no ") or drift.DEFAULT_ON.fullmatch(l[3:]))] + ["spanning-tree extend system-id"]
         self.assertEqual(drift.diff(desired, running_config(blocks, top=top), vlans + "\n1 default active"), {})
 
 

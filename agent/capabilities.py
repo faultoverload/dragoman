@@ -86,6 +86,11 @@ FEATURES = {
     "jumbo": ("feature_caps", SW_JUMBO),
     "dhcp-snooping": ("feature_caps", SW_DHCP_SNOOPING),
     "igmp-snooping": ("feature_caps", SW_IGMP_SNOOPING),
+    # Per-VLAN fast leave, the querier's address, flood-unknown and multicast router ports: without this bit the
+    # controller sends igmp_fastleave=false and an empty igmp_querier whatever is set, and no igmp_mroute_port.
+    "igmp-snooping-advanced": ("feature_caps", SW_IGMP_SNOOPING_ADVANCED),
+    # switch.multicast.flood_known_protocols; the Catalyst backend does not claim it (docs/cisco.md, "Multicast").
+    "igmp-flood-known-protocols": ("igmp_snoop_caps", IGMP_FLD_RSV_MCAST),
     "vlan-access": ("vlan_caps", VLAN_ACCESS),
     "vlan-tagging": ("vlan_caps", VLAN_TAGGING),
     "overheating": ("sys_error_caps", SYSERR_OVERHEATING),   # the inform's `overheating` comes from real sensors

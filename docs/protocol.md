@@ -228,21 +228,67 @@ the setting is `global_switch` unless a network is named):
 | Jumbo frames | `global_switch.jumboframe_enabled` | `switch.jumboframes=enabled` (`switch.mtu=9216` is constant) |
 | DHCP snooping | `global_switch.dhcp_snoop` | `switch.dhcp_snoop.status=enabled` (the default; it was on in the production capture too) |
 | DHCP guarding | network `dhcpguard_enabled` + `dhcpd_ip_1..3` | `switch.dhcp_guard.N.server=<ip>`, `.vlan=<VLAN id>`, `.status=enabled`; the network's own gateway address is added as one more server |
-| IGMP snooping | network `igmp_snooping` | see below |
+| IGMP snooping | the `igmp_snooping` setting (not the network's own `igmp_*` fields) | see "Multicast" below |
 | 802.1X | `global_switch.dot1x_portctrl_enabled` (needs `radiusprofile_id`, else `MissingRadiusProfileId`); `dot1x_fallback_networkconf_id`; per port `dot1x_ctrl`, `dot1x_idle_timeout` | `switch.dot1x.status=enabled`, `switch.dot1x.dynvlan=disabled`, `switch.radius.auth.1.ip/.port/.secret`, `switch.dot1x.guest_vlan=<VLAN id>`, and on every port `switch.port.N.dot1x.mode=force_authorized` (or `auto`, `mac_based` with `.idle_timeout=<s>`, `force_unauthorized`). With the site switch off the port settings send nothing |
 
-IGMP snooping: setting `igmp_snooping` on a network changed nothing in the lab controller's `system_cfg` (it
-sends no `switch.multicast.*` or `switch.vlan.N.igmp_*` lines to the simulated switch at all, with or without a
-gateway on the network). The keys come from a `system_cfg` captured from a UDM Pro on Network 11.2.51
-(`tests/fixtures/system_cfg_us24pro2_udm.txt`), which carries them for the default network only:
+## Multicast
 
-    switch.vlan.1.igmp_snooping=true        switch.vlan.1.igmp_querier_status=false
-    switch.vlan.1.igmp_fastleave=false      switch.vlan.1.igmp_querier=<address>
-    switch.vlan.1.forward_unknown_multicast=false
-    switch.multicast.forward_unk_mcast_router_ports=true    switch.multicast.flood_known_protocols=true
+IGMP snooping is a site setting of its own on 10.6.109, `igmp_snooping` (`get/setting/igmp_snooping`, changed
+with `set/setting/igmp_snooping/<_id>`): `enabled`, `network_ids` (the snooping networks), `subscription_mode`
+`ALL` or `CUSTOM` with `switches` (MACs), `fastleave_for_network_ids`, `querier_mode` (`PRIMARY_AND_FAILOVER`,
+`CUSTOM`, `OFF`), `primary_querier` / `failover_querier` / `querier_switches`, `querier_addresses` (per network
+and switch: `querier_address`, `query_interval`), `auto_unknown_traffic_handling`,
+`flood_unknown_multicast_for_network_ids`, `forward_unknown_mcast_router_ports`, `flood_known_protocols`. A
+network's own `igmp_snooping` and `igmp_flood_unknown_multicast` fields change nothing that reaches a switch.
+Multicast router ports are port overrides: `multicast_router_mode` `ALL`, `CUSTOM` (with
+`multicast_router_networkconf_ids`) or `NONE`.
 
-(`igmp_maxresponse`, `igmp_mcrtrexpiretime`, `igmp_groupmembership` and `igmp_supression` are there too.) `N` is
-the controller's VLAN index, as in `switch.vlan.N.id`.
+The controller sends these keys only to a device that claims them (read from the Network application's config
+generator and checked with a scratch agent on 10.6.109, December 2026):
+
+| Claim | Keys |
+|---|---|
+| `feature_caps` IGMP_SNOOPING (256) | per snooping VLAN: `igmp_snooping=true`, `igmp_maxresponse`, `igmp_mcrtrexpiretime`, `igmp_groupmembership`, `igmp_supression`, `igmp_querier_status`; `igmp_fastleave` is always `false` and `igmp_querier` always empty; `switch.multicast.forward_unk_mcast_router_ports` |
+| plus IGMP_SNOOPING_ADVANCED (67108864) | `igmp_fastleave` and `igmp_querier` as set, `forward_unknown_multicast`, `igmp_mroute_port.K=<port>` and `igmp_mroute_lag.K=<lag id>` |
+| plus `igmp_snoop_caps` FLD_RSV_MCAST (2) | `switch.multicast.flood_known_protocols` |
+
+Each per-VLAN key is `switch.vlan.N.<key>`, `N` the controller's VLAN index as in `switch.vlan.N.id`. As the lab
+sent them with snooping on VLAN 30, this switch its querier at 192.0.2.30, and router ports 9 (Custom, VLAN 30),
+10 (All) and aggregation 1 (`tests/fixtures/system_cfg_multicast_lab.txt`):
+
+    switch.vlan.2.igmp_snooping=true            switch.vlan.2.igmp_querier_status=true
+    switch.vlan.2.igmp_fastleave=true           switch.vlan.2.igmp_querier=192.0.2.30
+    switch.vlan.2.igmp_maxresponse=10           switch.vlan.2.forward_unknown_multicast=false
+    switch.vlan.2.igmp_mcrtrexpiretime=180      switch.vlan.2.igmp_mroute_port.1=9
+    switch.vlan.2.igmp_groupmembership=260      switch.vlan.2.igmp_mroute_port.2=10
+    switch.vlan.2.igmp_supression=false         switch.vlan.2.igmp_mroute_lag.1=1
+    switch.multicast.forward_unk_mcast_router_ports=false
+    switch.multicast.flood_known_protocols=true
+
+- **A VLAN without snooping gets no keys at all**, not `igmp_snooping=false`; with `network_ids` emptied the
+  controller turned the setting off and sent no IGMP key and no `switch.multicast.*` line. So no keys means
+  snooping off. A UDM Pro on Network 11.2.51 sends the same shapes (`tests/fixtures/system_cfg_us24pro2_udm.txt`:
+  VLAN 1 only).
+- The querier: a switch picked as querier (in `PRIMARY_AND_FAILOVER` mode the controller picks one by itself) gets
+  `igmp_querier_status=true`, and `igmp_querier` the address set for it on that network, or empty.
+- Router ports: listed only for a port that carries the network (native, tagged, or Allow All) and only on a
+  snooping VLAN; the `K` run from 1 in port order; an aggregation is listed once, by its lag id, and its members
+  not at all.
+- `forward_unknown_multicast` was `true` with `auto_unknown_traffic_handling` on, and `false` with it off whether
+  or not the network was in `flood_unknown_multicast_for_network_ids` (not understood; it is logged by the agent
+  either way).
+- No key carries a querier version, the query interval (`querier_addresses.query_interval`) or per-port fast
+  leave; `igmp_snoop_caps` QUERY_INTERVAL and FST_LV_PER_PRT change nothing in `system_cfg`.
+
+## Blocked clients
+
+UniFi's client Block is no `system_cfg` key. Every `setparam` carries `blocked_sta` beside `system_cfg`: the MACs
+of every blocked client of the site, lowercase with colons, joined by a newline (`""` for none; also on
+10.6.109). A Block or Unblock also sends `{"_type": "cmd", "cmd": "block-sta" | "unblock-sta", "mac": ...}` to
+every switch at its next inform. Seen in the lab (two made-up `02:` clients blocked through `cmd/stamgr`, then
+unblocked and forgotten): the Block's `setparam` (with a new cfgversion) and command came within seconds; after an
+Unblock only the command came within a minute, so the command is the timely signal. disunified found the same on
+Network 11.0.99 (NOTICE). What the agent does with them: `docs/cisco.md`, "Multicast and blocked clients".
 
 ## Port table: SFP fields
 
@@ -329,19 +375,21 @@ Checked on the lab controller (Network 10.6.109) with scratch agents (a simulate
   remote `syslog.*`, `netconsole.*` and `pathmon.*` blocks. With fewer claims on the same device: no `stp.edge`
   without `stp_caps` AUTO_EDGE, no `isolation` line although the override asked for it without PORT_ISOLATION, no
   `port-security` lines without PORT_SECURITY, storm control sent as `type=rate` (a percentage set in the override
-  ignored) without `storm_control_caps` IN_PERCENTAGE, and an aggregation refused by the API
-  (`api.err.TooManyAggregate`, `max_aggregate: 0`) without LACP.
+  ignored) without `storm_control_caps` IN_PERCENTAGE, an aggregation refused by the API
+  (`api.err.TooManyAggregate`, `max_aggregate: 0`) without LACP, and IGMP fast leave, the querier's address and
+  multicast router ports withheld without IGMP_SNOOPING_ADVANCED ("Multicast", above).
 - `vlan_caps` 6 (access and tagging, no VLAN QoS) is what a real USW Flex 2.5G claims; the controller assumes 7 for a
   device that sends none.
 - A firmware update is still offered (`upgradable: true`) without `fw_caps` FWUPDATE.
 
 The Catalyst backend claims `fw_caps` 1025 (SSH with SHA-512 passwords: the site's device login, `devauth.py`),
-`feature_caps` 533452 (STP, storm control, isolation, port security, LACP, jumbo frames, DHCP snooping, IGMP
-snooping), `stp_caps` 3 (BPDU guard, auto edge), `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 (its
+`feature_caps` 67642316 (STP, storm control, isolation, port security, LACP, jumbo frames, DHCP snooping, IGMP
+snooping and advanced IGMP snooping), `stp_caps` 3 (BPDU guard, auto edge), `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 (its
 `overheating` comes from the switch's sensors), one mirror session and channels up to half its mapped ports.
-Partly honoured, noted in `docs/cisco.md`: unknown-unicast storm control is logged, and port security with no MAC
-leaves the port open. Not claimed and not honoured: L3 routing, 802.1X, LLDP-MED, egress rate limits, loop
-protection, FEC, advanced IGMP snooping, per-port STP cost, SNMP, syslog, the touch screen and power port. The
+Partly honoured, noted in `docs/cisco.md`: unknown-unicast storm control is logged, port security with no MAC
+leaves the port open, and advanced IGMP snooping's flood-unknown-multicast is logged. Not claimed and not
+honoured: L3 routing, 802.1X, LLDP-MED, egress rate limits, loop protection, FEC, flooding known multicast
+protocols, per-port STP cost, SNMP, syslog, the touch screen and power port. The
 simulated switch claims the Catalyst's set without `overheating` (its temperature is made up), or `FAKE_FEATURES`
 (a comma list of `capabilities.FEATURES` names).
 

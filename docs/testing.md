@@ -52,6 +52,14 @@ answers on (a documentation address such as `192.0.2.80`). Its SSH server is lef
 container's agent. Because the reported address is not the one its informs come from, the controller adopts it over
 inform, with no SSH step; the scratch device is then forgotten in the controller and the process stopped and
 deleted. A small wrapper made `apply()` fail while a flag file existed, to watch a push that does not go through.
+A scratch device with other claims (`FAKE_FEATURES`, e.g. `igmp-snooping-advanced`, `igmp-flood-known-protocols`)
+shows which keys the controller withholds from a device without them (`docs/protocol.md`, "Multicast").
+
+A backend change was proven on the 3850-12XS the same way: the branch's `agent/` copied into the 12XS agent's
+container under `/tmp`, a script driving its `CiscoBackend` (render, compare with the running config, push, drift
+check) with its own `STATE_DIR`, only the test's ports in `CISCO_PORTS`, and the global lines outside the feature
+filtered out of what it renders, so nothing else on the switch changes; the running config compared before and
+after.
 
 ## Which model to pose as
 

@@ -6,12 +6,14 @@ created, `switchport nonegotiate`, or a trunk's allowed list narrowed to the VLA
 the ports and device settings that differ otherwise, the switch's own state is read from its running config
 (port_state(), device_state()) and written into the controller (seed.Seeder). Site-wide settings (jumbo frames,
 DHCP snooping, IGMP, the spanning-tree mode) belong to every switch of the site and are never seeded: they keep
-the push held until the operator decides.
+the push held until the operator decides. The controller's blocked clients are not a new device's defaults but the
+site's own decision, so their drop entries never hold the push.
 """
 
 import re
 
 import cisco_drift as drift
+import cisco_multicast as multicast
 import seed
 
 RESERVED_VLANS = frozenset(range(1002, 1006))   # IOS's FDDI and Token Ring VLANs: listed, never carry traffic
@@ -23,6 +25,8 @@ def harmless(d, switch_vlans):
     `nonegotiate` (no DTP; every port gets an explicit mode) or the recovery of BPDU-guarded ports (it acts only on
     a port that is already err-disabled), or narrows a trunk's allowed list by VLANs that do not exist on the
     switch, so nothing on that trunk loses its VLAN."""
+    if d.kind in ("missing", "unwanted") and multicast.DROP_RE.fullmatch(d.line or ""):
+        return True   # blocked clients: the site's list, not the defaults of a newly adopted device
     if d.kind == "missing":
         return bool(HARMLESS_MISSING.fullmatch(d.line))
     if d.kind == "value" and d.key == "qos queue-softmax-multiplier":

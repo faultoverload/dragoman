@@ -1,0 +1,33 @@
+# The multicast keys of a system_cfg from a UniFi Network 10.6.109 lab controller, for a simulated switch claiming
+# IGMP_SNOOPING_ADVANCED and igmp_snoop_caps FLD_RSV_MCAST: IGMP snooping on VLAN 30 only, fast leave, this switch as
+# querier with an address, multicast router ports on ports 9 and 10 (Custom VLAN 30, All) and on aggregation 1
+# (ports 11-12). Only these lines are kept; the querier address is the one set in the lab (documentation range).
+switch.vlan.1.id=1
+switch.vlan.1.mode=untagged
+switch.vlan.1.status=enabled
+switch.vlan.2.id=30
+switch.vlan.2.mode=tagged
+switch.vlan.2.status=enabled
+switch.vlan.2.igmp_snooping=true
+switch.vlan.2.igmp_fastleave=true
+switch.vlan.2.igmp_maxresponse=10
+switch.vlan.2.igmp_mcrtrexpiretime=180
+switch.vlan.2.igmp_groupmembership=260
+switch.vlan.2.igmp_supression=false
+switch.vlan.2.igmp_querier_status=true
+switch.vlan.2.igmp_querier=192.0.2.30
+switch.vlan.2.forward_unknown_multicast=false
+switch.vlan.2.igmp_mroute_port.1=9
+switch.vlan.2.igmp_mroute_port.2=10
+switch.vlan.2.igmp_mroute_lag.1=1
+switch.multicast.forward_unk_mcast_router_ports=false
+switch.multicast.flood_known_protocols=true
+switch.stp.status=enabled
+switch.stp.version=rstp
+switch.stp.priority=32768
+switch.port.9.opmode=switch
+switch.port.10.opmode=switch
+switch.port.11.opmode=aggregate
+switch.port.11.lag=1
+switch.port.12.opmode=aggregate
+switch.port.12.lag=1
