@@ -445,6 +445,21 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(sum(c.startswith("interface") for c in fake.typed), 12)
         self.assertFalse(b._reapply)
 
+    def test_a_dry_run_keeps_listing_what_it_would_send_after_a_drift_check(self):
+        # A dry run's drift check pushes nothing: the repair memory must not make a later apply say "nothing to
+        # change" while the switch still differs.
+        with mock.patch.dict(os.environ, {"CISCO_APPLY": "0"}):
+            b = self.backend(FakeIOS())
+        desired = cisco.render(cisco.parse_cfg(lab_cfg()), b.ports)[0]
+        live = ("", "1    default    active\n")
+        b.repairs.pushed(desired, drift.diff(desired, *live))
+        logging.disable(logging.NOTSET)
+        with self.assertLogs("fakeswitch", "INFO") as logs:
+            self.assertTrue(b._reconcile(desired, live))
+        text = "\n".join(logs.output)
+        self.assertIn("(dry run)", text)
+        self.assertNotIn("nothing to change", text)
+
     def test_boot_from_the_agents_own_reload_is_not_pushed_twice(self):
         # cisco_cmd.py reloaded the switch and pushes everything once it answers: no second full push.
         b = self.backend(FakeIOS())

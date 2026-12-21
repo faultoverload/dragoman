@@ -776,8 +776,10 @@ class CiscoBackend(Backend):
                 return None   # the push would need the same session; the next drift check or reapply tries again
             base = record     # dry run: show what the record says would change
         else:
-            base = drift.live_base(desired, running, vlans, record,
-                                   self.repairs.known(desired, drift.diff(desired, running, vlans)))
+            found = drift.diff(desired, running, vlans)
+            if self.apply_enabled:   # a dry run pushed nothing, so no drift is known to come back after a push
+                found = self.repairs.known(desired, found)
+            base = drift.live_base(desired, running, vlans, record, found)
         cmds = commands(desired, base)
         if not cmds:
             log.info("translator: nothing to change on %s", self.host)
