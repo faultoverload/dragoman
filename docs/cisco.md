@@ -249,7 +249,7 @@ VLAN. A down port is `disabled`.
 | Controller | Catalyst |
 |---|---|
 | Locate on / off | `hw-module beacon on switch N` / `... off switch N` in config mode, for each stack member that holds a mapped port. Not part of the running config, so nothing to undo. `show beacon all` reads the state; the 3850-24T answers `NOT SUPPORTED` (no beacon LED), and the agent then only logs |
-| PoE power-cycle | no PoE on these switches: logged. With `CISCO_POWERCYCLE_BOUNCE=1` the link is bounced instead: `shutdown`, `CISCO_POWERCYCLE_PAUSE` seconds (default 5), `no shutdown`, each in its own session so a dropped session cannot leave the port down. Never on the uplink or a port that is already shut down |
+| PoE power-cycle | the controller sends it only for a port that reports PoE: posing as a USW Pro Aggregation, the lab controller refuses it with `api.err.InvalidTargetPort` and nothing reaches the agent. If it arrives: no PoE on these switches, logged. With `CISCO_POWERCYCLE_BOUNCE=1` the link is bounced instead: `shutdown`, `CISCO_POWERCYCLE_PAUSE` seconds (default 5), `no shutdown`, each in its own session so a dropped session cannot leave the port down. Never on the uplink or a port that is already shut down |
 | Restart | logged. With `CISCO_ALLOW_RELOAD=1`: `reload`, answering `no` to "System configuration has been modified. Save?" and Enter to `[confirm]`; the agent forgets its applied record and pushes the controller's config again once RESTCONF answers |
 | SSH console (device debug console) | the Catalyst's CLI through the agent, behind a banner that says what it is, with the agent's Catalyst account |
 
@@ -304,8 +304,12 @@ error with the next command. Behaviour proven on the 3850-12XS (16.12.07):
   Each difference is logged (`drift on <block>: ...`). With `CISCO_APPLY=0` the check only logs.
 - **Normalising.** IOS 16.12 leaves defaults out of the running config: `speed auto`, `duplex auto`,
   `switchport access vlan 1`, `switchport trunk native vlan 1`, an allowed list of all VLANs, `spanning-tree
-  vlan ... priority 32768`, a removed description. It writes VLAN lists as ranges (`1,20-22,30`) and long lists
-  over several `allowed vlan add` lines. `spanning-tree mode` is always shown, even after `no spanning-tree mode`.
+  vlan ... priority 32768` and `spanning-tree mst 0 priority 32768`, `system mtu 1500`, IGMP snooping on a VLAN
+  (only its `no` form is shown), a removed description. It writes VLAN lists as ranges (`1,20-22,30`) and long
+  lists over several `allowed vlan add` lines. `spanning-tree mode` is always shown, even after `no spanning-tree
+  mode`. It rewrites some lines the agent types: a SPAN line gets the short interface name and loses the default
+  `both`, a storm-control percentage reads `10.00`, and a secure MAC reads `0200.0000.0007` without `vlan N` for
+  the port's native VLAN.
   In VTP server mode (the default) VLANs are not in the running config at all, so VLANs are checked against
   `show vlan brief`. Lines are compared per setting (one value per family, such as the mode or the native VLAN),
   so order and IOS's own spelling do not matter. A line the agent never writes (`no cdp enable` on an uplink) is

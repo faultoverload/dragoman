@@ -291,6 +291,8 @@ class CompareTest(unittest.TestCase):
         run = running_config({}, top=top).replace("spanning-tree mst configuration",
                                                   "spanning-tree mst configuration\n name unifi\n revision 1")
         self.assertEqual(drift.diff({"@stp": want}, run, VLANS), {})
+        default = ["spanning-tree mode mst", "spanning-tree mst 0 priority 32768"]   # IOS leaves the default out
+        self.assertEqual(drift.diff({"@stp": default}, running_config({}, top=["spanning-tree mode mst"]), VLANS), {})
         run2 = run.replace("spanning-tree mode mst", "spanning-tree mode mst\nspanning-tree vlan 1-4094 priority 8192")
         self.assertEqual(drift.diff({"@stp": want}, run2, VLANS),
                          {"@stp": ["spanning-tree vlan 1-4094 priority: switch has 8192, wanted the IOS default"]})

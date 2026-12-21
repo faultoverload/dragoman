@@ -80,7 +80,8 @@ VLAN membership: each `switch.vlan.N` has a default `mode` for every port (VLAN 
 `tagged`, i.e. "allow all"); `switch.vlan.N.port.P.mode` overrides it per port (`untagged`, `tagged`, `exclude`)
 and `switch.port.P.pvid` sets the native VLAN.
 
-One-off actions arrive as their own messages: PoE power-cycle `{"_type":"cmd","cmd":"power-cycle","port":6}`,
+One-off actions arrive as their own messages: PoE power-cycle `{"_type":"cmd","cmd":"power-cycle","port":6}`
+(only for a port that reports PoE; otherwise the API refuses it with `api.err.InvalidTargetPort`),
 locate `{"_type":"cmd","cmd":"set-locate"}` / `unset-locate`, restart `{"_type":"reboot","reboot_type":"soft"}`,
 firmware upgrade `{"_type":"upgrade","version":"7.6.11.17272","md5sum":…,"url":…}`. Force-provision sends nothing
 when the config is unchanged.

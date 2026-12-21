@@ -44,6 +44,7 @@ FAMILIES = [
     (r"duplex", r"\S+", "auto"),
     (r"spanning-tree mode", r"\S+", None),
     (r"spanning-tree vlan \S+ priority", r"\d+", "32768"),
+    (r"spanning-tree mst \d+ priority", r"\d+", "32768"),
     (r"channel-group", r".+", None),
     (r"system mtu", r"\d+", "1500"),
 ]
