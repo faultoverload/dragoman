@@ -23,6 +23,8 @@ import urllib.request
 
 import asyncssh
 
+import cisco_site
+
 log = logging.getLogger("fakeswitch.cisco")
 
 GE_CAPS, SFP_CAPS = 1048623, 1048928   # what a real US24PRO reports for a gigabit and an SFP+ port
@@ -62,7 +64,7 @@ def parse_cfg(text):
         m = re.fullmatch(r"switch\.vlan\.(\d+)\.port\.(\d+)\.mode", k)
         if m:
             ports.setdefault(int(m.group(2)), {}).setdefault("vlan_modes", {})[int(m.group(1))] = v
-    return {"vlans": vlans, "ports": ports, "stp_status": kv.get("switch.stp.status"),
+    return {"vlans": vlans, "ports": ports, "site": cisco_site.parse(kv, vlans), "stp_status": kv.get("switch.stp.status"),
             "stp_version": kv.get("switch.stp.version"), "stp_priority": kv.get("switch.stp.priority")}
 
 
@@ -82,8 +84,9 @@ def port_vlans(cfg, idx):
     return native, sorted(set(tagged) - {native})
 
 
-def render(cfg, port_names):
-    """Desired IOS config: {"global": [lines], "<interface>": [lines]} for every mapped port."""
+def render(cfg, port_names, uplink=None):
+    """Desired IOS config: {"global": [lines], "late": [lines], "<interface>": [lines]} for every mapped port.
+    `uplink` is the UniFi index of the uplink port (CISCO_UPLINK), which DHCP snooping must trust."""
     out, notes = {}, []
     g = ["lldp run"]   # UniFi draws its topology from LLDP; IOS-XE has it off by default
     for d in sorted(cfg["vlans"].values(), key=lambda d: int(d["id"])):
@@ -94,7 +97,11 @@ def render(cfg, port_names):
             g.append("spanning-tree mode rapid-pvst")
         if cfg["stp_priority"]:
             g.append(f"spanning-tree vlan 1-4094 priority {int(cfg['stp_priority'])}")
+    site_g, late, site_if, site_notes = cisco_site.site_lines(cfg, dict(enumerate(port_names, start=1)), uplink)
+    g += site_g
+    notes += site_notes
     out["global"] = g
+    out["late"] = late   # sent after the interfaces (DHCP snooping needs its trusted port first)
     for idx, ifname in enumerate(port_names, start=1):
         p = cfg["ports"].get(idx, {})
         lines = []
@@ -114,6 +121,7 @@ def render(cfg, port_names):
             lines += ["switchport mode trunk", "switchport nonegotiate", "no switchport access vlan",
                       f"switchport trunk native vlan {native}",
                       f"switchport trunk allowed vlan {allowed}"]
+        lines += cisco_site.port_lines(p) + site_if.get(ifname, [])
         if ifname.startswith("GigabitEthernet"):
             if p.get("autoneg") == "disabled" and p.get("speed"):
                 if p["speed"] in ("10", "100", "1000"):
@@ -140,8 +148,9 @@ def commands(desired, applied):
         cmds += [l for l in desired["global"] if l not in applied.get("global", [])]
         cmds += [f"no {l}" for l in sorted(old_vlans - new_vlans)]
     for ifname, lines in desired.items():
-        if ifname != "global" and lines != applied.get(ifname):
+        if ifname not in ("global", "late") and lines != applied.get(ifname):
             cmds += [f"interface {ifname}"] + [f" {l}" for l in lines] + [" exit"]
+    cmds += [l for l in desired.get("late", []) if l not in applied.get("late", [])]
     return cmds
 
 
@@ -307,7 +316,7 @@ class CiscoBackend:
             return {}
 
     def apply(self, system_cfg):
-        desired, notes = render(parse_cfg(system_cfg), self.ports)
+        desired, notes = render(parse_cfg(system_cfg), self.ports, int(os.environ.get("CISCO_UPLINK", "0") or 0) or None)
         for n in notes:
             log.info("translator: %s", n)
         cmds = commands(desired, self._applied())

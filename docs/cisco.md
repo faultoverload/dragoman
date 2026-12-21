@@ -27,10 +27,31 @@ old record, so the next config retries. `CISCO_APPLY=0` logs the commands instea
 | Port name | `description` (UniFi's defaults "Port N" / "SFP+ N" become `no description`) |
 | Forced speed and duplex (gigabit ports) | `speed 10/100/1000`, `duplex full/half`; anything else logged, port left on auto |
 | STP on, RSTP | `spanning-tree mode rapid-pvst`, `spanning-tree vlan 1-4094 priority <n>` |
+| Port disabled (`switch.port.N.status=disabled`) | `shutdown`; every other port gets `no shutdown` |
+| Jumbo frames | `system mtu 9198`, off: `system mtu 1500` |
+| DHCP snooping | `ip dhcp snooping vlan <carried VLANs>`, `no ip dhcp snooping information option`, `ip dhcp snooping`, `ip dhcp snooping trust` on the uplink; off: `no ip dhcp snooping`, `no ip dhcp snooping vlan 1-4094` |
+| IGMP snooping per VLAN | `ip igmp snooping vlan N` / `no ip igmp snooping vlan N`, `... immediate-leave`, `... querier address <ip>` |
 | (always) | `lldp run`; `switchport nonegotiate` on every port (no DTP toward UniFi switches) |
 
 Logged, not translated yet: link aggregation, mirroring, storm control, isolation, the device name, locate and
-power-cycle.
+power-cycle, DHCP guard server addresses (IOS trusts ports, not servers; snooping with the uplink trusted is the
+nearest match), 802.1X (needs a RADIUS server, a key the agent would have to print to log, and per-port modes that
+can lock clients out), port security and IGMP report suppression / unknown-multicast flooding.
+
+`agent/cisco_site.py` holds the port-disable and site-setting translation. Each setting renders in both its on and
+off form, so a change back needs no bookkeeping. DHCP snooping needs `CISCO_UPLINK`: without a trusted port it
+would drop every DHCP offer, so the agent logs a note and leaves it alone. Its enable lines are sent after the
+interface blocks, so the uplink is trusted before snooping starts. UniFi sends `dhcp_snoop` enabled by default:
+turning applying on for a switch that already carries a DHCP server behind a port other than the uplink needs that
+port trusted by hand first. The IGMP keys were not observed in the lab controller (docs/protocol.md), so that path
+is tested against a production capture only.
+
+Proven on the 3850-12XS (IOS-XE 16.12.07), each command and its undo: `shutdown` / `no shutdown` (status
+`disabled`, then `notconnect`), `system mtu 9198` / `1500` (`show system mtu` follows at once, no reload),
+`ip dhcp snooping` with a VLAN list that includes VLANs the switch does not have, `no ip dhcp snooping information
+option`, `ip dhcp snooping trust`, `no ip dhcp snooping vlan 1-4094`, `ip igmp snooping vlan N immediate-leave`,
+`ip igmp snooping vlan N querier address <ip>`. `ip igmp snooping vlan N querier` without an address is accepted
+but does not appear in the running config, so it is not sent.
 
 Not saved: the agent never runs `write memory`. Saving is the operator's decision; until then a reboot returns the
 switch to its startup config while the agent's record still says applied, and the agent re-applies only when it

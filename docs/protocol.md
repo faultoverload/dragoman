@@ -80,5 +80,50 @@ locate `set-locate` / `unset-locate`, restart `{"_type":"reboot","reboot_type":"
 `{"_type":"upgrade","version":…,"md5sum":…,"url":…}` (the agent ignores it). Force-provision sends nothing when the
 config is unchanged.
 
-Not found yet: how 10.6 disables a port. A port override with `forward: disabled` (with or without
-`enable: false`) is stored as `forward: all` and nothing reaches the device.
+## Disabling a port
+
+On Network 10.6 a port override with `forward: disabled` is stored as `forward: all`, and a port profile with
+`forward: disabled` as well; neither reaches the device. The web UI's "Port: Disabled" radio does something else
+(read from its bundle): it sends the override
+
+    {"port_idx": 19, "native_networkconf_id": "", "tagged_vlan_mgmt": "block_all", "port_security_enabled": true}
+
+i.e. no native network, no tagged networks, and port security on. `ethernet_overrides` (`disabled: true` per
+`ifname`) is the same switch for gateway/AP interfaces and is refused for a switch port
+(`InvalidEthernetOverride`). What the device receives, tried one field at a time:
+
+| Override | `system_cfg` |
+|---|---|
+| native `""` + `block_all` | `switch.port.19.status=disabled` |
+| `port_security_enabled: true`, no MAC list | `switch.port.19.status=disabled` and `switch.port.19.port-security=enabled` |
+| `port_security_enabled: true` with `port_security_mac_address` | `port-security=enabled` and `port-security.mac.1=...`; no `status` line: a MAC filter, not a disabled port |
+| `forward: disabled` alone | nothing |
+
+An enabled port has no `status` line at all. The reliable signal for "switched off" is therefore
+`switch.port.N.status=disabled`.
+
+## Site settings
+
+Keys the site-wide settings produce, tried through the controller's API one at a time (lab, Network 10.6.109,
+the setting is `global_switch` unless a network is named):
+
+| Setting | Field | `system_cfg` |
+|---|---|---|
+| Jumbo frames | `global_switch.jumboframe_enabled` | `switch.jumboframes=enabled` (`switch.mtu=9216` is constant) |
+| DHCP snooping | `global_switch.dhcp_snoop` | `switch.dhcp_snoop.status=enabled` (the default; it was on in the production capture too) |
+| DHCP guarding | network `dhcpguard_enabled` + `dhcpd_ip_1..3` | `switch.dhcp_guard.N.server=<ip>`, `.vlan=<VLAN id>`, `.status=enabled`; the network's own gateway address is added as one more server |
+| IGMP snooping | network `igmp_snooping` | see below |
+| 802.1X | `global_switch.dot1x_portctrl_enabled` (needs `radiusprofile_id`, else `MissingRadiusProfileId`); `dot1x_fallback_networkconf_id`; per port `dot1x_ctrl`, `dot1x_idle_timeout` | `switch.dot1x.status=enabled`, `switch.dot1x.dynvlan=disabled`, `switch.radius.auth.1.ip/.port/.secret`, `switch.dot1x.guest_vlan=<VLAN id>`, and on every port `switch.port.N.dot1x.mode=force_authorized` (or `auto`, `mac_based` with `.idle_timeout=<s>`, `force_unauthorized`). With the site switch off the port settings send nothing |
+
+IGMP snooping: setting `igmp_snooping` on a network changed nothing in the lab controller's `system_cfg` (it
+sends no `switch.multicast.*` or `switch.vlan.N.igmp_*` lines to the simulated switch at all, with or without a
+gateway on the network). The keys come from a `system_cfg` captured from a UDM Pro on Network 11.2.51
+(`tests/fixtures/system_cfg_us24pro2_udm.txt`), which carries them for the default network only:
+
+    switch.vlan.1.igmp_snooping=true        switch.vlan.1.igmp_querier_status=false
+    switch.vlan.1.igmp_fastleave=false      switch.vlan.1.igmp_querier=<address>
+    switch.vlan.1.forward_unknown_multicast=false
+    switch.multicast.forward_unk_mcast_router_ports=true    switch.multicast.flood_known_protocols=true
+
+(`igmp_maxresponse`, `igmp_mcrtrexpiretime`, `igmp_groupmembership` and `igmp_supression` are there too.) `N` is
+the controller's VLAN index, as in `switch.vlan.N.id`.
