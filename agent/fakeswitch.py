@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.request
 
+import capabilities
 import cisco_lagmirror as lagmirror
 import inform
 import oneoff
@@ -43,6 +44,11 @@ COPPER_MEDIA = os.environ.get("FAKE_COPPER_MEDIA", "GE")
 COPPER_CAPS = int(os.environ.get("FAKE_COPPER_CAPS", "1048623"))
 COPPER_SPEED = int(os.environ.get("FAKE_COPPER_SPEED", "1000"))
 NUM_PORTS = COPPER_PORTS + SFP_PORTS
+# What the simulated switch claims (capabilities.FEATURES): by default what the Catalyst backend honours, so the
+# controller sends the lab the same settings it sends a Catalyst. It configures nothing either way.
+SIM_FEATURES = [f for f in os.environ.get("FAKE_FEATURES", ",".join(
+    ("device-ssh", "stp", "stp-bpdu-guard", "stp-auto-edge", "storm-control", "storm-control-percent", "isolation",
+     "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "vlan-access", "vlan-tagging"))).split(",") if f]
 FLAGS = inform.ENCRYPTED | inform.GCM | inform.ZLIB
 
 log = logging.getLogger("fakeswitch")
@@ -87,6 +93,9 @@ class Ports:
     """The simulated backend: made-up traffic, a few ports 'connected', counters that only ever grow.
     A backend gives tick(), table() (the port table), system() (uptime/cpu/memory overrides), apply(system_cfg)
     and command(reply); cisco.CiscoBackend is the real-hardware one (FAKE_BACKEND=cisco)."""
+
+    features = frozenset(SIM_FEATURES)
+    limits = {"max_aggregate_sessions": NUM_PORTS // 2, "max_mirror_sessions": 1, "max_vlan_count": 1000}
 
     def system(self):
         return {}
@@ -139,7 +148,6 @@ class Ports:
                 "rx_bytes": rx_b, "tx_bytes": tx_b, "rx_packets": rx_p, "tx_packets": tx_p,
                 "rx_broadcast": rx_p // 200, "tx_broadcast": tx_p // 150, "rx_multicast": rx_p // 50,
                 "tx_multicast": tx_p // 40, "rx_dropped": 0, "tx_dropped": 0, "rx_errors": 0, "tx_errors": 0,
-                "satisfaction": 100 if up else 0, "satisfaction_reason": 0,
                 "stp_edge_port": not sfp, "stp_pathcost": (2000 if sfp else 20000) if up else 0,
                 "stp_role": "designated" if up else "disabled", "stp_state": "forwarding" if up else "disabled",
                 "stp_state_change_count": [{"change_count": 0, "mst": 0}],
@@ -159,6 +167,18 @@ class Ports:
         return lagmirror.annotate(rows, self.lags)
 
 
+def satisfaction(row):
+    """(satisfaction, satisfaction_reason) as a UniFi switch scores a port, up or down: 100, less 10 (reason bit 1)
+    once it has dropped packets, less 15 (bit 2) once it has counted errors. From disunified's sample of 30 switches
+    (MIT; NOTICE), confirmed on a USW-Pro-24-PoE on Network 11.2 (down ports 100 or 90, up ports 100, 90 and 75)."""
+    score, reason = 100, 0
+    if row.get("rx_dropped", 0) + row.get("tx_dropped", 0) > 0:
+        score, reason = score - 10, reason | 1
+    if row.get("rx_errors", 0) + row.get("tx_errors", 0) > 0:
+        score, reason = score - 15, reason | 2
+    return score, reason
+
+
 def with_environment(body, env):
     """Overlay what a backend really reads (temperature, fan, supply budget); a None value drops the made-up field."""
     body.update({k: v for k, v in env.items() if v is not None})
@@ -170,6 +190,8 @@ def with_environment(body, env):
 def payload(state, ports, ip):
     now = time.time()
     table = ports.table()
+    for row in table:
+        row["satisfaction"], row["satisfaction_reason"] = satisfaction(row)
     real = ports.system()
     uptime = DEVICE.uptime(real.get("uptime", int(now - BOOT)), now)
     mem_total, mem_used = real.get("mem_total", 134217728), real.get("mem_used", 52428800)
@@ -200,11 +222,14 @@ def payload(state, ports, ip):
                       "mem_total": mem_total, "mem_used": mem_used, "mem_buffer": 0},
         "system-stats": {"cpu": real.get("cpu") or f"{random.uniform(5, 15):.1f}",
                          "mem": f"{100 * mem_used / mem_total:.1f}", "uptime": str(uptime)},
-        "switch_caps": {"feature_caps": 79211519, "feature_caps2": 97, "max_vlan_count": 1000,
-                        "max_mirror_sessions": 1, "max_aggregate_sessions": 13, "stp_caps": 11,
-                        "igmp_snoop_caps": 15, "storm_control_caps": 1},
-        "hw_caps": 24, "fw_caps": 2806578725, "fw2_caps": 1114112, "fw3_caps": 66,
+        **caps_fields(ports),
     }, ports.environment())
+
+
+def caps_fields(backend):
+    """Capability claims for what the backend really does (capabilities.py). No udapi_version or udapi_caps: the
+    agent runs no UDAPI config plane, and Network 10.6.109 stores the claims without them (docs/protocol.md)."""
+    return capabilities.inform_fields(getattr(backend, "features", ()), **getattr(backend, "limits", {}))
 
 
 def local_ip():
@@ -301,6 +326,13 @@ def handle(reply, state, backend):
     return 10
 
 
+def console(backend):
+    """The backend's CLI for an SSH login with the site's credentials, only with FAKE_CONSOLE=1. Off by default: the
+    controller's debug console does not use it (that is WebRTC, cmd build-ssh-session), so it would only be a second
+    way in."""
+    return getattr(backend, "shell", None) if os.environ.get("FAKE_CONSOLE", "0") == "1" else None
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     # asyncssh logs each command in full at INFO, which would print the authkey from set-adopt.
@@ -337,9 +369,7 @@ def main():
             ports.apply(text)
         except Exception as exc:
             log.info("backend apply at start failed: %s", exc)
-    # FAKE_CONSOLE=0: no console at all, for a switch where nobody should reach its CLI through the agent.
-    shell = getattr(ports, "shell", None) if os.environ.get("FAKE_CONSOLE", "1") == "1" else None
-    sshd.start(on_adopt, STATE_DIR, auth=AUTH, shell=shell, adopt_guard=getattr(ports, "adopt_guard", None))
+    sshd.start(on_adopt, STATE_DIR, auth=AUTH, shell=console(ports), adopt_guard=getattr(ports, "adopt_guard", None))
     log.info("fake %s %s at %s, adopted=%s", MODEL, MAC, INFORM_URL, state["adopted"])
     wait = 1
     while True:

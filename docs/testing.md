@@ -50,5 +50,11 @@ own device database, `/usr/lib/unifi/dl/uidb/uidb.json`.
   `mirror_port=<source>` on the destination port (docs/cisco.md, "Aggregation and mirroring").
 - Link aggregation needs `aggregate_members` in the port override on 10.6 (`aggregate_num_ports` is refused with
   `InvalidAggregateMember`); jumbo frames are refused per device and set on the site's `global_switch` setting.
+- A second, scratch agent next to a running one (same container, its own `STATE_DIR` and a made-up `02:...`
+  `FAKE_MAC`) cannot take SSH port 22, so the controller's SSH adoption reaches the other agent, which refuses the
+  factory login, and the device ends ADOPT_FAILED (delete it with `cmd/sitemgr delete-device`). Reporting a
+  `FAKE_IP` outside the controller's subnet makes the controller log "discovered via L3 inform, skip SSH adoption"
+  and adopt over inform instead; `INFORM_URL` must then name the controller by IP ("invalid inform_ip <name>"
+  otherwise). Stop the scratch process before deleting its device, or it comes straight back.
 - The self-hosted controller now advertises UniFi OS Server, which may be the way to test against Network 11.x
   without a console.

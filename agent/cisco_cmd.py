@@ -6,6 +6,11 @@
   power-cycle on a port      the tested Catalysts have no PoE. With CISCO_POWERCYCLE_BOUNCE=1 the link is bounced
                              instead: shutdown, CISCO_POWERCYCLE_PAUSE seconds (default 5), no shutdown. Never on
                              the uplink or a port that is already shut down.
+  port-recovery on a port    the UI's Re-enable for a port held by BPDU guard or loop protection: shutdown and
+                             no shutdown, only if IOS shows the port err-disabled right then (a working port is
+                             never bounced). Run whatever CISCO_APPLY says, like locate: it is an operator's action.
+  clear-counters on a port,  clear counters <port> / clear counters, answering IOS's [confirm]. The controller's
+  clear-all-counters         Reset Stats (cmd/devmgr clear-switch-port-counters / clear-switch-counters).
   reboot                     reload, only with CISCO_ALLOW_RELOAD=1 (default: logged). The running config is not
                              saved first, and the agent pushes the controller's config again once the switch is back.
   an SSH shell on the agent  the Catalyst's own CLI over SSH, after a banner that says so (sshd.py allows it only
@@ -20,6 +25,8 @@ import re
 import time
 
 import asyncssh
+
+import cisco_portstate
 
 log = logging.getLogger("fakeswitch.cisco")
 
@@ -131,6 +138,11 @@ class Commands:
                 asyncio.run(self.locate(cmd == "set-locate"))
             elif cmd == "power-cycle":
                 self.power_cycle(reply.get("port"))
+            elif cmd == "port-recovery":
+                # The device's command carries "port"; "port_idx" is what the UI posts to the controller.
+                self.port_recovery(reply.get("port", reply.get("port_idx")))
+            elif cmd in ("clear-counters", "clear-all-counters"):
+                self.clear_counters(reply.get("port") if cmd == "clear-counters" else None)
             else:
                 log.info("cmd %s: not translated for Cisco", cmd)
         except (OSError, asyncssh.Error, TimeoutError) as exc:
@@ -198,6 +210,56 @@ class Commands:
                 log.info("power-cycle %s: no shutdown failed (%s), attempt %d", ifname, exc, attempt)
             await asyncio.sleep(5)
         log.info("power-cycle %s: PORT LEFT SHUT DOWN; run 'no shutdown' on it by hand", ifname)
+
+    def _ifname(self, cmd, port):
+        try:
+            return self.b.ports[int(port) - 1]
+        except (TypeError, ValueError, IndexError):
+            log.info("%s: no port %r in the port map", cmd, port)
+            return None
+
+    def port_recovery(self, port):
+        ifname = self._ifname("port-recovery", port)
+        if ifname:
+            asyncio.run(self._recover(ifname))
+            self.b._stp_t = 0   # read the port's state again at the next inform
+
+    async def _recover(self, ifname):
+        async with self.ios() as ios:
+            held = cisco_portstate.parse_errdisabled(await ios.run(cisco_portstate.ERRDISABLED))
+            if ifname not in held:
+                log.info("port-recovery %s: IOS does not hold it err-disabled; nothing done", ifname)
+                return
+            errors = ios_errors(await ios.config([f"interface {ifname}", "shutdown", "no shutdown"]))
+            still = cisco_portstate.parse_errdisabled(await ios.run(cisco_portstate.ERRDISABLED))
+        if errors:
+            log.info("port-recovery %s: IOS: %s", ifname, "; ".join(errors))
+        elif ifname in still:
+            log.info("port-recovery %s (%s): shutdown / no shutdown sent, IOS still holds it", ifname, held[ifname])
+        else:
+            log.info("port-recovery %s: re-enabled (was err-disabled by %s)", ifname, held[ifname])
+
+    def clear_counters(self, port):
+        """Zero one port's counters (port given) or every port's."""
+        ifname = None
+        if port is not None:
+            ifname = self._ifname("clear-counters", port)
+            if not ifname:
+                return
+        asyncio.run(self._clear(ifname))
+
+    async def _clear(self, ifname):
+        async with self.ios() as ios:
+            ios.send(f"clear counters {ifname}\n" if ifname else "clear counters\n")
+            i, out = await ios.expect(CONFIRM, PROMPT)
+            if i == 0:
+                ios.send("\r")
+                _, out = await ios.expect(PROMPT)
+        errors = ios_errors(out)
+        if errors:
+            log.info("clear counters %s: IOS: %s", ifname or "(all)", "; ".join(errors))
+        else:
+            log.info("clear counters: %s zeroed", ifname or "every interface's counters")
 
     def reboot(self, reply):
         """True when the switch is reloading."""

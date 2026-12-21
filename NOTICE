@@ -1,0 +1,43 @@
+unifi-switch-bridge includes material from the following projects.
+
+unifi-emu (https://github.com/oddparts/unifi-emu)
+-------------------------------------------------
+Copyright (c) 2026 James Braid, MIT License (text below).
+
+Taken for the capability claims (docs/protocol.md, "Capabilities"): the bit names and values of
+catalog/capability_bits.json (fw_caps, hw_caps, sys_error_caps and the switch_caps families feature_caps,
+feature_caps2, stp_caps, storm_control_caps, vlan_caps, igmp_snoop_caps), ported to Python constants in
+agent/capabilities.py. From its docs/PROTOCOL.md (no code): the device command names port-recovery, clear-counters
+and clear-all-counters. Each checked against a Network 10.6 controller before use.
+
+disunified (https://github.com/TechBlueprints/disunified)
+---------------------------------------------------------
+Copyright (c) 2026 Clint Goudie-Nice (TechBlueprints), MIT License (text below).
+
+Taken (no code): the port satisfaction rule (internal/device/tables.go: 100, less 10 for drops, less 15 for
+errors), reimplemented in agent/fakeswitch.py; the meanings of the anomalies bits and of error_disabled_reason
+(internal/device/caps.go), used in agent/cisco_portstate.py; the aggregate fields of a real UniFi switch's port
+table (lag_member, aggregate_num_ports, lacp_state, partner_system_id), used in agent/cisco_lagmirror.py. Each
+checked against a Network 10.6 controller, and the satisfaction rule against a USW-Pro-24-PoE, before use.
+
+The MIT License text, for both:
+
+    MIT License
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
