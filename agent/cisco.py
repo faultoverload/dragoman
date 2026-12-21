@@ -26,6 +26,7 @@ import urllib.request
 
 import asyncssh
 
+from backend import Backend
 import cisco_drift as drift
 import cisco_seed
 import controller_api
@@ -311,7 +312,7 @@ def mbps(speed_bps):
     return 10000 if s >= 10_000_000_000 else 1000 if s >= 1_000_000_000 else 100 if s >= 100_000_000 else 10 if s else 0
 
 
-class CiscoBackend:
+class CiscoBackend(Backend):
     # What the translator honours (capabilities.py); each is in docs/cisco.md with its IOS form. Partly: storm
     # control (unknown unicast is logged, not sent) and port security (an empty MAC list leaves the port open).
     features = frozenset({
@@ -436,7 +437,7 @@ class CiscoBackend:
                 **cisco_stp.port_fields(stp.get(name), up, any(l.startswith("spanning-tree portfast")
                                                                 for l in applied.get(name, []))),
                 "stp_state_change_count": [{"change_count": 0, "mst": 0}],
-                "mac_table": mt, "mac_table_count": len(mt), "port_poe": False, "poe_caps": 0,
+                "mac_table": mt, "mac_table_count": len(mt),
                 # A cage with no module reports sfp_found false; a module's identity and DOM come from the switch.
                 **(modules.get(name) or ({"sfp_found": False} if sfp else {})),
             })
@@ -513,9 +514,7 @@ class CiscoBackend:
         out = {"has_temperature": env.get("has_temperature", False), "has_fan": env.get("has_fan", False),
                "overheating": env.get("overheating", False),
                "general_temperature": env.get("general_temperature"),   # None drops the made-up value
-               "fan_level": None,   # a 3850 reports no fan speed, so none is shown (docs/cisco.md)
-               # No PoE on the tested Catalysts, and the supply rating is not a PoE budget.
-               "total_max_power": 0}
+               "fan_level": None}   # a 3850 reports no fan speed, so none is shown (docs/cisco.md)
         for name, state in env.get("psus", []):
             if self._psu.get(name) not in (None, state):
                 log.info("%s: %s -> %s", name, self._psu[name], state)

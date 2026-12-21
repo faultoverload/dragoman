@@ -167,7 +167,7 @@ Settings arrive as a whole new `system_cfg` in `setparam`. Lines that changed, p
 | Rename the device | `resolv.host.1.name=<name>`; the controller drops spaces, dots, underscores and non-ASCII from the name first |
 | A new VLAN network on the site | `switch.vlan.N.id=30`, `.mode=tagged`, `.status=enabled` |
 | Port native VLAN 30, nothing tagged | `switch.port.4.pvid=30`, `switch.vlan.1.port.4.mode=exclude`, `switch.vlan.2.port.4.mode=untagged` |
-| PoE off | `switch.port.5.poe=shutdown` (was `auto`) |
+| PoE off | `switch.port.5.poe=shutdown` (was `auto`); passive 24 V and passthrough under PoE, below |
 | Forced 2.5G full duplex | `switch.port.7.speed=2500`, `.autoneg=disabled`, `.duplex=enabled`, `.ld_mode=disabled` |
 | Port name | `switch.port.8.name=Office AP` |
 | Link aggregation, ports 9-10 | `switch.port.{9,10}.opmode=aggregate`, `.lag=1` |
@@ -255,7 +255,8 @@ are from the API and unconfirmed in an inform. Top level: `has_temperature`, `ge
 
 ## One-off messages
 
-What the agent does with them (`agent/oneoff.py`; the backend does the hardware part, `docs/cisco.md`):
+What the agent does with them (`agent/oneoff.py`; `agent/backend.py` hands each `cmd` to the backend's hook, the
+backend does the hardware part, `docs/cisco.md`):
 
 - Locate: the inform reports `locating: true` from `set-locate` until `unset-locate` or a restart (the lab
   controller's device record follows: `locating` true after `set-locate`, false after `unset-locate`).
@@ -265,8 +266,21 @@ What the agent does with them (`agent/oneoff.py`; the backend does the hardware 
   Catalyst backend clears the switch's counters; the simulated backend ignores both.
 - Re-enable: `{"cmd": "port-recovery", "port": N}` (the UI posts `port_idx`), only under the conditions in "Port
   alerts" below. The Catalyst backend bounces the port if IOS holds it err-disabled.
-- Per-port locate: `set-port-locate` posted to `cmd/devmgr` with `port_idx` answered ok on 10.6.109 and nothing
-  reached the device. The UI posts it to `cmd/devmgr/port-locate` with `port_idx_list`; not tried.
+- PoE power cycle: `{"cmd": "power-cycle", "port": N}`, only for a port that reports PoE and is powering a device
+  (`poe_enable`); any other port, a port with PoE off included, gets `api.err.InvalidTargetPort` (PoE, below).
+- Per-port locate: only for a device that claims Etherlighting with per-port locate (`feature_caps` ETHERLIGHTING,
+  `switch_caps.etherlight_caps` PORT_LOCATE). With both claimed, a scratch device on 10.6.109 received `cmd/devmgr`
+  `set-port-locate` with `port_idx_list: [5]` (also posted to `cmd/devmgr/port-locate`) as
+  `{"cmd": "set-port-locate", "ports": [{"0515FF": [5]}]}`, a colour and its ports, and `unset-port-locate` as
+  `{"cmd": "unset-port-locate"}` with no port; `set-port-locate` with a single `port_idx` arrived as that unset.
+  Without the claims nothing reaches the device. No backend claims Etherlighting (it would offer LED settings that
+  do nothing), so per-port locate is not offered.
+- Cable test: no UniFi controller we have offers one. Network 10.6.109's device manager has no such command (its
+  switch commands, read from the application: `clear-switch-port-counters`, `clear-switch-counters`,
+  `clear-all-switch-counters`, `port-recovery`, `power-cycle`, `rps-port-recovery`, `set-port-locate`,
+  `unset-port-locate`), its web app has no cable test, and the 11.2.51 application on a UDM Pro has the same
+  command names and no cable test either. `cmd/devmgr` with `cable-test` and a port answers ok and sends nothing.
+  disunified lists `cable-test` (TDR) as not applicable for its switches as well.
 - Restart: the simulated backend resets its uptime; the Catalyst backend reloads only when allowed.
 - Upgrade: ignored by default, so the controller keeps offering the update. A scheduled one (the site's nightly
   auto-upgrade, `mgmt.auto_upgrade`) is worse: 10.6.109 sent `upgrade` again on every inform, showed the device as
@@ -276,6 +290,65 @@ What the agent does with them (`agent/oneoff.py`; the backend does the hardware 
   informs show it as disconnected, as during a real upgrade), then an uptime that starts again and the requested
   version. Nothing is downloaded. The version is kept in `state.json` while `FAKE_VERSION` stays the same.
   Not yet watched against a controller: whether it clears the pending update without anything else.
+
+`cmd/devmgr` answers ok for a command name it does not know, so an ok proves nothing; only the device's message log
+does. Commands a switch never receives, or receives only for a capability no backend claims, are listed in
+`backend.NOT_OFFERED` with the reason and logged as not supported if one ever arrives: `cable-test`,
+`set-port-locate` / `unset-port-locate`, `rps-port-recovery` (redundant power supply port, `hw_caps` RPS),
+`speed-test` and `ping-test` (gateway commands, `usg2_caps`), the debug terminal's `build-ssh-session`,
+`get-sdp-offer`, `ssh-sdp-answer` and `close-ssh-session` (`fw_caps` UTERM), `show-lcm-tracker` /
+`hide-lcm-tracker` (touch screen, `hw_caps` LCM), `set-etherlight-mode`, and `send-crashlog`, `send-trace`,
+`send-recovery` (artifact uploads; the agent keeps none). Any other unknown `cmd` is logged the same way.
+
+## PoE
+
+What the controller sends and reads for a PoE port, tried on 10.6.109 with a scratch simulated switch whose
+copper ports claimed `poe_caps` 47 (802.3af, at, bt type 3, passive 24 V and passthrough), and with the lab's
+simulated switch (`poe_caps` 35):
+
+| Port override `poe_mode` | `system_cfg` |
+|---|---|
+| `auto` (and no override) | `switch.port.N.poe=auto` |
+| `off` | `switch.port.N.poe=shutdown` |
+| `pasv24` | `switch.port.N.poe=passive24v`; nothing at all for a port without the `poe_caps` PASV24 bit (4): the API answers ok and the line stays as it was |
+| `passthrough` | `switch.port.N.poe=passthrough`; likewise only with the PASSTHROUGH bit (8) |
+
+A port the device reports without PoE (`port_poe: false`, as the SFP+ cages and every Catalyst port) gets no `poe`
+line. The controller shows the PoE budget from the inform's `total_max_power` (watts) and the power used from the ports'
+`poe_power`. Its device record's port `poe_mode` follows its own setting, not the device's report: a device that
+refused `passive24v` (an earlier build) still showed `pasv24` there.
+
+Power cycle: `api.err.InvalidTargetPort` for a port that is not powering a device, a port with PoE off included;
+for a powered port the device receives `{"cmd": "power-cycle", "port": N}` on its next inform. The simulated
+backend then reports the port with no power and its link down for `FAKE_POE_CYCLE` seconds, and the controller
+showed it powered again once that was over.
+
+The poe_caps bits (unifi-emu's catalog, NOTICE): 1 802.3af, 2 802.3at, 4 passive 24 V, 8 passthrough, 16 fixed
+passthrough, 32 802.3bt type 3, 64 802.3bt type 4.
+
+## Backends
+
+`agent/backend.py` is the contract between the agent and a switch: an abstract class with docstrings, which the
+simulated switch (`fakeswitch.Ports`) and the Catalyst backend (`cisco.CiscoBackend`) subclass. A backend
+implements `tick()`, `table()` and `apply(system_cfg)`, and overrides what its hardware can do of the rest:
+
+| Method | What |
+|---|---|
+| `tick()` | housekeeping between informs (drift checks, retries) |
+| `table()` | the port table: link, speed, counters, MAC table, STP state per port (PoE fields are added by the agent) |
+| `system()`, `lldp()`, `environment()` | uptime, CPU and memory; LLDP neighbours; temperature, fan and other top-level fields |
+| `apply(system_cfg)` | configure the switch; True, False (refused lines) or None (broke off); the cfgversion is reported only after True. A PoE backend applies the `poe` lines with `apply_poe()` |
+| `adopted()`, `adopt_guard(login, url)`, `reboot(reply)`, `shell` | a new adoption; refusing one; the controller's Restart (None: nothing to restart, the agent restarts its uptime); the SSH console |
+| `features`, `limits`, `capabilities()` | the claims: the inform's capability fields are computed from these alone |
+| `command(reply)` | a controller `cmd`, dispatched to `locate(on)`, `power_cycle(port)`, `port_recovery(port)`, `clear_counters(port or None)`; the rest is logged as not supported |
+| `poe_ports()`, `poe_budget()`, `poe_status()`, `set_poe_mode(port, mode)` | which ports have PoE and their `poe_caps`, the budget in watts, per-port readings (mode, power on, class, W, V, mA), and setting a mode (`auto`, `off`, `pasv24`, `passthrough`) |
+
+A port not in `poe_ports()` reports `port_poe: false` and `poe_caps: 0`, so the controller offers no PoE controls
+and no power cycle for it; `total_max_power` is `poe_budget()` (0 without PoE). The Catalyst backend has no PoE.
+The simulated one has PoE on its copper ports (`FAKE_POE_PORTS`, `FAKE_POE_CAPS`, `FAKE_POE_BUDGET`): made-up
+powered devices on half its connected ports, a steady draw each, power given to the lowest port numbers first
+while the budget lasts, and a port whose device has no power (PoE off, a power cycle, over budget) reports its
+link down.
 
 ## Device SSH
 

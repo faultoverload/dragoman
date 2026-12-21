@@ -186,6 +186,12 @@ SPEC = [
     Setting("FAKE_FEATURES", "the Catalyst's", "sim", features,
             "What it claims to the controller, a comma list of `capabilities.FEATURES` names (default: what the "
             "Catalyst backend honours; empty claims nothing).", empty_ok=True),
+    Setting("FAKE_POE_PORTS", "all copper ports", "sim", integer(0, 64),
+            "PoE on the first this many copper ports (`0` for none)."),
+    Setting("FAKE_POE_CAPS", "35", "sim", integer(0, 255),
+            "Their `poe_caps` bits (35: 802.3af, at and bt type 3; add 4 for passive 24 V, 8 for passthrough)."),
+    Setting("FAKE_POE_BUDGET", "400", "sim", integer(0, 10000), "The PoE budget in watts."),
+    Setting("FAKE_POE_CYCLE", "5", "sim", number(0), "Seconds a power cycle cuts a port's power."),
     # Catalyst backend
     Setting("CISCO_HOST", None, "cisco", host, "The Catalyst's management address.", required=True),
     Setting("CISCO_USER", None, "cisco", None, "Its login (privilege 15).", required=True),

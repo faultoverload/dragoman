@@ -460,9 +460,7 @@ class AgentLoopTest(unittest.TestCase):
         self.assertEqual(fakeswitch.AUTH.check("ubnt", "ubnt"), "factory")
 
     def test_locate_survives_a_refused_restart(self):
-        backend = mock.Mock(**{"reboot.return_value": False})
-        backend.table, backend.system, backend.lldp = self.ports.table, self.ports.system, self.ports.lldp
-        backend.environment, backend.features, backend.limits = self.ports.environment, frozenset(), {}
+        backend = mock.Mock(wraps=self.ports, table_stale=False, **{"reboot.return_value": False})
         fakeswitch.handle({"_type": "cmd", "cmd": "set-locate"}, self.state, backend)
         self.assertTrue(fakeswitch.payload(self.state, backend, "192.0.2.10")["locating"])
         fakeswitch.handle({"_type": "reboot", "reboot_type": "soft"}, self.state, backend)

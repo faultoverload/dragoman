@@ -151,6 +151,10 @@ the two differ or when the code reads a variable that is not in it.
 | `FAKE_COPPER_SPEED` | `1000` | sim | Copper link speed in Mbit/s. |
 | `FAKE_CLIENTS` | `0` | sim | This many made-up clients on its connected ports. |
 | `FAKE_FEATURES` | the Catalyst's | sim | What it claims to the controller, a comma list of `capabilities.FEATURES` names (default: what the Catalyst backend honours; empty claims nothing). |
+| `FAKE_POE_PORTS` | all copper ports | sim | PoE on the first this many copper ports (`0` for none). |
+| `FAKE_POE_CAPS` | `35` | sim | Their `poe_caps` bits (35: 802.3af, at and bt type 3; add 4 for passive 24 V, 8 for passthrough). |
+| `FAKE_POE_BUDGET` | `400` | sim | The PoE budget in watts. |
+| `FAKE_POE_CYCLE` | `5` | sim | Seconds a power cycle cuts a port's power. |
 | `CISCO_HOST` | required | cisco | The Catalyst's management address. |
 | `CISCO_USER` | required | cisco | Its login (privilege 15). |
 | `CISCO_PW` | required | cisco | Its password. Keep it in an env file. |

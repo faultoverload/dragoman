@@ -44,6 +44,13 @@ feature_caps2, stp_caps, storm_control_caps, vlan_caps, igmp_snoop_caps), ported
 agent/capabilities.py. From its docs/PROTOCOL.md (no code): the device command names port-recovery, clear-counters
 and clear-all-counters. Each checked against a Network 10.6 controller before use.
 
+Taken for the backend contract and PoE (docs/protocol.md, "One-off messages", "PoE"): the port_table poe_caps bit
+names and values from catalog/capability_bits.json (UNIFI_POE_CAP), as constants in agent/backend.py; the gating of
+per-port locate on switch_caps.etherlight_caps PORT_LOCATE from the same file; and from its docs/PROTOCOL.md (no
+code) the names of the commands a switch is never sent (set-etherlight-mode, send-crashlog, send-trace,
+send-recovery, show-lcm-tracker, hide-lcm-tracker, rps-port-recovery). PoE modes and per-port locate were checked
+against a Network 10.6 controller before use.
+
 The MIT License text, for both:
 
     MIT License
