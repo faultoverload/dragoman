@@ -22,7 +22,10 @@ import urllib.request
 
 import cisco_lagmirror as lagmirror
 import inform
+import lifecycle
+import mactimes
 import oneoff
+import rates
 import sshd
 from devauth import DeviceAuth
 from redact import redact
@@ -43,13 +46,19 @@ COPPER_MEDIA = os.environ.get("FAKE_COPPER_MEDIA", "GE")
 COPPER_CAPS = int(os.environ.get("FAKE_COPPER_CAPS", "1048623"))
 COPPER_SPEED = int(os.environ.get("FAKE_COPPER_SPEED", "1000"))
 NUM_PORTS = COPPER_PORTS + SFP_PORTS
+CLIENTS = int(os.environ.get("FAKE_CLIENTS", "0"))   # made-up clients (02:00:00:...) on the simulated ports
 FLAGS = inform.ENCRYPTED | inform.GCM | inform.ZLIB
+# A run of empty-body HTTP 400s on the adopted key means the controller forgot the device (lifecycle.py).
+FORGET_ON_REJECT = os.environ.get("FAKE_FORGET_ON_REJECT", "1") == "1"
 
 log = logging.getLogger("fakeswitch")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 BOOT = time.time()
 DEVICE = oneoff.Device(VERSION)   # locate flag, pretended upgrades
 AUTH = DeviceAuth()               # the SSH login: factory until the controller's config names the site's
+LEARN = mactimes.LearnTimes()     # MAC learn times; main() gives it its file in STATE_DIR
+RATES = rates.Rates()             # per-port byte rates
+REJECTED = lifecycle.RejectedKey(act=FORGET_ON_REJECT)
 
 
 def load_state():
@@ -100,8 +109,11 @@ class Ports:
         return {}
 
     def apply(self, system_cfg):
+        """Configure the switch; True when it took the config (cisco.py also returns False for lines the switch
+        refused and None for a push that broke off; the agent reports the cfgversion only after True)."""
         # The simulated switch has no hardware to configure, but it reports aggregation back as a real one does.
         self.lags = lagmirror.lags(lagmirror.ports_from_text(system_cfg))
+        return True
 
     def command(self, reply):
         pass
@@ -114,6 +126,11 @@ class Ports:
         self.counters = {i: [0, 0, 0, 0] for i in self.rate}  # rx_bytes, tx_bytes, rx_packets, tx_packets
         self.last = time.time()
         self.lags = {}
+        # FAKE_CLIENTS made-up client MACs, spread over the connected copper ports (learn times: mactimes.py).
+        copper = sorted(p for p in self.up if p <= COPPER_PORTS) or [1]
+        self.clients = {}
+        for n in range(CLIENTS):
+            self.clients.setdefault(copper[n % len(copper)], []).append(f"02:00:00:{n >> 8 & 0xff:02x}:{n & 0xff:02x}:01")
 
     def tick(self):
         now = time.time()
@@ -143,7 +160,9 @@ class Ports:
                 "stp_edge_port": not sfp, "stp_pathcost": (2000 if sfp else 20000) if up else 0,
                 "stp_role": "designated" if up else "disabled", "stp_state": "forwarding" if up else "disabled",
                 "stp_state_change_count": [{"change_count": 0, "mst": 0}],
-                "mac_table": [], "mac_table_count": 0, "port_poe": not sfp,
+                "mac_table": [{"mac": m, "vlan": 1, "static": False, "age": random.randint(0, 20)}
+                              for m in self.clients.get(i, []) if up],
+                "mac_table_count": len(self.clients.get(i, [])) if up else 0, "port_poe": not sfp,
                 "poe_caps": 0 if sfp else 35,
             }
             if sfp:
@@ -169,7 +188,7 @@ def with_environment(body, env):
 
 def payload(state, ports, ip):
     now = time.time()
-    table = ports.table()
+    table = RATES.apply(LEARN.apply(ports.table(), now), now, stale=getattr(ports, "table_stale", False))
     real = ports.system()
     uptime = DEVICE.uptime(real.get("uptime", int(now - BOOT)), now)
     mem_total, mem_used = real.get("mem_total", 134217728), real.get("mem_used", 52428800)
@@ -179,10 +198,12 @@ def payload(state, ports, ip):
     return with_environment({
         "mac": MAC, "serial": serial, "model": MODEL, "model_display": MODEL_DISPLAY,
         "version": DEVICE.version(state),
-        "hostname": HOSTNAME, "ip": ip, "netmask": "255.255.255.0", "inform_url": state["inform_url"],
+        # The controller refuses a hostname in inform_url ("invalid inform_ip", HTTP 400): report an IP literal.
+        "hostname": HOSTNAME, "ip": ip, "netmask": "255.255.255.0",
+        "inform_url": lifecycle.ip_literal(state["inform_url"]),
+        # State 2 once adopted, as in every real inform we have (docs/protocol.md, "Adoption").
         "default": not adopted, "state": 2 if adopted else 1, "discovery_response": False,
-        "cfgversion": state["cfgversion"], "cfgversion_effective": state["cfgversion"],
-        "cfgversion_saved": state["cfgversion"],
+        **lifecycle.ConfigApply(state).report(),   # cfgversion (only what was applied), commit_errors
         "architecture": "armv7l", "kernel_version": "3.6.5", "board_rev": 20, "bootrom_version": "usw-lab",
         "manufacturer_id": 61, "required_version": "4.3.22", "required_versions": ["4.3.22"],
         **({"sysid": SYSID} if SYSID else {}),
@@ -217,11 +238,52 @@ def local_ip():
         return s.getsockname()[0]
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 30x answer to an inform is an error, never followed: only the controller's own mgmt_cfg or set-adopt moves
+    the agent to another inform URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
 def post(url, body):
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/x-binary", "User-Agent": "AirControl Agent v1.0"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return resp.status, resp.read()
+    with OPENER.open(req, timeout=15) as resp:
+        raw = resp.read(inform.MAX_PACKET + 1)
+        if len(raw) > inform.MAX_PACKET:
+            raise inform.InformError(f"answer over {inform.MAX_PACKET} bytes")
+        return resp.status, raw
+
+
+def take_mgmt(mgmt, state, backend):
+    """The key and inform URL from a mgmt_cfg (lifecycle.py). Returns False when an adoption over inform is refused
+    (the backend's adopt_guard), in which case nothing else of the reply is taken."""
+    key = mgmt.get("authkey")
+    if key and key != state["authkey"]:
+        if lifecycle.accept_authkey(state, key):
+            guard = getattr(backend, "adopt_guard", None)
+            reason = guard("inform") if guard else None
+            if reason:
+                log.info("adoption over inform refused: %s", reason)
+                return False
+            state["authkey"], state["adopted"] = key, True
+            log.info("adoption over inform: new key received")
+        else:
+            log.info("mgmt_cfg carries another authkey while this device is adopted: ignored (only a device on the "
+                     "default key takes one)")
+    for name in ("mgmt.servers.1.url", "servers.1.url"):
+        url = mgmt.get(name)
+        if url and url != state["inform_url"]:
+            problem = lifecycle.url_problem(url)
+            if problem:
+                log.info("mgmt_cfg inform URL ignored: %s", problem)
+            else:
+                state["inform_url"] = url
+    return True
 
 
 def record(reply, state):
@@ -238,42 +300,59 @@ def record(reply, state):
         fh.write(json.dumps(entry) + "\n")
 
 
+def answered(status, body_len, sent_key, state, backend):
+    """Every HTTP answer to an inform. A run of empty-body 400s to the adopted key is a Forget whose one setdefault
+    the agent never got: it acts as that setdefault (lifecycle.RejectedKey)."""
+    if REJECTED.note(status, body_len, sent_key != inform.DEFAULT_KEY):
+        handle({"_type": "setdefault", "_reason": "missed Forget: HTTP 400 run on the adopted key"}, state, backend)
+
+
 def handle(reply, state, backend):
     """Act on one controller reply; return the seconds to wait before the next inform."""
     kind = reply.get("_type")
     if kind == "noop":
         return int(reply.get("interval", 10))
+    if kind == "setparam":
+        mgmt = kv(reply["mgmt_cfg"]) if isinstance(reply.get("mgmt_cfg"), str) else {}
+        version = str(reply.get("cfgversion") or mgmt.get("cfgversion") or "")
+        cfg = lifecycle.ConfigApply(state)
+        if isinstance(reply.get("system_cfg"), str) and cfg.waiting(version):
+            # The config that failed, sent again with every answer until it is confirmed: nothing new to keep or
+            # log until its pause is over.
+            return 10
     record(reply, state)
     if kind == "setparam":
         names = sorted(k for k in reply if not k.startswith("_"))
         log.info("setparam with %s", ", ".join(names))
-        if "mgmt_cfg" in reply:
-            mgmt = kv(reply["mgmt_cfg"])
+        if isinstance(reply.get("mgmt_cfg"), str):
             save_text("mgmt_cfg.txt", reply["mgmt_cfg"])
-            if mgmt.get("authkey"):
-                state["authkey"] = mgmt["authkey"]
-                state["adopted"] = True
-            if mgmt.get("cfgversion"):
-                state["cfgversion"] = mgmt["cfgversion"]
-            for key in ("mgmt.servers.1.url", "servers.1.url"):
-                if mgmt.get(key):
-                    state["inform_url"] = mgmt[key]
+            if not take_mgmt(mgmt, state, backend):
+                return 10
         for key in ("system_cfg", "port_cfg"):
             if key in reply and isinstance(reply[key], str):
                 save_text(f"{key}.txt", reply[key])
                 log.info("saved %s (%d lines)", key, reply[key].count("\n") + 1)
         if isinstance(reply.get("system_cfg"), str):
             AUTH.configure(reply["system_cfg"])
-            try:
-                backend.apply(reply["system_cfg"])
-            except Exception as exc:   # a failed push must not stop the informs
-                log.info("backend apply failed: %s", exc)
+            # A config the backend did not take keeps the old cfgversion; the controller sends it again with every
+            # answer, and it is retried when its pause is over (lifecycle.ConfigApply).
+            if cfg.due(version):
+                try:
+                    ok, error = lifecycle.apply_result(backend.apply(reply["system_cfg"]))
+                except Exception as exc:   # a failed push must not stop the informs
+                    log.info("backend apply failed: %s", exc)
+                    ok, error = False, f"backend error: {exc}"
+                cfg.done(version, ok, error)
+        elif version:
+            cfg.claim(version)
         save_state(state)
-        log.info("adopted=%s cfgversion=%s", state["adopted"], state["cfgversion"])
-        return 2
+        log.info("adopted=%s cfgversion=%s%s", state["adopted"], state["cfgversion"],
+                 f" (owed: {cfg.pending['cfgversion']})" if cfg.pending else "")
+        return 10 if cfg.pending else 2
     if kind == "setdefault":
-        log.info("controller asked for factory defaults: forgetting the adoption")
+        log.info("%s: forgetting the adoption", reply.get("_reason") or "controller asked for factory defaults")
         state.update({"authkey": inform.DEFAULT_KEY, "cfgversion": "?", "adopted": False, "inform_url": INFORM_URL})
+        state.pop("pending_cfg", None)
         save_state(state)
         AUTH.reset()
         DEVICE.note_restart()
@@ -318,7 +397,11 @@ def main():
     def on_adopt(url, key):
         # Called from the SSH thread when the controller runs set-adopt / set-inform.
         with lock:
-            state["inform_url"] = url
+            problem = lifecycle.url_problem(url)
+            if problem:
+                log.info("set-adopt/set-inform URL ignored (%s); keeping the current one", problem)
+            else:
+                state["inform_url"] = url
             if key:
                 state["authkey"] = key
                 state["adopted"] = True
@@ -326,17 +409,26 @@ def main():
         log.info("adoption over SSH: inform url set, new key %s", "received" if key else "not sent")
         adopt_now.set()
 
+    LEARN.load(os.path.join(STATE_DIR, "mac-learned.json"))
     saved = os.path.join(STATE_DIR, "system_cfg.txt")
     if state["adopted"] and os.path.exists(saved):
         # Re-apply the last config the controller sent (a backend that keeps no state of its own, or one whose
-        # apply was off until now, gets the controller's settings without waiting for the next change).
+        # apply was off until now, gets the controller's settings without waiting for the next change). If that
+        # config had failed before, its cfgversion is reported once it applies.
         try:
             with open(saved) as fh:
                 text = fh.read()
             AUTH.configure(text)
-            ports.apply(text)
+            ok, error = lifecycle.apply_result(ports.apply(text))
         except Exception as exc:
             log.info("backend apply at start failed: %s", exc)
+            ok, error = False, f"backend error: {exc}"
+        if state.get("pending_cfg"):
+            owed = state["pending_cfg"]["cfgversion"]
+            lifecycle.ConfigApply(state).done(owed, ok, error)
+            if ok:
+                log.info("config %s applied at start; reporting it now", owed)
+            save_state(state)
     # FAKE_CONSOLE=0: no console at all, for a switch where nobody should reach its CLI through the agent.
     shell = getattr(ports, "shell", None) if os.environ.get("FAKE_CONSOLE", "1") == "1" else None
     sshd.start(on_adopt, STATE_DIR, auth=AUTH, shell=shell, adopt_guard=getattr(ports, "adopt_guard", None))
@@ -357,23 +449,42 @@ def main():
             url = snap["inform_url"]
             status, raw = post(url, packet)
         except urllib.error.HTTPError as exc:
-            # A controller answers 404 to a device it has not adopted yet; 400 often means a wrong key.
-            log.info("inform: HTTP %s", exc.code)
+            # A controller answers 404 to a device it has not adopted yet; 400 with an empty body to a key it does
+            # not know (a forgotten device) and to an inform_url it refuses.
+            try:
+                body_len = len(exc.read(inform.MAX_PACKET + 1) or b"")
+            except OSError:
+                body_len = -1   # unknown: not counted as an empty answer
+            log.info("inform: HTTP %s%s", exc.code, "" if body_len else " (empty)")
+            answered(exc.code, body_len, snap["authkey"], state, ports)
             wait = 10
             continue
         except OSError as exc:
             log.info("inform failed: %s", exc)
             wait = 15
             continue
+        except inform.InformError as exc:
+            log.info("inform: answer refused (%s)", exc)
+            wait = 10
+            continue
+        answered(status, len(raw), snap["authkey"], state, ports)
         if not raw:
             wait = 10
             continue
-        try:
-            _, reply_body = inform.decode(raw, state["authkey"])
-        except inform.InformError:
-            # Right after adoption the reply may still use the default key.
-            _, reply_body = inform.decode(raw, inform.DEFAULT_KEY)
-        wait = handle(json.loads(reply_body), state, ports)
+        reply = None
+        for key in (state["authkey"], inform.DEFAULT_KEY):   # right after adoption the reply may use the default key
+            try:
+                reply = json.loads(inform.decode(raw, key)[1])
+                break
+            except inform.InformError:
+                continue
+            except ValueError:
+                break
+        if not isinstance(reply, dict):
+            log.info("inform: answer not readable (%d bytes); ignored", len(raw))
+            wait = 10
+            continue
+        wait = handle(reply, state, ports)
 
 
 if __name__ == "__main__":

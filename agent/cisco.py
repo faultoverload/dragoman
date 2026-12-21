@@ -287,7 +287,7 @@ class CiscoBackend:
         self.applied_file = os.path.join(state_dir, "cisco-applied.json")
         self._sys, self._sys_t, self._lldp = {}, 0, []
         self._lags = lagmirror.members_from_record(self._applied(), self.ports)
-        self._rows = None
+        self._rows, self.table_stale, self._mac_last, self._mac_failed = None, False, {}, False
         self._psu = {}
         self.tel = cisco_telemetry.Telemetry(self.rc)
         self.cmd = cisco_cmd.Commands(self)   # locate, power-cycle, reload, console
@@ -313,7 +313,9 @@ class CiscoBackend:
             ifs = self.tel.interfaces()
         except Exception as exc:
             log.info("restconf read failed (%s); reporting the last port table", exc)
+            self.table_stale = True   # rates.py repeats the last rates instead of reading this as idle
             return self._rows or []
+        self.table_stale = False
         macs = self._macs()
         stp = self._stp_ports()
         applied = self._applied()   # the oper model has no edge leaf: fall back to the portfast we configured
@@ -382,7 +384,9 @@ class CiscoBackend:
         return self._stp
 
     def _macs(self):
-        """Dynamic MAC entries per interface from the switch's MAC table (best effort)."""
+        """Dynamic MAC entries per interface from the switch's MAC table. A failed read hands back the last good
+        table: an empty one would make every client look gone and, when it returns, newly connected (mactimes.py).
+        The table has no learn time; the agent's tracker adds `uptime`."""
         out = {}
         try:
             data = self.rc.get("Cisco-IOS-XE-matm-oper:matm-oper-data")
@@ -395,9 +399,13 @@ class CiscoBackend:
                         port = self.ports[min(self._lags[int(m.group(1))]) - 1]
                     if "dynamic" in str(e.get("mat-addr-type", "")).lower():
                         out.setdefault(port, []).append({"mac": e.get("mac", "").lower(), "vlan": int(table.get("vlan-id-number", 0) or 0),
-                                                         "static": False, "age": 0, "uptime": 0})
-        except Exception:
-            pass
+                                                         "static": False, "age": 0})
+        except Exception as exc:
+            if not self._mac_failed:
+                log.info("MAC table read failed (%s); reporting the last one until it reads again", exc)
+            self._mac_failed = True
+            return self._mac_last
+        self._mac_last, self._mac_failed = out, False
         return out
 
     def environment(self):
@@ -623,11 +631,17 @@ class CiscoBackend:
             return results, failed, saved
 
     def adopt_guard(self, login):
-        """Why an adoption over SSH is refused, or None. With applying on, an adoption with the public factory
-        login would hand the Catalyst to whichever controller ran it."""
+        """Why an adoption is refused, or None. `login` is how it came: "factory" or "site" (SSH set-adopt) or
+        "inform" (the key in mgmt_cfg). With applying on, an adoption with the public factory login would hand the
+        Catalyst to whichever controller ran it, and any new adoption pushes default port settings onto it."""
         if login == "factory" and self.apply_enabled:
             return ("factory login while CISCO_APPLY=1; set CISCO_APPLY=0 to adopt this switch, then turn applying "
                     "back on")
+        if login == "inform" and self.apply_enabled:
+            # Adoption over inform alone (lifecycle.py): no login at all, and a new adoption brings the
+            # controller's default port settings, which would be pushed straight onto the switch.
+            return ("adoption over inform while CISCO_APPLY=1; set CISCO_APPLY=0 to adopt this switch, restore its "
+                    "port settings in the controller, then turn applying back on")
         return None
 
     def command(self, reply):

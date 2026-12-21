@@ -12,6 +12,10 @@ long, `GigabitEthernet1/0/11`), and once a minute `Cisco-IOS-XE-lldp-oper` (neig
 `current-time` minus `boot-time`: both are on the switch's clock, which is often wrong), `process-cpu-oper`,
 `memory-oper`. Spanning-tree state per port, once a minute (below).
 
+A MAC entry carries no learn time on a Catalyst: it is reported with `age` 0 and the agent's tracker adds
+`uptime`, the time since it first saw the address on that port (`docs/protocol.md`, "MAC table times"). A failed
+MAC table read reports the last one read, so the clients do not look gone and then reconnected.
+
 The uplink is `CISCO_UPLINK`, or else the up port with the most learned MACs.
 
 ## Telemetry
@@ -49,6 +53,11 @@ state directory) and only the changed blocks are sent as IOS commands over SSH (
 block with an IOS error keeps its old record, so it is sent again with the next config or drift check; the
 blocks that went through are recorded. A push that breaks off records nothing; the next drift check finds what
 is missing or left over (removals included, see Drift). `CISCO_APPLY=0` logs the commands instead.
+
+The agent reports a config's cfgversion to the controller only when the push went through whole (`apply()`
+returns True; `CISCO_APPLY=0` counts as that). After refused lines (False) or a broken-off push (None) it keeps
+reporting the previous one, the controller shows the switch as Provisioning and offers the config again, and the
+agent pushes it again after 30 s, then 60, 120, ... up to 10 minutes (`docs/protocol.md`, "Lifecycle").
 
 | UniFi | IOS |
 |---|---|
@@ -210,6 +219,9 @@ Proved on the 3850-12XS (IOS-XE 16.12.07), and the traps behind the shape of the
   Found there and fixed: the 20-character prompt cut, the reload confirmation, and storm-control pps forms.
 - Re-adopting under a new `FAKE_MAC` with applying paused: the new device's default config was blocked, the
   port settings were restored in the controller, and the next config translated to "nothing to change".
+- MAC learn times and port rates on the live 3850-24T, read-only (the backend's port table read twice, 32 s apart,
+  by a separate process): 41 MAC entries reported with `uptime` 0 and then 32, `age` 0; the uplink's `bytes-r`
+  about 4 MB/s on the second read, 0.0 on the first.
 
 ## Spanning tree
 

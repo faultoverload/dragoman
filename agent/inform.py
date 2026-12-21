@@ -16,6 +16,9 @@ unofficial UniFi guide, checked against our own captures (docs/protocol.md):
 Encryption is AES-128 with the device's authkey (32 hex characters): CBC with PKCS#7 padding, or GCM with
 the 40-byte header as associated data and the 16-byte tag at the end of the payload. Compression is applied
 before encryption. A device that is not adopted uses the well-known default key below.
+
+Size caps: a packet over MAX_PACKET or a payload that would decompress to more than MAX_PAYLOAD is refused before
+it is expanded (a controller's answer is a few tens of kilobytes; a real switch's inform about 10 KB).
 """
 
 import os
@@ -36,6 +39,8 @@ DEFAULT_KEY = "ba86f2bbe107c7c57eb5f2690775c712"
 
 ENCRYPTED, ZLIB, SNAPPY, GCM = 0x01, 0x02, 0x04, 0x08
 HEADER = struct.Struct(">4sI6sH16sII")  # 40 bytes
+MAX_PACKET = 2 * 1024 * 1024
+MAX_PAYLOAD = 8 * 1024 * 1024
 
 
 class InformError(ValueError):
@@ -54,6 +59,8 @@ def decode(packet, key_hex):
     """Return (header dict, payload bytes) for one packet. Raises InformError on a bad packet or key."""
     if len(packet) < HEADER.size:
         raise InformError("short packet")
+    if len(packet) > MAX_PACKET:
+        raise InformError(f"packet over {MAX_PACKET} bytes")
     magic, pver, mac, flags, iv, dver, length = HEADER.unpack_from(packet)
     if magic != MAGIC:
         raise InformError("bad magic")
@@ -77,11 +84,42 @@ def decode(packet, key_hex):
     if flags & SNAPPY:
         if snappy is None:
             raise InformError("snappy payload but python-snappy is not installed")
-        body = snappy.decompress(body)
+        if snappy_length(body) > MAX_PAYLOAD:
+            raise InformError(f"snappy payload expands past {MAX_PAYLOAD} bytes")
+        try:
+            body = snappy.decompress(body)
+        except Exception as exc:
+            raise InformError("bad snappy payload") from exc
     elif flags & ZLIB:
-        body = zlib.decompress(body)
+        body = inflate(body)
     hdr = {"packet_version": pver, "mac": mac_str(mac), "flags": flags, "payload_version": dver}
     return hdr, body
+
+
+def inflate(body, limit=None):
+    """zlib-decompress, refusing to produce more than `limit` bytes (MAX_PAYLOAD) or a truncated stream."""
+    limit = limit or MAX_PAYLOAD
+    d = zlib.decompressobj()
+    try:
+        out = d.decompress(body, limit + 1)
+    except zlib.error as exc:
+        raise InformError(f"bad zlib payload ({exc})") from exc
+    if len(out) > limit or d.unconsumed_tail:
+        raise InformError(f"zlib payload expands past {limit} bytes")
+    if not d.eof:
+        raise InformError("truncated zlib payload")
+    return out
+
+
+def snappy_length(body):
+    """The uncompressed length a raw snappy block declares in its leading varint."""
+    n = shift = 0
+    for b in body[:5]:
+        n |= (b & 0x7F) << shift
+        if not b & 0x80:
+            return n
+        shift += 7
+    raise InformError("bad snappy length")
 
 
 def encode(payload, mac, key_hex, flags=ENCRYPTED | GCM | ZLIB, packet_version=0, payload_version=1):
