@@ -16,10 +16,10 @@ example settings in `examples/` pass the check.
 CI (`.github/workflows/ci.yml`) builds the amd64 image, runs it once with a wrong setting (it must exit 78 and name
 it), imports every module in it and checks it runs as uid 1000, then builds amd64 and arm64 together. By hand:
 
-    docker build -t unifi-switch-bridge:test agent/
-    docker run --rm --read-only -e FAKE_BACKEND=cisco -e CISCO_APPLY=yes unifi-switch-bridge:test; echo $?
+    docker build -t dragoman:test agent/
+    docker run --rm --read-only -e FAKE_BACKEND=cisco -e CISCO_APPLY=yes dragoman:test; echo $?
     docker volume create t && docker run -d --name t --read-only --cap-drop ALL --network none -v t:/state \
-        -e FAKE_SSH_PORT=2222 unifi-switch-bridge:test
+        -e FAKE_SSH_PORT=2222 dragoman:test
     docker inspect -f '{{.State.Health.Status}}' t     # healthy after the first check (30 s), with no controller
 
 Checked that way on Docker 26.1 (amd64): 141 MB; the wrong settings each named on one line, exit 78; a read-only

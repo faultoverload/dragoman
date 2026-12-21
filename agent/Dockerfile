@@ -1,4 +1,4 @@
-# The agent image (docs/deploy.md). Build context: this folder, e.g. docker build -t unifi-switch-bridge agent/
+# The agent image (docs/deploy.md). Build context: this folder, e.g. docker build -t dragoman agent/
 # Base pinned by digest (the multi-arch index of python:3.13.17-slim-trixie); packages pinned with hashes.
 FROM python:3.13.17-slim-trixie@sha256:d98cc29d3266e535dd9da1099688d9cb3ca4753813571e071763d17725460962
 
@@ -29,7 +29,7 @@ CMD ["python", "fakeswitch.py"]
 ARG VERSION=dev
 ARG REVISION=unknown
 ARG SOURCE=""
-LABEL org.opencontainers.image.title="unifi-switch-bridge" \
+LABEL org.opencontainers.image.title="dragoman" \
       org.opencontainers.image.description="Runs a non-Ubiquiti switch from a UniFi Network controller" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \

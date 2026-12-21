@@ -430,7 +430,7 @@ class CiscoCommandsTest(unittest.TestCase):
             out, status = asyncio.run(session())
         finally:
             self.loop.stop(server)
-        self.assertIn("unifi-switch-bridge", out)
+        self.assertIn("dragoman", out)
         self.assertIn("Cisco Catalyst (127.0.0.1)", out)
         self.assertIn("*12:00:00.000 UTC", out)
         self.assertEqual(out.count("show clock"), 1)       # IOS echoes; the agent must not echo as well

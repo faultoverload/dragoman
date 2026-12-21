@@ -67,20 +67,20 @@ jobs:
           context: agent
           platforms: linux/amd64
           load: true
-          tags: unifi-switch-bridge:ci
+          tags: dragoman:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Smoke test
         run: |
           set +e
-          docker run --rm --read-only -e FAKE_BACKEND=cisco -e CISCO_APPLY=yes unifi-switch-bridge:ci 2> err.txt
+          docker run --rm --read-only -e FAKE_BACKEND=cisco -e CISCO_APPLY=yes dragoman:ci 2> err.txt
           code=$?
           set -e
           cat err.txt
           test "$code" = 78
           grep -q "CISCO_APPLY='yes': must be 0 or 1" err.txt
-          docker run --rm --entrypoint python unifi-switch-bridge:ci -c "import fakeswitch, cisco, healthcheck"
-          test "$(docker image inspect -f '{{.Config.User}}' unifi-switch-bridge:ci)" = "1000:1000"
+          docker run --rm --entrypoint python dragoman:ci -c "import fakeswitch, cisco, healthcheck"
+          test "$(docker image inspect -f '{{.Config.User}}' dragoman:ci)" = "1000:1000"
       - name: Log in to the registry (tags only)
         if: env.PUBLISH == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0

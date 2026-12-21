@@ -4,7 +4,7 @@ One container per switch. Each container is one UniFi device to the controller: 
 volume, its own address for the adoption SSH login. The image is built from `agent/`; CI publishes it to the
 repository's GitHub container registry for every `v*` tag (`.github/workflows/ci.yml`).
 
-    docker build -t unifi-switch-bridge agent/
+    docker build -t dragoman agent/
 
 `examples/compose.yaml` runs two Catalysts for a controller elsewhere on the network: `switch-a.env` and
 `switch-b.env` hold each one's settings, `secrets/` its login (`secrets/switch-a.env.example` shows the form). Copy
@@ -34,7 +34,7 @@ under `cfg/`, secrets redacted; copies beyond N, and whole copies an older agent
 start). Mount a volume there that uid 1000 can write. A named volume gets that from the image; a bind
 mount needs it set once:
 
-    install -d -o 1000 -g 1000 -m 0700 /srv/unifi-switch-bridge/switch-a
+    install -d -o 1000 -g 1000 -m 0700 /srv/dragoman/switch-a
 
 The volume is the device: keep it across upgrades. A new, empty one is a factory-reset device that the controller
 must adopt again (and a new `FAKE_MAC` is a new device even with the old volume).

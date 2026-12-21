@@ -1,6 +1,9 @@
-# unifi-switch-bridge
+# dragoman
 
 Run a non-Ubiquiti switch from a UniFi Network controller, as if it were a UniFi switch.
+
+A dragoman was the interpreter who stood between two courts that did not share a language. This one speaks UniFi
+to the controller and the switch's own language (IOS on a Catalyst) to the switch.
 
 An agent speaks UniFi's device protocol to the controller (inform, adoption, configuration) and drives the real
 switch behind it: it reports the switch's ports, counters, MAC table and LLDP neighbours, and turns the
@@ -69,7 +72,7 @@ proven. Treat it as you would any code from a stranger: read what it will send b
 ## Running the agent
 
 One container per switch, next to (or with a route to) the controller, from the image in `agent/`
-(`docker build -t unifi-switch-bridge agent/`, or the one CI publishes for a version tag). All settings are
+(`docker build -t dragoman agent/`, or the one CI publishes for a version tag). All settings are
 environment variables; `docs/deploy.md` has the table of every one, a compose example (`examples/`), the networking
 (informs, the published adoption SSH port, `FAKE_IP`), secrets and the health check. The agent checks every setting
 before it starts and exits with code 78, one line per problem, on a wrong one. Manage a Catalyst through its

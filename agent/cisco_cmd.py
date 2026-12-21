@@ -37,7 +37,7 @@ CONFIRM = re.compile(r"\[confirm\] ?$")
 BOOT_PATH = "Cisco-IOS-XE-device-hardware-oper:device-hardware-data/device-hardware/device-system-data/boot-time"
 
 BANNER = """\r
-*** unifi-switch-bridge ***\r
+*** dragoman ***\r
 This UniFi device is a Cisco Catalyst ({host}) run by an agent. What follows is the Catalyst's own CLI,\r
 logged in with the agent's account (full privileges).\r
  - The controller does not see changes made here; the agent overwrites a port's settings when they next\r
