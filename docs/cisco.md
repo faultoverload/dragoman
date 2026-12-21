@@ -509,7 +509,7 @@ switch static route. Nothing is rendered while `switch.routing_enabled` is false
 | `switch.routing_enabled=true` | `ip routing` |
 | each `switch.routing_interface.N` (the routed networks and the controller's transit, VLAN 4040) | `vlan <id>` (even if no port carries it), `interface Vlan<id>` with `description <name>`, `ip address <ip> <mask>`, `no shutdown` |
 | `opmode=dhcp_relay`, `dhcp_relay.K.ip` | `ip helper-address <ip>` per server on the SVI |
-| `opmode=dhcp_server`, `dhcp_server.*` | `ip dhcp pool UNIFI-<vlan>` with `network`, `default-router`, `dns-server`, `lease <d> <h> [<m>]`; `ip dhcp excluded-address` for the rest of the subnet (IOS leases from all of it otherwise) and for the SVI's own address if it lies in the range |
+| `opmode=dhcp_server`, `dhcp_server.*` | `ip dhcp pool UNIFI-<vlan>` with `network`, `default-router`, `dns-server`, `lease <d> [<h> [<m>]]` (none for one day, IOS's default); `ip dhcp excluded-address` for the rest of the subnet (IOS leases from all of it otherwise) and for the SVI's own address if it lies in the range |
 | `purpose=guest` (Isolate Network) | `ip access-list extended UNIFI-ISOLATE-<vlan>`: `deny` to and from each other network routed on the switch, then `permit ip any any`; applied `in` and `out` on the network's SVI |
 | `route.K` with `gateway=<ip>` / `gateway=Null0` / `interface=<id>` | `ip route <prefix> <mask> <ip>` / `... Null0` / `... Vlan<id of that network>`; the transit's route 1 is the switch's default route |
 
@@ -533,11 +533,20 @@ Decisions:
   OSPF and BGP need their own bits and a routing daemon config the agent would have to translate, routed ports
   `no switchport` on a mapped port, VRRP a second switch), `switch.netconf.public.*` (unused).
 
+Round 3 deploy (lab controller, 12XS applying through the controller, December 2026): a routed network with a DHCP
+server, a next-hop route and a TCP ACL rule went out as SVI, pool with excluded addresses, `ip route` and
+`UNIFI-ACL` on every port, and deleting them in UniFi removed every line again. One artefact stays: IOS adds each
+VLAN that ever had a per-VLAN setting (the agent's `no ip igmp snooping vlan N` is one) to an empty
+`vlan configuration <list>` line and keeps it after the VLAN is deleted. It holds nothing; `no vlan configuration
+<id>` tidies it.
+
 IOS behaviour this relies on, proven on the 3850-12XS (16.12.07), each with its removal: `ip routing`; an SVI with
 `ip address`, two `ip helper-address`, a description, `ip access-group <name> in` and `out` (a new SVI is up without
 `no shutdown`; IOS shows neither); `ip route` via a next hop, to `Null0` and out of `Vlan<id>` (shown as typed; the
 next-hop route is installed only once the next hop is reachable); `ip dhcp excluded-address` (shown as typed) and
-`ip dhcp pool` (`default-router` and `dns-server` shown with a trailing space, `lease 0 1 0` as `lease 0 1`);
+`ip dhcp pool` (`default-router` and `dns-server` shown with a trailing space, trailing zero fields of `lease` left out, `lease 0 1 0` as `lease 0 1` and `lease 2 0` as `lease 2`, and one day,
+the default, not shown at all: the first version wrote `lease 1 0` for UniFi's default of 86400 s, and every drift
+check found it missing, seen at the round 3 deploy);
 `no ip helper-address <ip>` removes that one server; `no interface Vlan<id>`, `no ip dhcp pool`, `no ip routing`.
 The agent's own render and push, through the controller's three captured configs on two spare interfaces of the 12XS
 (`Te2/1/1-2`, no module fitted, not in `CISCO_PORTS`): routed network with DHCP server, then relay with isolation

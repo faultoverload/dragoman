@@ -128,10 +128,20 @@ class ParseRenderTest(unittest.TestCase):
         pool, excl, notes = cisco_l3._dhcp_pool(5, ipaddress.ip_interface("198.18.5.1/24"), i)
         self.assertEqual(excl, ["ip dhcp excluded-address 198.18.5.1"])   # the SVI's own address in the range
         self.assertEqual(pool[-1], " lease 1 1 1")
+
         self.assertEqual(pool[2], " default-router 198.18.5.1")
         _, _, notes = cisco_l3._dhcp_pool(5, ipaddress.ip_interface("198.18.5.1/24"),
                                           dict(i, **{"dhcp_server.ipend": "198.18.6.9"}))
         self.assertTrue(notes)
+
+    def test_lease_as_ios_shows_it(self):
+        # Seen on the 12XS: `lease 2 0` shows as `lease 2`, `lease 0 1 0` as `lease 0 1`, and one day (the
+        # default) not at all; a pool going back to one day loses its line, and changes() sends `no lease`.
+        self.assertEqual([cisco_l3._lease(s) for s in (172800, 3600, 86400, 88200, 30)],
+                         ["lease 2", "lease 0 1", None, "lease 1 0 30", "lease 0 0 1"])
+        two = ["ip dhcp pool UNIFI-5", " network 198.18.5.0 255.255.255.0", " lease 2"]
+        one = two[:2]
+        self.assertEqual(objects.changes(one, two)[0], ["ip dhcp pool UNIFI-5", " no lease", " exit"])
 
     def test_acl_entry_forms(self):
         e = cisco_acl.entry

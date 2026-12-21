@@ -60,13 +60,16 @@ def _net(ip, mask):
 
 
 def _lease(seconds):
-    """IOS `lease <days> <hours> [<minutes>]` for a lease time in seconds, as IOS shows it (zero minutes left out);
-    at least one minute."""
+    """IOS `lease <days> [<hours> [<minutes>]]` for a lease time in seconds, at least one minute, as IOS shows it:
+    trailing zero fields left out (`lease 2 0` shows as `lease 2`). None for IOS's default of one day, which the
+    running config does not show; a pool's lease going back to it is then removed (`no lease`)."""
     s = max(60, int(seconds))
     d, rest = divmod(s, 86400)
     h, rest = divmod(rest, 3600)
-    m = rest // 60
-    return f"lease {d} {h}" + (f" {m}" if m else "")
+    fields = [d, h, rest // 60]
+    while len(fields) > 1 and fields[-1] == 0:
+        fields.pop()
+    return None if fields == [1] else "lease " + " ".join(map(str, fields))
 
 
 def render(l3, describe=lambda name: name):
@@ -185,7 +188,9 @@ def _dhcp_pool(vid, addr, i):
     dns = [d for d in i["dns"] if _is_ip(d)]
     if dns:
         pool.append(f" dns-server {' '.join(dns)}")
-    pool.append(f" {_lease(i.get('dhcp_server.leasetime') or 86400)}")
+    lease = _lease(i.get("dhcp_server.leasetime") or 86400)
+    if lease:
+        pool.append(f" {lease}")
     return pool, excl, []
 
 
