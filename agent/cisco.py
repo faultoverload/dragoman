@@ -99,6 +99,17 @@ def port_vlans(cfg, idx):
     return native, sorted(set(tagged) - {native})
 
 
+def description(name):
+    """A UniFi port name as an IOS description: printable ASCII only, no "?" (typed on a vty it calls up IOS's
+    help instead, so the line's echo never arrives and the push stops), runs of spaces collapsed, at most 200
+    characters (IOS's limit). None when nothing is left or the name is UniFi's default ("Port 3", "SFP+ 1")."""
+    s = re.sub(r"[^\x20-\x7e]|\?", "", name or "")
+    s = re.sub(r" +", " ", s).strip()[:200].rstrip()
+    if not s or re.fullmatch(r"(Port|SFP\+?|SFP28) \d+", s):
+        return None
+    return s
+
+
 def vlan_lines(native, tagged):
     """The switchport lines for a port (or port-channel) with this native VLAN and tagged set."""
     if not tagged:
@@ -125,7 +136,13 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None):
         if int(d["id"]) != 1:
             g += [f"vlan {d['id']}"]
     g += policy.global_lines(cfg)
-    site_g, late, site_if, site_notes = cisco_site.site_lines(cfg, dict(enumerate(port_names, start=1)), uplink)
+    ifnames = dict(enumerate(port_names, start=1))
+    ifnames.update({-lag: lagmirror.channel_block(lag) for lag in masters})
+    trusted = None
+    if uplink in member_of:   # an aggregated uplink: IOS keeps the trust state of a channel on the channel
+        lag = member_of[uplink]
+        trusted = {port_names[i - 1] for i, l in member_of.items() if l == lag} | {lagmirror.channel_block(lag)}
+    site_g, late, site_if, site_notes = cisco_site.site_lines(cfg, ifnames, uplink, trusted)
     g += site_g
     notes += site_notes
     out["global"] = g
@@ -134,18 +151,19 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None):
     for idx, ifname in enumerate(port_names, start=1):
         p = cfg["ports"].get(idx, {})
         lines = []
-        name = p.get("name", "")
-        default_name = re.fullmatch(r"(Port|SFP\+?|SFP28) \d+", name or "")
-        lines.append(f"description {name}" if name and not default_name else "no description")
+        desc = description(p.get("name"))
+        lines.append(f"description {desc}" if desc else "no description")
         # An aggregation member takes the VLAN setup of its master, the same lines the channel carries.
         lag = member_of.get(idx)
         master = cfg["ports"].get(masters[lag], {}) if lag else p
         native, tagged = port_vlans(cfg, masters[lag] if lag else idx)
         if native is None:
-            notes.append(f"port {idx}: no untagged VLAN in UniFi; left as is")
+            # IOS has no trunk without a native VLAN; the port's VLAN and spanning-tree lines stay as they are
+            # (portfast written to a port of unknown mode could be a trunk's, which IOS takes but ignores).
+            notes.append(f"port {idx}: no untagged VLAN in UniFi (native None); VLANs and spanning tree left as is")
         else:
             lines += vlan_lines(native, tagged)
-        lines += cisco_stp.port_lines(master, None if native is None else bool(tagged))
+            lines += cisco_stp.port_lines(master, bool(tagged))
         lines += cisco_site.port_lines(p) + site_if.get(ifname, [])
         if ifname.startswith("GigabitEthernet"):
             if p.get("autoneg") == "disabled" and p.get("speed"):
@@ -167,8 +185,9 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None):
     for lag, master in masters.items():
         # Spanning tree runs on the channel, not on its members, so the channel carries the master's STP lines.
         native, tagged = port_vlans(cfg, master)
-        out[lagmirror.channel_block(lag)] = vlan_lines(native, tagged) + cisco_stp.port_lines(
-            cfg["ports"].get(master, {}), bool(tagged)) if native is not None else []
+        block = lagmirror.channel_block(lag)
+        out[block] = (vlan_lines(native, tagged) + cisco_stp.port_lines(cfg["ports"].get(master, {}), bool(tagged))
+                      if native is not None else []) + site_if.get(block, [])
     out["late"] = late   # DHCP snooping starts only once its trusted port is set
     out["monitor"] = [l for session in sorted(span) for l in span[session]]
     return out, notes
@@ -181,10 +200,11 @@ def commands(desired, applied):
       * global lines, then "@" blocks (sent whole: the MST region is a sub-mode);
       * a changed SPAN session is removed before it is rebuilt (a second `source` line adds, not replaces);
       * a port-channel is built before its members join, and members leave before the channel goes;
-      * "late" global lines follow the interfaces (DHCP snooping needs its trusted port first)."""
+      * "late" global lines follow the interfaces (DHCP snooping needs its trusted port first); they are sent
+        whole when any of them changes, as `ip dhcp snooping vlan` adds to a list and needs its clearing line."""
     cmds = []
     for ifname, lines in desired.items():
-        gone = policy.undo(applied.get(ifname), lines) if drift.is_interface(ifname) else []
+        gone = policy.undo(applied.get(ifname), lines, drift.canonical) if drift.is_interface(ifname) else []
         if gone:
             cmds += [f"interface {ifname}"] + [f" {l}" for l in gone] + [" exit"]
     old_vlans = {l for l in applied.get("global", []) if l.startswith("vlan ")}
@@ -204,8 +224,19 @@ def commands(desired, applied):
             lines = lagmirror.leaving_lines(applied.get(ifname), lines)
             cmds += [f"interface {ifname}"] + [f" {l}" for l in lines] + [" exit"]
     cmds += lagmirror.removed_channels(desired, applied)
-    cmds += [l for l in desired.get("late", []) if l not in applied.get("late", [])]
+    if desired.get("late", []) != applied.get("late", []):
+        cmds += desired.get("late", [])
     return cmds + span_on
+
+
+def split_late(cmds, late):
+    """(lines before the late block, the late block, lines after it) of a command list from commands()."""
+    n = len(late)
+    if n:
+        for i in range(len(cmds) - n, -1, -1):
+            if cmds[i:i + n] == list(late):
+                return cmds[:i], cmds[i:i + n], cmds[i + n:]
+    return cmds, [], []
 
 
 class Restconf:
@@ -240,6 +271,10 @@ class CiscoBackend:
         self.ports = expand_ports(os.environ["CISCO_PORTS"])
         self.apply_enabled = os.environ.get("CISCO_APPLY", "0") == "1"
         self.uplink = int(os.environ.get("CISCO_UPLINK", "0") or 0) or None   # UniFi port number, or None
+        if self.uplink is not None and not 1 <= self.uplink <= len(self.ports):
+            log.info("CISCO_UPLINK=%d is not a port in CISCO_PORTS (1-%d); ignored: no uplink is fixed and DHCP "
+                     "snooping stays off", self.uplink, len(self.ports))
+            self.uplink = None
         self.save = os.environ.get("CISCO_SAVE", "0") == "1"
         self.ssh_timeout = 15   # seconds to wait for any answer from the switch's CLI
         self.boot = drift.BootWatch(state_dir)
@@ -355,6 +390,9 @@ class CiscoBackend:
                 for e in table.get("matm-mac-entry", []):
                     # The MAC table names ports short ("Gi1/0/11"); the interface list names them long.
                     port = re.sub(r"^Gi(?=\d)", "GigabitEthernet", re.sub(r"^Te(?=\d)", "TenGigabitEthernet", e.get("port", "")))
+                    m = re.fullmatch(r"Po(?:rt-channel)?(\d+)", port)
+                    if m and self._lags.get(int(m.group(1))):   # a channel's MACs count for its master port
+                        port = self.ports[min(self._lags[int(m.group(1))]) - 1]
                     if "dynamic" in str(e.get("mat-addr-type", "")).lower():
                         out.setdefault(port, []).append({"mac": e.get("mac", "").lower(), "vlan": int(table.get("vlan-id-number", 0) or 0),
                                                          "static": False, "age": 0, "uptime": 0})
@@ -467,8 +505,11 @@ class CiscoBackend:
         """Push cmds. Blocks that went through are recorded as desired; a block with an IOS error keeps its
         `base` record, so it is sent again next time. Returns True, False (IOS refused lines) or None (the session
         broke off; nothing is recorded)."""
+        # DHCP snooping starts only if the port it trusts is trusted: a refused or skipped trust line holds back
+        # the late block (it stays unrecorded and goes again with the next push).
+        trust = {k for k, v in desired.items() if drift.is_interface(k) and "ip dhcp snooping trust" in v}
         try:
-            results, failed, saved = asyncio.run(self._push(cmds))
+            results, failed, saved = asyncio.run(self._push(cmds, desired.get("late", []), trust))
         except (session.SessionError, OSError, asyncssh.Error) as exc:
             log.info("translator: push to %s broke off (%s); nothing recorded as applied, sent again later", self.host, exc)
             return None
@@ -488,13 +529,14 @@ class CiscoBackend:
         return not failed
 
     def _rebooted(self, uptime):
-        try:
-            if os.path.getmtime(self.applied_file) > self.boot.boot:
-                # The agent pushed after that boot already (a reload it ran itself, cisco_cmd.py): the record holds.
-                log.info("drift: %s booted %d s ago and has been pushed to since", self.host, uptime)
-                return
-        except OSError:
-            pass
+        own = self.cmd.reloaded_at
+        if own is not None and self.boot.boot >= own - drift.BOOT_TOLERANCE:
+            # A reload the agent ran itself (cisco_cmd.py): it dropped the record then and pushes everything once
+            # the switch answers, so this boot needs nothing more. Any other boot, even one followed by a push
+            # (the startup apply, a drift repair), means the switch runs its startup config.
+            self.cmd.reloaded_at = None
+            log.info("drift: %s booted %d s ago from the agent's own reload", self.host, uptime)
+            return
         log.info("drift: %s booted %d s ago; it runs its startup config now, so the applied record is dropped and "
                  "the whole config is pushed again", self.host, uptime)
         try:
@@ -509,6 +551,7 @@ class CiscoBackend:
         desired, _ = self._render(self._cfg)
         running, vlans = asyncio.run(self._show(["show running-config", "show vlan brief"]))
         found = drift.diff(desired, running, vlans)
+        sections = drift.parse_running(running)[1]
         fresh, stuck = self.repairs.filter(desired, found)
         for key, d in stuck.items():
             log.info("drift: %s still differs (%s); %s", key, "; ".join(d),
@@ -525,7 +568,7 @@ class CiscoBackend:
         for key, d in fresh.items():
             for line in d:
                 log.info("drift on %s: %s", key, line)
-        base = drift.repair_base(desired, fresh)
+        base = drift.repair_base(desired, fresh, sections)
         cmds = commands(desired, base)
         log.info("drift: %d command lines put it back%s", len(cmds), "" if self.apply_enabled else " (dry run)")
         for c in cmds:
@@ -551,12 +594,25 @@ class CiscoBackend:
             sess.proc.stdin.write("exit\n")
             return out
 
-    async def _push(self, cmds):
+    async def _push(self, cmds, late=(), trust=()):
+        """Send cmds in one configuration session. `late` (the late block, if cmds hold it) is sent only when no
+        block in `trust` failed before it; otherwise it is skipped and reported failed as "late"."""
+        head, gated, tail = split_late(cmds, late)
         async with self._connect() as conn:
             sess = await self._open(conn)
             if (await sess.run("configure terminal")).mode != "config":
                 raise session.SessionError("configure terminal did not enter configuration mode")
-            results, failed = await session.push(sess, cmds, ios_error)
+            results, failed = await session.push(sess, head, ios_error)
+            if gated and failed & set(trust):
+                log.info("translator: DHCP snooping not started: the trusted port's block (%s) failed",
+                         ", ".join(sorted(failed & set(trust))))
+                failed.add("late")
+                gated = []
+            for part in (gated, tail):
+                if part:
+                    r, f = await session.push(sess, part, ios_error)
+                    results += r
+                    failed |= {"late" if part is gated and k == "top" else k for k in f}
             if (await sess.run("end")).mode is not None:
                 raise session.SessionError("end did not leave configuration mode")
             saved = None
@@ -565,6 +621,14 @@ class CiscoBackend:
                 saved = "[OK]" in r.output
             sess.proc.stdin.write("exit\n")
             return results, failed, saved
+
+    def adopt_guard(self, login):
+        """Why an adoption over SSH is refused, or None. With applying on, an adoption with the public factory
+        login would hand the Catalyst to whichever controller ran it."""
+        if login == "factory" and self.apply_enabled:
+            return ("factory login while CISCO_APPLY=1; set CISCO_APPLY=0 to adopt this switch, then turn applying "
+                    "back on")
+        return None
 
     def command(self, reply):
         self.cmd.command(reply)

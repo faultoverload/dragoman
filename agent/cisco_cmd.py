@@ -117,6 +117,7 @@ class Commands:
         self.pause = float(os.environ.get("CISCO_POWERCYCLE_PAUSE", "5"))
         self.last_cfg = None      # the controller's last system_cfg, set by apply()
         self.reapply_at = None    # after our own reload: when to look for the switch again
+        self.reloaded_at = None   # when the agent itself last reloaded the switch
         self.ssh_port = 22        # the tests point this at a fake IOS
 
     def ios(self):
@@ -164,10 +165,14 @@ class Commands:
                      "instead", port, ifname)
             return
         row = next((r for r in self.b._rows or [] if r["port_idx"] == int(port)), None)
-        if row and row["is_uplink"]:
+        if row is None:
+            log.info("power-cycle port %s (%s): refused, the port table has not been read yet (uplink unknown)",
+                     port, ifname)
+            return
+        if row["is_uplink"] or int(port) == self.b.uplink:
             log.info("power-cycle port %s (%s): refused, it is the uplink", port, ifname)
             return
-        if row and not row["enable"]:
+        if not row["enable"]:
             log.info("power-cycle port %s (%s): left alone, it is shut down", port, ifname)
             return
         asyncio.run(self._bounce(ifname))
@@ -212,6 +217,7 @@ class Commands:
             except FileNotFoundError:
                 pass
             self.reapply_at = time.time() + 120
+            self.reloaded_at = time.time()
         return reloading
 
     async def _reload(self):

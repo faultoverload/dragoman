@@ -48,14 +48,16 @@ module read keeps its last good answer and is not retried until its cache expire
 Each `system_cfg` is translated (`render()`), compared with the last config applied (`cisco-applied.json` in the
 state directory) and only the changed blocks are sent as IOS commands over SSH (`cisco_session.py`, below). A
 block with an IOS error keeps its old record, so it is sent again with the next config or drift check; the
-blocks that went through are recorded. `CISCO_APPLY=0` logs the commands instead.
+blocks that went through are recorded. A push that breaks off records nothing; the next drift check finds what
+is missing or left over (removals included, see Drift). `CISCO_APPLY=0` logs the commands instead.
 
 | UniFi | IOS |
 |---|---|
 | VLAN networks | `vlan N` (removed again with `no vlan N` when they go) |
 | Port with nothing tagged | `switchport mode access`, `switchport access vlan <native>`, trunk lines cleared |
 | Port with tagged VLANs | `switchport mode trunk`, `switchport trunk native vlan <native>`, `switchport trunk allowed vlan <native,tagged>`, access VLAN cleared |
-| Port name | `description` (UniFi's defaults "Port N" / "SFP+ N" become `no description`) |
+| Port name | `description`, printable ASCII only and without `?` (typed on a vty, `?` calls up IOS's help and the line's echo never comes back), 200 characters at most; UniFi's defaults "Port N" / "SFP+ N" become `no description` |
+| Port with no untagged VLAN (native "None") | not translated: IOS has no trunk without a native VLAN, so the port's VLAN and spanning-tree lines stay as they are; logged |
 | Forced speed and duplex (gigabit ports) | `speed 10/100/1000`, `duplex full/half`; anything else logged, port left on auto |
 | Spanning tree | global mode and priority, per-port portfast, BPDU guard and filter (below) |
 | Device name (`resolv.host.1.name`) | `hostname` (see Port policy) |
@@ -64,7 +66,7 @@ blocks that went through are recorded. `CISCO_APPLY=0` logs the commands instead
 | Mirror (`opmode=mirror`, `mirror_port=<src>` on the destination) | `monitor session <dst port number> source interface <src> both` and `destination interface <dst>` |
 | Port disabled (`switch.port.N.status=disabled`) | `shutdown`; every other port gets `no shutdown` |
 | Jumbo frames | `system mtu 9198`, off: `system mtu 1500` |
-| DHCP snooping | `ip dhcp snooping vlan <carried VLANs>`, `no ip dhcp snooping information option`, `ip dhcp snooping`, `ip dhcp snooping trust` on the uplink; off: `no ip dhcp snooping`, `no ip dhcp snooping vlan 1-4094` |
+| DHCP snooping | `no ip dhcp snooping vlan 1-4094`, `ip dhcp snooping vlan <carried VLANs>`, `no ip dhcp snooping information option`, `ip dhcp snooping`, `ip dhcp snooping trust` on the uplink (an aggregated uplink: its port-channel and every member); off, or with no valid `CISCO_UPLINK`: `no ip dhcp snooping`, `no ip dhcp snooping vlan 1-4094` |
 | IGMP snooping per VLAN | `ip igmp snooping vlan N` / `no ip igmp snooping vlan N`, `... immediate-leave`, `... querier address <ip>` |
 | (always) | `lldp run`; `switchport nonegotiate` on every port (no DTP toward UniFi switches) |
 
@@ -118,10 +120,15 @@ running controller). Link state is still each port's own.
 
 ## Port disable and site settings
 
-`agent/cisco_site.py` holds the port-disable and site-setting translation. Each setting renders in both its on and
-off form, so a change back needs no bookkeeping. DHCP snooping needs `CISCO_UPLINK`: without a trusted port it
-would drop every DHCP offer, so the agent logs a note and leaves it alone. Its enable lines are sent after the
-interface blocks, so the uplink is trusted before snooping starts. UniFi sends `dhcp_snoop` enabled by default, and
+`agent/cisco_site.py` holds the port-disable and site-setting translation. Port disable, MTU and DHCP snooping
+render in both their on and off form, so a change back needs no bookkeeping (IGMP does not yet: turning snooping
+or the querier off on a VLAN leaves `immediate-leave` and `querier address` behind). DHCP snooping needs
+`CISCO_UPLINK` naming a mapped port: without a trusted port it would drop every DHCP offer, so the agent logs a
+note and renders snooping off instead. On an aggregated uplink the trust goes on the port-channel (IOS keeps a
+channel's trust state there) and on every member. The snooping lines (the "late" block) go after the interface
+blocks and only if the trusted port's block went through in the same push; a refused trust line holds them back
+until the next push. They are sent whole whenever one changes, starting with `no ip dhcp snooping vlan 1-4094`,
+because `ip dhcp snooping vlan <list>` adds to IOS's list instead of replacing it. UniFi sends `dhcp_snoop` enabled by default, and
 every port but the uplink gets `no ip dhcp snooping trust`, so a trust made by hand is undone: on a switch with a
 DHCP server behind any other port, turn DHCP snooping off in UniFi before turning applying on. The IGMP keys were not observed in the lab controller (docs/protocol.md), so that path
 is tested against a production capture only.
@@ -143,8 +150,9 @@ but does not appear in the running config, so it is not sent.
 
 | UniFi | IOS |
 |---|---|
-| storm control `rate` | `storm-control {broadcast,multicast,unicast} level pps <n>` |
-| storm control `level` | `storm-control {broadcast,multicast,unicast} level <percent>` |
+| storm control `rate` | `storm-control {broadcast,multicast} level pps <n>` |
+| storm control `level` | `storm-control {broadcast,multicast} level <percent>` |
+| storm control unknown unicast (`ucast`) | logged, not translated (below) |
 | isolation | `switchport protected` (protected ports reach only unprotected ones, as long as the uplink is not isolated) |
 | port security, MAC list | `switchport port-security maximum <n>`, `violation restrict`, one `mac-address` per MAC, then `switchport port-security` |
 | device name | `hostname` |
@@ -154,8 +162,9 @@ Proved on the 3850-12XS (IOS-XE 16.12.07), and the traps behind the shape of the
 - The storm-control action stays the default (filter): UniFi drops the excess, it does not shut the port. `no
   storm-control action` alone is "Incomplete command"; the translator never sets an action. With one threshold IOS
   shows rising and falling equal.
-- `unicast` on this platform is all unicast, UniFi's is unknown unicast. Not checked with traffic: no link to
-  load on the lab 12XS.
+- UniFi's `ucast` is unknown-unicast storm control; IOS's `storm-control unicast` counts all unicast, so a UniFi
+  limit of 25 pps would throttle a server or uplink port to 25 pps. The agent logs the key and sends nothing
+  (an earlier applied `storm-control unicast` line is removed like any other policy line).
 - Port security uses `violation restrict` (drop and log). The default, shutdown, would err-disable the port,
   which UniFi never does.
 - IOS refuses a `maximum` below the number of secure MACs held, with the message "Maximum is less than number of
@@ -167,7 +176,9 @@ Proved on the 3850-12XS (IOS-XE 16.12.07), and the traps behind the shape of the
 - `no switchport port-security` alone leaves `maximum`, `violation` and the MAC lines in the config. Turning a
   feature off therefore sends the negation of each policy line that was applied and is no longer wanted
   (`undo()`, from the record in `cisco-applied.json`); on the 12XS a push that turned everything on, changed it and turned it off left no policy line behind
-  (the trunk mode of the test ports was put back by hand). MACs configured on the switch by hand are not in that record and stay.
+  (the trunk mode of the test ports was put back by hand). The drift check runs the same comparison against the
+  lines the switch shows for a port, so policy lines that are on the switch but not wanted (left by a push that
+  broke off, or typed by hand, secure MACs included) are reported and removed too.
 - On an access port a secure MAC binds to the access VLAN. On a trunk it binds to one VLAN only, so each MAC is
   written once per VLAN the port carries and `maximum` is MACs x VLANs (over 128 lines: native VLAN only, logged).
 - Port security on with no valid MAC: IOS has no "allow nobody" (the lowest maximum is 1), so nothing is sent
@@ -249,7 +260,7 @@ VLAN. A down port is `disabled`.
 | Controller | Catalyst |
 |---|---|
 | Locate on / off | `hw-module beacon on switch N` / `... off switch N` in config mode, for each stack member that holds a mapped port. Not part of the running config, so nothing to undo. `show beacon all` reads the state; the 3850-24T answers `NOT SUPPORTED` (no beacon LED), and the agent then only logs |
-| PoE power-cycle | the controller sends it only for a port that reports PoE: posing as a USW Pro Aggregation, the lab controller refuses it with `api.err.InvalidTargetPort` and nothing reaches the agent. If it arrives: no PoE on these switches, logged. With `CISCO_POWERCYCLE_BOUNCE=1` the link is bounced instead: `shutdown`, `CISCO_POWERCYCLE_PAUSE` seconds (default 5), `no shutdown`, each in its own session so a dropped session cannot leave the port down. Never on the uplink or a port that is already shut down |
+| PoE power-cycle | the controller sends it only for a port that reports PoE: posing as a USW Pro Aggregation, the lab controller refuses it with `api.err.InvalidTargetPort` and nothing reaches the agent. If it arrives: no PoE on these switches, logged. With `CISCO_POWERCYCLE_BOUNCE=1` the link is bounced instead: `shutdown`, `CISCO_POWERCYCLE_PAUSE` seconds (default 5), `no shutdown`, each in its own session so a dropped session cannot leave the port down. Never on the uplink (`CISCO_UPLINK`, or the detected one; a channel's MACs count for its lowest member), a port that is already shut down, or before the first port table read, when the uplink is not known yet |
 | Restart | logged. With `CISCO_ALLOW_RELOAD=1`: `reload`, answering `no` to "System configuration has been modified. Save?" and Enter to `[confirm]`; the agent forgets its applied record and pushes the controller's config again once RESTCONF answers |
 | SSH console (device debug console) | the Catalyst's CLI through the agent, behind a banner that says what it is, with the agent's Catalyst account |
 
@@ -297,15 +308,22 @@ error with the next command. Behaviour proven on the 3850-12XS (16.12.07):
 
 - **Reboot.** The switch's uptime gives its boot moment on the agent's clock, kept in `cisco-boot.json`. A boot
   moment more than 120 s later than the stored one, seen while running or after an agent restart, drops the
-  applied record. The whole config is then pushed again at the next tick, retried while the session fails.
+  applied record. The whole config is then pushed again at the next tick, retried while the session fails. The
+  one exception is a reload the agent ran itself (Restart with `CISCO_ALLOW_RELOAD=1`), which already dropped the
+  record and pushes everything once the switch answers.
 - **Verification.** Every `CISCO_VERIFY_MIN` minutes (default 10; the first check runs once the agent has a
   config) the agent reads `show running-config` and `show vlan brief`. It compares them with the rendered config,
   block by block. Only blocks that differ are pushed again: a whole port block, or only the missing global lines.
+  A repaired port block is compared with what the switch shows for it, so port-policy lines the switch has and
+  the controller does not want (storm control, `switchport protected`, port security and its MACs) are removed
+  first; render() writes only their "on" form, so they are also checked for separately (`unwanted: ...`). If the
+  repair fails, the switch's lines stay in the record, and the next push removes them as well.
   Each difference is logged (`drift on <block>: ...`). With `CISCO_APPLY=0` the check only logs.
 - **Normalising.** IOS 16.12 leaves defaults out of the running config: `speed auto`, `duplex auto`,
   `switchport access vlan 1`, `switchport trunk native vlan 1`, an allowed list of all VLANs, `spanning-tree
   vlan ... priority 32768` and `spanning-tree mst 0 priority 32768`, `system mtu 1500`, IGMP snooping on a VLAN
-  (only its `no` form is shown), a removed description. It writes VLAN lists as ranges (`1,20-22,30`) and long
+  (only its `no` form is shown), `ip dhcp snooping information option` (likewise), `switchport port-security
+  maximum 1`, a removed description. It writes VLAN lists as ranges (`1,20-22,30`, the DHCP snooping list too) and long
   lists over several `allowed vlan add` lines. `spanning-tree mode` is always shown, even after `no spanning-tree
   mode`. It rewrites some lines the agent types: a SPAN line gets the short interface name and loses the default
   `both`, a storm-control percentage reads `10.00`, and a secure MAC reads `0200.0000.0007` without `vlan N` for

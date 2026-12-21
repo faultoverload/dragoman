@@ -53,17 +53,19 @@ settings are environment variables:
 | `FAKE_BACKEND` | `sim` (made-up traffic) or `cisco` |
 | `CISCO_HOST`, `CISCO_USER`, `CISCO_PW` | the Catalyst's management address and login (keep the password in a secrets file) |
 | `CISCO_PORTS` | port map, UniFi port 1 first, e.g. `Gi1/0/1-24,Te1/1/3-4` |
-| `CISCO_UPLINK` | UniFi port number of the uplink (default: the up port with the most learned MACs). Needed for DHCP snooping, which trusts only this port; never power-cycled |
+| `CISCO_UPLINK` | UniFi port number of the uplink (default: the up port with the most learned MACs). DHCP snooping needs it and trusts only this port (or, for an aggregated uplink, its port-channel and members); unset or outside `CISCO_PORTS`, snooping is kept off. Never power-cycled |
 | `CISCO_APPLY` | `1` applies translated config, `0` only logs the commands it would send |
 | `CISCO_SAVE` | `1` runs `write memory` after every push that IOS took without an error (default `0`: running config only) |
 | `CISCO_VERIFY_MIN` | minutes between drift checks of the running config (default `10`, `0` turns them off) |
 | `CISCO_STP_MODE` | `rapid-pvst` (default) or `mst`: MST runs one tree with UniFi's RSTP switches (`docs/cisco.md`) |
 | `CISCO_ALLOW_RELOAD` | `1` lets the controller's Restart reload the switch (default: logged only) |
 | `CISCO_POWERCYCLE_BOUNCE`, `CISCO_POWERCYCLE_PAUSE` | `1` turns a PoE power-cycle into a link bounce on switches without PoE, down for the pause in seconds (default 5) |
+| `FAKE_CONSOLE` | `0` turns off the SSH console (the Catalyst's CLI for a login with the site's device credentials); default `1` |
 | `FAKE_ACCEPT_UPGRADE`, `FAKE_UPGRADE_SILENCE` | `1` makes a firmware upgrade look done: silent for the given seconds (default 90), then the new version (`docs/protocol.md`) |
 
 The container needs `net.ipv4.ip_unprivileged_port_start=0` (its SSH server listens on 22 as a normal user).
 
 Changing `FAKE_MAC` makes a new device: the controller must adopt it again and starts it from default port
-settings. Pause applying (`CISCO_APPLY=0`) while re-adopting a switch that carries traffic, restore its port
+settings. Adoption needs applying paused (`CISCO_APPLY=0`): the agent refuses an adoption with the factory login
+while it applies, because that login is public. Pause applying while re-adopting a switch that carries traffic, restore its port
 settings in the controller, check the log says "nothing to change", then turn applying back on.

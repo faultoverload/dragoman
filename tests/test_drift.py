@@ -313,7 +313,7 @@ class CompareTest(unittest.TestCase):
             blocks[name] = shown
         vlans = "\n".join(f"{l.split()[1]}   VLAN   active" for l in desired["global"] if l.startswith("vlan "))
         top = [l for k, ls in desired.items() if not drift.is_interface(k) for l in ls
-               if not l.startswith(("vlan ", "no "))] + ["spanning-tree extend system-id"]
+               if not l.startswith(("vlan ", "no ")) and not drift.DEFAULT_ON.fullmatch(l)] + ["spanning-tree extend system-id"]
         self.assertEqual(drift.diff(desired, running_config(blocks, top=top), vlans + "\n1 default active"), {})
 
 
@@ -395,9 +395,9 @@ class BackendTest(unittest.TestCase):
             return json.load(fh)
 
     def test_push_error_keeps_old_record_for_that_port_only(self):
-        fake = FakeIOS(errors={"description bad?": "% Unrecognized command"})
+        fake = FakeIOS(errors={"description bad": "% Unrecognized command"})
         b = self.backend(fake)
-        cfg = lab_cfg() + "\nswitch.port.3.name=bad?"
+        cfg = lab_cfg() + "\nswitch.port.3.name=bad"
         self.assertFalse(b.apply(cfg))
         rec = self.record(b)
         self.assertNotIn("TenGigabitEthernet1/0/3", rec)
@@ -436,10 +436,11 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(sum(c.startswith("interface") for c in fake.typed), 12)
         self.assertFalse(b._reapply)
 
-    def test_record_written_after_the_boot_is_kept(self):
-        # The agent pushed after the boot already (its own reload, cisco_cmd.py): no second full push.
+    def test_boot_from_the_agents_own_reload_is_not_pushed_twice(self):
+        # cisco_cmd.py reloaded the switch and pushes everything once it answers: no second full push.
         b = self.backend(FakeIOS())
         b.boot.observe(7200, time.time() - 600)
+        b.cmd.reloaded_at = time.time() - 300
         b.apply(lab_cfg())
         sysdata = {"current-time": "2026-12-21T03:00:00+00:00", "boot-time": "2026-12-21T02:56:00+00:00"}
         b.rc.get = lambda path: {"Cisco-IOS-XE-device-hardware-oper:device-system-data": sysdata}
@@ -447,6 +448,19 @@ class BackendTest(unittest.TestCase):
         b.system()
         self.assertTrue(os.path.exists(b.applied_file))
         self.assertFalse(b._reapply)
+
+    def test_push_after_an_unseen_boot_does_not_hide_it(self):
+        # Switch and agent came back together; the startup apply pushed one change before the first uptime read.
+        # The switch runs its startup config, so everything is pushed again.
+        b = self.backend(FakeIOS())
+        b.boot.observe(7200, time.time() - 600)
+        b.apply(lab_cfg())
+        sysdata = {"current-time": "2026-12-21T03:00:00+00:00", "boot-time": "2026-12-21T02:56:00+00:00"}
+        b.rc.get = lambda path: {"Cisco-IOS-XE-device-hardware-oper:device-system-data": sysdata}
+        b._read_lldp = lambda: []
+        b.system()
+        self.assertFalse(os.path.exists(b.applied_file))
+        self.assertTrue(b._reapply)
 
     def test_verify_pushes_only_the_drifted_port(self):
         blocks = {p: TRUNK_SHOWN for p in PORTS_12}

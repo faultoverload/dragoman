@@ -53,9 +53,13 @@ class SiteSettingsTest(unittest.TestCase):
         self.assertNotIn("ip dhcp snooping", desired["late"])
 
     def test_dhcp_snooping_needs_a_known_uplink(self):
-        desired, notes = render(uplink=None)
-        self.assertEqual(desired["late"], [])
-        self.assertTrue(any("CISCO_UPLINK" in n for n in notes))
+        # No uplink, or one outside the port map: snooping is kept off (its off form), never on with no trust.
+        for uplink in (None, 99):
+            desired, notes = render(uplink=uplink)
+            self.assertIn("no ip dhcp snooping", desired["late"])
+            self.assertNotIn("ip dhcp snooping", desired["late"])
+            self.assertNotIn("ip dhcp snooping trust", [l for b in desired.values() for l in b])
+            self.assertTrue(any("CISCO_UPLINK" in n for n in notes))
 
     def test_dhcp_guard_servers_are_logged_not_guessed(self):
         desired, notes = render("switch.dhcp_guard.1.server=192.0.2.2\nswitch.dhcp_guard.1.vlan=1\n"

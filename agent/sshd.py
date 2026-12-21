@@ -9,6 +9,9 @@ instead (devauth.py).
 Commands run nothing: the server parses the ones it recognises, answers exit 0 to every command, and logs each
 one with any 32-hex key replaced by <key>. An interactive session gets the backend's console (the Catalyst's
 CLI, cisco_cmd.py), and only after a login with the site's credentials: the factory login is public knowledge.
+
+A backend that drives real hardware can refuse an adoption made with the factory login (`adopt_guard`): whoever
+adopts the agent then runs the switch behind it, and before adoption, or after a Forget, that login is ubnt/ubnt.
 """
 
 import asyncio
@@ -80,7 +83,7 @@ LEGACY = dict(
 NO_CONSOLE = "This device has no console.\r\n"
 
 
-async def handle(process, on_adopt, shell):
+async def handle(process, on_adopt, shell, adopt_guard=None):
     if process.command is None:
         # An interactive session: the controller's debug console, or an admin with ssh.
         login = process.get_extra_info("connection").get_owner().login
@@ -97,15 +100,29 @@ async def handle(process, on_adopt, shell):
         return
     command = process.command
     log.info("ssh command: %s", HEX_KEY.sub("<key>", command)[:300])
-    out = parse(command, on_adopt)
+    login = process.get_extra_info("connection").get_owner().login
+    refused = []
+
+    def guarded(url, key):
+        reason = adopt_guard(login) if adopt_guard else None
+        if reason:
+            refused.append(reason)
+            log.info("ssh: adoption refused: %s", reason)
+        else:
+            on_adopt(url, key)
+    out = parse(command, guarded)
+    if refused:
+        process.stderr.write(f"adoption refused: {refused[0]}\n")
+        process.exit(1)
+        return
     if out:
         process.stdout.write(out)
     process.exit(0)
 
 
-async def create(on_adopt, state_dir, port=22, auth=None, shell=None):
+async def create(on_adopt, state_dir, port=22, auth=None, shell=None, adopt_guard=None):
     """The SSH server: auth decides logins (factory only by default); shell(process) serves a console and
-    ends the process."""
+    ends the process; adopt_guard(login) returns a reason to refuse set-adopt/set-inform, or None."""
     auth = auth or DeviceAuth()
     paths = []
     for name, alg, kwargs in HOST_KEYS:
@@ -116,7 +133,7 @@ async def create(on_adopt, state_dir, port=22, auth=None, shell=None):
         paths.append(path)
     # No line editor: a console passes keystrokes through raw, so IOS does its own echo, "?" help and completion.
     return await asyncssh.create_server(lambda: Server(auth), "", port, server_host_keys=paths,
-                                        process_factory=lambda p: handle(p, on_adopt, shell),
+                                        process_factory=lambda p: handle(p, on_adopt, shell, adopt_guard),
                                         encoding="utf-8", line_editor=False, **LEGACY)
 
 
@@ -126,9 +143,9 @@ async def serve(*args):
     await asyncio.Event().wait()
 
 
-def start(on_adopt, state_dir, port=22, auth=None, shell=None):
+def start(on_adopt, state_dir, port=22, auth=None, shell=None, adopt_guard=None):
     """Run the SSH server in a background thread."""
-    thread = threading.Thread(target=lambda: asyncio.run(serve(on_adopt, state_dir, port, auth, shell)),
+    thread = threading.Thread(target=lambda: asyncio.run(serve(on_adopt, state_dir, port, auth, shell, adopt_guard)),
                               daemon=True, name="sshd")
     thread.start()
     return thread

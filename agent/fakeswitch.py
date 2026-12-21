@@ -337,7 +337,9 @@ def main():
             ports.apply(text)
         except Exception as exc:
             log.info("backend apply at start failed: %s", exc)
-    sshd.start(on_adopt, STATE_DIR, auth=AUTH, shell=getattr(ports, "shell", None))
+    # FAKE_CONSOLE=0: no console at all, for a switch where nobody should reach its CLI through the agent.
+    shell = getattr(ports, "shell", None) if os.environ.get("FAKE_CONSOLE", "1") == "1" else None
+    sshd.start(on_adopt, STATE_DIR, auth=AUTH, shell=shell, adopt_guard=getattr(ports, "adopt_guard", None))
     log.info("fake %s %s at %s, adopted=%s", MODEL, MAC, INFORM_URL, state["adopted"])
     wait = 1
     while True:
@@ -346,10 +348,13 @@ def main():
         ports.tick()
         try:
             ip = local_ip()
+            # Only the state copy needs the lock: building the payload reads the switch (seconds, at worst a
+            # minute), and the SSH thread's adoption takes the same lock.
             with lock:
-                body = json.dumps(payload(state, ports, ip)).encode()
-                packet = inform.encode(body, MAC, state["authkey"], FLAGS)
-                url = state["inform_url"]
+                snap = dict(state)
+            body = json.dumps(payload(snap, ports, ip)).encode()
+            packet = inform.encode(body, MAC, snap["authkey"], FLAGS)
+            url = snap["inform_url"]
             status, raw = post(url, packet)
         except urllib.error.HTTPError as exc:
             # A controller answers 404 to a device it has not adopted yet; 400 often means a wrong key.

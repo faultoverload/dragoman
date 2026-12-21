@@ -19,6 +19,7 @@ import os
 import re
 import time
 
+import cisco_portpolicy as policy
 from cisco_session import vlan_ids, vlan_ranges
 
 ALL_VLANS = frozenset(range(1, 4095))
@@ -47,11 +48,14 @@ FAMILIES = [
     (r"spanning-tree mst \d+ priority", r"\d+", "32768"),
     (r"channel-group", r".+", None),
     (r"system mtu", r"\d+", "1500"),
+    (r"switchport port-security maximum", r"\d+", "1"),
+    (r"ip dhcp snooping vlan", r".+", None),
 ]
+VLAN_FAMILIES = {"switchport trunk allowed vlan", "ip dhcp snooping vlan"}   # values compared as VLAN sets
 _FAM = [(re.compile(rf"(?P<key>{k})(?: (?P<val>{v}))?"), d) for k, v, d in FAMILIES]
 
 # Lines that are on by IOS default: the running config shows only their "no" form.
-DEFAULT_ON = re.compile(r"ip igmp snooping vlan \d+")
+DEFAULT_ON = re.compile(r"ip igmp snooping vlan \d+|ip dhcp snooping information option")
 
 
 def family(line):
@@ -60,7 +64,7 @@ def family(line):
         m = rx.fullmatch(line)
         if m:
             value = m.group("val")
-            if value is not None and default is ALL_VLANS:
+            if value is not None and m.group("key") in VLAN_FAMILIES:
                 value = vlan_set(value)
             return m.group("key"), value, default
     return None
@@ -166,6 +170,13 @@ def compare(want_lines, have_lines):
     return out
 
 
+def leftovers(want_lines, have_lines):
+    """Port-policy lines the switch has that the agent would not write (storm control, isolation, port security
+    left over from an earlier config or typed by hand), as the commands that remove them. render() writes only
+    the "on" form of these, so compare() alone never sees them."""
+    return policy.undo([l.strip() for l in have_lines], [l.strip() for l in want_lines], canonical)
+
+
 def parse_running(text):
     """`show running-config` -> (top-level lines, {parent line: [child lines]}), children stripped."""
     top, sections, parent = [], {}, None
@@ -199,7 +210,8 @@ def diff(desired, running_text, vlan_text):
     out = {}
     for key, lines in desired.items():
         if is_interface(key):
-            d = compare(lines, sections.get(f"interface {key}", []))
+            have = sections.get(f"interface {key}", [])
+            d = compare(lines, have) + [f"unwanted: {c[3:]}" for c in leftovers(lines, have)]
             if f"interface {key}" not in sections:
                 d = [f"interface {key} is not in the running config"]
         else:
@@ -236,10 +248,15 @@ def _diff_top(lines, top, sections, vlans):
     return compare(plain, top) + out
 
 
-def repair_base(desired, drift):
-    """An applied record that makes commands() send exactly the drifted blocks: the desired config with each
-    drifted block left out, and for the incremental "global" block only its drifted lines left out."""
+def repair_base(desired, drift, sections=None):
+    """An applied record that makes commands() send exactly the drifted blocks. A drifted interface block gets the
+    lines the switch shows for it (`sections`, from parse_running), so commands() removes policy lines the switch
+    still has, and a failed repair keeps that record, so the next push removes them too. Other drifted blocks are
+    left out; of the incremental "global" block only its drifted lines are left out."""
     base = {k: v for k, v in desired.items() if k not in drift}
+    for k in drift:
+        if is_interface(k) and sections is not None:
+            base[k] = list(sections.get(f"interface {k}", []))
     if "global" in drift:
         gone = {d.split(": ", 1)[1] for d in drift["global"] if d.startswith("missing: ")}
         if gone and len(gone) == len(drift["global"]):

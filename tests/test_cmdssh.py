@@ -135,6 +135,7 @@ class FakeBackend:
         self._rows = [{"port_idx": 1, "is_uplink": False, "enable": True},
                       {"port_idx": 2, "is_uplink": True, "enable": True}]
         self.rc = mock.Mock()
+        self.uplink = None
         self.applied = []
 
     def apply(self, text):
@@ -306,6 +307,8 @@ class CiscoCommandsTest(unittest.TestCase):
         self.backend._rows[0]["enable"] = False
         self.cmd.command({"cmd": "power-cycle", "port": 1})
         self.cmd.command({"cmd": "power-cycle", "port": 9})
+        self.backend._rows = None   # no port table read yet: the uplink is unknown, so nothing is bounced
+        self.cmd.command({"cmd": "power-cycle", "port": 1})
         self.assertEqual(self.ios.lines, [])
 
     def test_restart_is_only_logged_by_default(self):

@@ -179,7 +179,9 @@ enabled accounts with a real crypt hash and a login shell are accepted (the hash
 `sshd.auth.passwd=disabled` refuses passwords. `setdefault` brings the factory login back. A `system_cfg` with no
 `users.` lines leaves the factory login in place.
 
-Commands are parsed for `set-adopt` / `set-inform` and answered with exit 0, whatever the login. An interactive
-session (a shell request, as from the controller's debug console or an admin's `ssh`) gets the backend's console,
-and only after a login with the site's credentials; the factory login gets a one-line refusal. The simulated
-backend has no console. Not yet watched: what the controller's debug console sends once connected.
+Commands are parsed for `set-adopt` / `set-inform` and answered with exit 0. One exception: the Catalyst backend
+refuses an adoption made with the factory login while `CISCO_APPLY=1` (exit 1, logged), since before adoption, or
+after a Forget, that login is public and whoever adopts the agent would run the switch. Adopt with applying paused,
+then turn it on. An interactive session (a shell request, as from the controller's debug console or an admin's
+`ssh`) gets the backend's console, and only after a login with the site's credentials; the factory login gets a
+one-line refusal. `FAKE_CONSOLE=0` turns the console off. The simulated backend has no console. Not yet watched: what the controller's debug console sends once connected.

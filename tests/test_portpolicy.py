@@ -25,12 +25,13 @@ class StormTest(unittest.TestCase):
                         "switch.port.1.stormctrl.bcast=100\nswitch.port.1.stormctrl.mcast=50\nswitch.port.1.stormctrl.ucast=25\n")
         self.assertIn("storm-control broadcast level pps 100", l)
         self.assertIn("storm-control multicast level pps 50", l)
-        self.assertIn("storm-control unicast level pps 25", l)
+        self.assertFalse([x for x in l if "unicast" in x])   # UniFi's is unknown unicast; IOS's would be all
 
     def test_level_is_percent_and_only_set_types(self):
-        l, _, _ = lines("switch.port.1.stormctrl.status=enabled\nswitch.port.1.stormctrl.type=level\n"
-                        "switch.port.1.stormctrl.ucast=20\nswitch.port.1.stormctrl.bcast=10\n")
-        self.assertIn("storm-control unicast level 20", l)
+        l, notes, _ = lines("switch.port.1.stormctrl.status=enabled\nswitch.port.1.stormctrl.type=level\n"
+                            "switch.port.1.stormctrl.ucast=20\nswitch.port.1.stormctrl.bcast=10\n")
+        self.assertFalse([x for x in l if "unicast" in x])
+        self.assertTrue(any("unknown-unicast" in n for n in notes))
         self.assertIn("storm-control broadcast level 10", l)
         self.assertFalse([x for x in l if "multicast" in x])
 

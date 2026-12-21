@@ -1,20 +1,24 @@
 """Per-port policy and the device name for the Cisco backend (docs/cisco.md, "Port policy").
 
 UniFi key (system_cfg)                       IOS-XE
-switch.port.N.stormctrl.{bcast,mcast,ucast}  storm-control {broadcast,multicast,unicast} level ...
+switch.port.N.stormctrl.{bcast,mcast}        storm-control {broadcast,multicast} level ...
+switch.port.N.stormctrl.ucast                logged only: UniFi's is unknown unicast, IOS's limits all unicast
 switch.port.N.isolation                      switchport protected
 switch.port.N.port-security(.mac.K)          switchport port-security, maximum, violation, mac-address
 resolv.host.1.name                           hostname
 
 render() only ever emits the lines that turn a feature on. Turning one off again is done by undo(), which
 compares the lines last applied to a port with the lines wanted now, so nothing is sent for ports that never
-had the feature and a MAC that left the list is removed by name.
+had the feature and a MAC that left the list is removed by name. The drift check passes the switch's own lines
+as `old`, so a policy line left on the switch is removed even when the record no longer knows it.
 """
 
 import re
 
 PPS_MAX = 1488095          # 1 Gbit/s of 64-byte frames; UniFi's own limit for "rate" is the same
-STORM_KINDS = (("bcast", "broadcast"), ("mcast", "multicast"), ("ucast", "unicast"))
+# Not ucast: UniFi's is unknown-unicast storm control, IOS's `storm-control unicast` limits all unicast on the port
+# (a 3850 has no unknown-unicast threshold). Translating it would throttle a server or uplink port to the rate.
+STORM_KINDS = (("bcast", "broadcast"), ("mcast", "multicast"))
 MAC_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 MAX_SECURE = 128           # lines of secure MAC x VLAN we are willing to send for one trunk port
 
@@ -74,6 +78,9 @@ def _storm(p, notes, idx):
             notes.append(f"port {idx}: storm control {word} {raw!r} ({kind}) is out of range; skipped")
         else:
             lines.append(f"storm-control {word} level {text}")
+    if "stormctrl.ucast" in p:
+        notes.append(f"port {idx}: unknown-unicast storm control not translated: IOS's unicast storm control limits "
+                     "all unicast")
     return lines
 
 
@@ -114,12 +121,17 @@ def port_lines(p, idx, native, tagged):
     return lines, notes
 
 
-def undo(old, new):
-    """Commands that remove the policy lines in `old` (the lines last applied to a port) that `new` no longer has.
+def undo(old, new, canon=None):
+    """Commands that remove the policy lines in `old` (the lines last applied to a port, or the lines the switch
+    shows for it) that `new` no longer has. `canon` puts a list of lines into the form IOS shows them in
+    (cisco_drift.canonical), so a line IOS rewrote (`level 10.00`, a dotted MAC) still counts as wanted.
     Secure MACs go first and the maximum last, since IOS rejects a maximum below the number of MACs held."""
+    old, new = list(old or []), list(new)
+    canon = canon or (lambda lines: lines)
+    wanted = set(canon(new))
     macs, rest = [], []   # rest keeps the order of `old`, deduplicated
-    for l in old or []:
-        if l in new:
+    for l, c in zip(old, canon(old)):
+        if l in new or c in wanted:
             continue
         if _MAC_LINE.match(l):
             macs.append("no " + l)
