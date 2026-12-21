@@ -27,6 +27,7 @@ import time
 import asyncssh
 
 import cisco_portstate
+from backend import dispatch
 
 log = logging.getLogger("fakeswitch.cisco")
 
@@ -115,7 +116,8 @@ class IOS:
 
 
 class Commands:
-    """Hooked into CiscoBackend: command(), reboot(), tick() and console()."""
+    """Hooked into CiscoBackend: command(), reboot(), tick() and console(). command() runs backend.dispatch(),
+    which calls the hooks below (locate, power_cycle, port_recovery, clear_counters) and logs the rest."""
 
     def __init__(self, backend):
         self.b = backend
@@ -132,23 +134,12 @@ class Commands:
 
     # --- controller messages ------------------------------------------------------------------------
     def command(self, reply):
-        cmd = reply.get("cmd")
-        try:
-            if cmd in ("set-locate", "unset-locate"):
-                asyncio.run(self.locate(cmd == "set-locate"))
-            elif cmd == "power-cycle":
-                self.power_cycle(reply.get("port"))
-            elif cmd == "port-recovery":
-                # The device's command carries "port"; "port_idx" is what the UI posts to the controller.
-                self.port_recovery(reply.get("port", reply.get("port_idx")))
-            elif cmd in ("clear-counters", "clear-all-counters"):
-                self.clear_counters(reply.get("port") if cmd == "clear-counters" else None)
-            else:
-                log.info("cmd %s: not translated for Cisco", cmd)
-        except (OSError, asyncssh.Error, TimeoutError) as exc:
-            log.info("cmd %s failed: %s", cmd, exc)
+        dispatch(self, reply)
 
-    async def locate(self, on):
+    def locate(self, on):
+        asyncio.run(self._locate(on))
+
+    async def _locate(self, on):
         async with self.ios() as ios:
             status = parse_beacon(await ios.run("show beacon all"))
             lines = []

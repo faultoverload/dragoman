@@ -52,6 +52,9 @@ answers on (a documentation address such as `192.0.2.80`). Its SSH server is lef
 container's agent. Because the reported address is not the one its informs come from, the controller adopts it over
 inform, with no SSH step; the scratch device is then forgotten in the controller and the process stopped and
 deleted. A small wrapper made `apply()` fail while a flag file existed, to watch a push that does not go through.
+The PoE experiments (`docs/protocol.md`, "PoE") ran the same way with `FAKE_POE_CAPS=47`, so the controller would
+offer passive 24 V and passthrough, and the per-port locate one with a wrapper that added the Etherlighting claims
+to the inform; neither change is in the agent.
 
 ## Which model to pose as
 

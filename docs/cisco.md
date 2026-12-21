@@ -33,7 +33,7 @@ The uplink is `CISCO_UPLINK`, or else the up port with the most learned MACs.
 | `sfp_temperature`, `sfp_txpower`, `sfp_rxpower`, `sfp_current` | same, `internal-temp`, `output-power/instant`, `input-power/instant`, `laser-bias-current/instant` | Left out when all four read 0.0, which is what the DAC reports (`show interfaces transceiver detail`: "Diagnostic Monitoring is not implemented"). **Not proven:** no optic with DOM was at hand, so the units (dBm, mA) are the CLI's, and the model has no supply voltage (`sfp_voltage` is never sent) |
 | `general_temperature`, `has_temperature`, `overheating` | `Cisco-IOS-XE-environment-oper:environment-sensors` (cached 30 s) | The hotter of the inlet and outlet air sensors (32 C against 22 C inlet and 39 C ASIC hotspot on the 24T). `overheating` is any temperature sensor RED. The hotspot has its own limits (yellow 105 C) and is not shown as the temperature |
 | `has_fan` | same, sensors named `FAN - ...` | Present on both. `fan_level` is not sent: the 3850 reports no fan speed (environment-oper has state `Normal` only; platform-oper's fan `speed` property reads `0C` and so does every power-supply property), so no number is invented. Fan state changes are not forwarded: UniFi's inform has no field for a failed fan |
-| `total_max_power` | none | 0: the tested Catalysts have no PoE, and a supply rating is not a PoE budget |
+| `total_max_power` | none | 0, `backend.poe_budget()`: the tested Catalysts have no PoE, and a supply rating is not a PoE budget |
 
 Power supplies (`Power Supply A/B`: `Normal`, or `Shutdown` with no input) have no place in a UniFi inform that we
 know of; a supply changing state is logged by the agent. On both tested switches supply A is `Shutdown`: one supply
@@ -299,7 +299,10 @@ VLAN. A down port is `disabled`.
 
 ## One-off commands
 
-`agent/cisco_cmd.py`, proven on the 3850-12XS (16.12.07) with the agent's own code:
+`agent/cisco_cmd.py`, proven on the 3850-12XS (16.12.07) with the agent's own code. Its `command()` runs
+`backend.dispatch()`, which calls its `locate`, `power_cycle`, `port_recovery` and `clear_counters`; every other
+command is logged as not supported, with the reason for those no switch is sent (`docs/protocol.md`, "One-off
+messages"):
 
 | Controller | Catalyst |
 |---|---|
@@ -308,6 +311,8 @@ VLAN. A down port is `disabled`.
 | Restart | logged. With `CISCO_ALLOW_RELOAD=1`: `reload`, answering `no` to "System configuration has been modified. Save?" and Enter to `[confirm]`; once RESTCONF answers, the agent compares the controller's config with what the switch runs and pushes the difference |
 | Re-enable an err-disabled port (`port-recovery`, `port`) | only if `show interfaces status err-disabled` lists the port at that moment: `shutdown`, `no shutdown`, then the list is read again and the result logged; the port's state is read again at the next inform. Runs whatever `CISCO_APPLY` says, like locate. The controller sends it only in the case described under Alerts |
 | Reset stats (`clear-counters` with `port`, `clear-all-counters`) | `clear counters <port>` / `clear counters`, answering `[confirm]` with Enter. The RESTCONF counters follow at once (in-octets 0 on the next read) |
+| Cable test | none: no UniFi controller sends one (`docs/protocol.md`, "One-off messages"), so the 3850's TDR is not wired up. For a later controller: `test cable-diagnostics tdr interface <port>` starts it and `show cable-diagnostics tdr interface <port>` reads the result (per pair: length, status), on copper ports only. On the 12XS (SFP+ only) the show answers `% TDR test was never run on Te2/0/1`; the test itself was not run, and never on the 24T, which carries live traffic |
+| PoE modes, budget, readings | none: neither tested Catalyst has PoE. The backend names no PoE port (`backend.poe_ports()` is empty), so every port reports `port_poe: false` and `total_max_power` is 0, the controller sends no `switch.port.N.poe` line and offers no PoE mode or power cycle |
 | SSH console (`FAKE_CONSOLE=1` only) | the Catalyst's CLI through the agent, behind a banner that says what it is, with the agent's Catalyst account. Not the controller's debug console, which is a WebRTC session (`build-ssh-session`) the agent does not offer: off by default |
 
 On the 3850 `hw-module beacon` exists only in config mode (exec-mode `hw-module` has no `beacon`), and takes

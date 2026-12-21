@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.request
 
-import capabilities
+from backend import Backend, poe_fields
 import cisco_lagmirror as lagmirror
 import inform
 import lifecycle
@@ -48,6 +48,13 @@ COPPER_MEDIA = os.environ.get("FAKE_COPPER_MEDIA", "GE")
 COPPER_CAPS = int(os.environ.get("FAKE_COPPER_CAPS", "1048623"))
 COPPER_SPEED = int(os.environ.get("FAKE_COPPER_SPEED", "1000"))
 NUM_PORTS = COPPER_PORTS + SFP_PORTS
+# PoE on the first FAKE_POE_PORTS copper ports (default all; 0 for none), each with the poe_caps bits FAKE_POE_CAPS
+# (default 35: 802.3af, at and bt type 3, as a USW Pro 24 PoE port), FAKE_POE_BUDGET watts in all (default 400), and
+# FAKE_POE_CYCLE seconds without power for a power-cycle (default 5).
+POE_PORTS = min(int(os.environ.get("FAKE_POE_PORTS", str(COPPER_PORTS))), COPPER_PORTS)
+POE_CAPS = int(os.environ.get("FAKE_POE_CAPS", "35"))
+POE_BUDGET = int(os.environ.get("FAKE_POE_BUDGET", "400"))
+POE_CYCLE = float(os.environ.get("FAKE_POE_CYCLE", "5"))
 CLIENTS = int(os.environ.get("FAKE_CLIENTS", "0"))   # made-up clients (02:00:00:...) on the simulated ports
 # What the simulated switch claims (capabilities.FEATURES): by default what the Catalyst backend honours, so the
 # controller sends the lab the same settings it sends a Catalyst. It configures nothing either way.
@@ -99,39 +106,28 @@ def kv(text):
     return out
 
 
-class Ports:
-    """The simulated backend: made-up traffic, a few ports 'connected', counters that only ever grow.
-    A backend gives tick(), table() (the port table), system() (uptime/cpu/memory overrides), apply(system_cfg)
-    and command(reply); cisco.CiscoBackend is the real-hardware one (FAKE_BACKEND=cisco)."""
+class Ports(Backend):
+    """The simulated backend: made-up traffic, a few ports 'connected', counters that only ever grow, and PoE on
+    the copper ports with made-up powered devices (backend.py has the contract; cisco.CiscoBackend is the
+    real-hardware one, FAKE_BACKEND=cisco). It configures nothing but its PoE, whose effects it reports: a port
+    whose powered device loses power goes down."""
 
     features = frozenset(SIM_FEATURES)
     limits = {"max_aggregate_sessions": NUM_PORTS // 2, "max_mirror_sessions": 1, "max_vlan_count": 1000}
 
-    def system(self):
-        return {}
-
-    def lldp(self):
-        return []
-
-    def environment(self):
-        """Top-level inform fields a backend reads for real (temperature, fan); a None value drops the field.
-        {} keeps the made-up ones."""
-        return {}
-
     def apply(self, system_cfg):
-        """Configure the switch; True when it took the config (cisco.py also returns False for lines the switch
-        refused and None for a push that broke off; the agent reports the cfgversion only after True)."""
-        # The simulated switch has no hardware to configure, but it reports aggregation back as a real one does.
+        # No hardware to configure, but aggregation is reported back as a real switch does, and PoE is honoured.
         self.lags = lagmirror.lags(lagmirror.ports_from_text(system_cfg))
-        return True
-
-    def command(self, reply):
-        pass
+        return self.apply_poe(kv(system_cfg))
 
     def __init__(self):
         rnd = random.Random(MAC)
         self.up = {i for i in range(1, COPPER_PORTS + 1) if rnd.random() < 0.4} | {NUM_PORTS}
-        self.poe = {i for i in self.up if i <= COPPER_PORTS and rnd.random() < 0.5}
+        # Powered devices: half the connected copper ports, each with a class and a steady draw in watts.
+        self.pd = {i: (rnd.choice((3, 4)), rnd.uniform(4, 12)) for i in sorted(self.up)
+                   if i <= POE_PORTS and rnd.random() < 0.5}
+        self.poe_mode = {i: "auto" for i in range(1, POE_PORTS + 1)}
+        self.cycling = {}   # port -> when its power comes back after a power-cycle
         self.rate = {i: rnd.randint(2_000, 4_000_000) for i in range(1, NUM_PORTS + 1)}
         self.counters = {i: [0, 0, 0, 0] for i in self.rate}  # rx_bytes, tx_bytes, rx_packets, tx_packets
         self.last = time.time()
@@ -142,10 +138,60 @@ class Ports:
         for n in range(CLIENTS):
             self.clients.setdefault(copper[n % len(copper)], []).append(f"02:00:00:{n >> 8 & 0xff:02x}:{n & 0xff:02x}:01")
 
+    # --- PoE (backend.Backend's hooks) ---
+    def poe_ports(self):
+        return {i: POE_CAPS for i in range(1, POE_PORTS + 1)}
+
+    def poe_budget(self):
+        return POE_BUDGET if POE_PORTS else 0
+
+    def set_poe_mode(self, port, mode):
+        if self.poe_mode.get(port) != mode:
+            log.info("PoE port %d: %s -> %s", port, self.poe_mode.get(port), mode)
+        self.poe_mode[port] = mode
+        return True
+
+    def power_cycle(self, port):
+        if port not in self.poe_mode:
+            log.info("power-cycle port %d: not a PoE port", port)
+            return
+        if self.poe_mode[port] == "off":
+            log.info("power-cycle port %d: PoE is off there; nothing to cycle", port)
+            return
+        log.info("power-cycle port %d: power off for %g s", port, POE_CYCLE)
+        self.cycling[port] = time.time() + POE_CYCLE
+
+    def _powered(self):
+        """{port: watts} for the powered devices that get power now: mode on, not in a power cycle, and within the
+        budget by their steady draw, lower port numbers first (as a real switch's default priority)."""
+        now = time.time()
+        out, left = {}, self.poe_budget()
+        for port, (_, watts) in sorted(self.pd.items()):
+            if self.poe_mode.get(port, "off") == "off" or self.cycling.get(port, 0) > now or watts > left:
+                continue
+            out[port], left = watts, left - watts
+        return out
+
+    def poe_status(self):
+        powered = self._powered()
+        out = {}
+        for port, mode in self.poe_mode.items():
+            watts = powered[port] * random.uniform(0.97, 1.03) if port in powered else None
+            volts = (24.0 if mode == "pasv24" else 53.6) if watts else 0.0
+            out[port] = {"poe_mode": mode, "poe_enable": watts is not None, "poe_good": watts is not None,
+                         "poe_class": f"Class {self.pd[port][0]}" if watts is not None else "Unknown",
+                         "poe_power": f"{watts or 0:.2f}", "poe_voltage": f"{volts:.2f}",
+                         "poe_current": f"{1000 * watts / volts:.2f}" if watts else "0.00"}
+        return out
+
+    def _link(self, powered):
+        """Connected ports now: a port whose powered device has no power is down."""
+        return {i for i in self.up if i not in self.pd or i in powered}
+
     def tick(self):
         now = time.time()
         dt, self.last = now - self.last, now
-        for i in self.up:
+        for i in self._link(self._powered()):
             rx = int(self.rate[i] * dt * random.uniform(0.5, 1.5))
             tx = int(self.rate[i] * dt * random.uniform(0.3, 1.2))
             c = self.counters[i]
@@ -153,9 +199,10 @@ class Ports:
 
     def table(self):
         rows = []
+        link = self._link(self._powered())
         for i in range(1, NUM_PORTS + 1):
             sfp = i > COPPER_PORTS
-            up = i in self.up
+            up = i in link
             rx_b, tx_b, rx_p, tx_p = self.counters[i]
             row = {
                 "port_idx": i, "enable": True, "up": up, "media": "SFP+" if sfp else COPPER_MEDIA,
@@ -171,18 +218,10 @@ class Ports:
                 "stp_state_change_count": [{"change_count": 0, "mst": 0}],
                 "mac_table": [{"mac": m, "vlan": 1, "static": False, "age": random.randint(0, 20)}
                               for m in self.clients.get(i, []) if up],
-                "mac_table_count": len(self.clients.get(i, [])) if up else 0, "port_poe": not sfp,
-                "poe_caps": 0 if sfp else 35,
+                "mac_table_count": len(self.clients.get(i, [])) if up else 0,
             }
             if sfp:
                 row["sfp_found"] = up
-            else:
-                on = i in self.poe
-                row.update({"poe_mode": "auto", "poe_enable": on, "poe_good": on,
-                            "poe_class": "Class 4" if on else "Unknown",
-                            "poe_power": f"{random.uniform(4, 12):.2f}" if on else "0.00",
-                            "poe_voltage": "54.10" if on else "0.00",
-                            "poe_current": f"{random.uniform(80, 220):.2f}" if on else "0.00"})
             rows.append(row)
         return lagmirror.annotate(rows, self.lags)
 
@@ -212,10 +251,10 @@ def payload(state, ports, ip):
     table = RATES.apply(LEARN.apply(ports.table(), now), now, stale=getattr(ports, "table_stale", False))
     for row in table:
         row["satisfaction"], row["satisfaction_reason"] = satisfaction(row)
+    poe_used = poe_fields(ports, table)   # port_poe, poe_caps and readings from the backend's PoE hooks
     real = ports.system()
     uptime = DEVICE.uptime(real.get("uptime", int(now - BOOT)), now)
     mem_total, mem_used = real.get("mem_total", 134217728), real.get("mem_used", 52428800)
-    poe_used = sum(float(p.get("poe_power", 0)) for p in table)
     adopted = state["adopted"]
     serial = MAC.replace(":", "").upper()
     return with_environment({
@@ -235,7 +274,7 @@ def payload(state, ports, ip):
         "has_fan": True, "fan_level": 40, "has_temperature": True, "general_temperature": 41,
         "has_speaker": False, "has_eth1": False, "overheating": False, "locating": DEVICE.locating,
         "dualboot": True,
-        "total_max_power": 400, "poe_power_used": f"{poe_used:.2f}", "stp_priority": 32768,
+        "total_max_power": ports.poe_budget(), "poe_power_used": f"{poe_used:.2f}", "stp_priority": 32768,
         "root_switch": MAC, "port_table": table, "lldp_table": ports.lldp(), "mac_table": [],
         "if_table": [{"name": "eth0", "mac": MAC, "ip": ip, "netmask": "255.255.255.0", "up": True,
                       "full_duplex": True, "num_port": len(table),
@@ -248,10 +287,11 @@ def payload(state, ports, ip):
     }, ports.environment())
 
 
-def caps_fields(backend):
-    """Capability claims for what the backend really does (capabilities.py). No udapi_version or udapi_caps: the
-    agent runs no UDAPI config plane, and Network 10.6.109 stores the claims without them (docs/protocol.md)."""
-    return capabilities.inform_fields(getattr(backend, "features", ()), **getattr(backend, "limits", {}))
+def caps_fields(ports):
+    """Capability claims for what the backend really does (backend.Backend.capabilities). No udapi_version or
+    udapi_caps: the agent runs no UDAPI config plane, and Network 10.6.109 stores the claims without them
+    (docs/protocol.md)."""
+    return ports.capabilities()
 
 
 def local_ip():
@@ -405,12 +445,11 @@ def handle(reply, state, backend):
         return wait
     if kind == "reboot":
         global BOOT
-        if hasattr(backend, "reboot"):   # real hardware decides for itself (cisco: CISCO_ALLOW_RELOAD)
-            if backend.reboot(reply):
-                DEVICE.note_restart()
-        else:
+        restarted = backend.reboot(reply)   # real hardware decides for itself (cisco: CISCO_ALLOW_RELOAD)
+        if restarted is None:              # nothing to restart: the reported uptime starts again
             log.info("reboot requested: uptime reset")
             BOOT = time.time()
+        if restarted is not False:
             DEVICE.note_restart()
         return 10
     if kind == "cmd":
