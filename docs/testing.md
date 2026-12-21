@@ -46,6 +46,8 @@ own device database, `/usr/lib/unifi/dl/uidb/uidb.json`.
   WARNING.
 - Pressing Adopt while the agent restarts fails the SSH step (ADOPT_FAILED); `lab-tests.py` stops the old
   container, waits for the agent's SSH server, then adopts.
+- UniFi sends an aggregation as `opmode=aggregate` + `lag=<id>` on each member and a mirror as `opmode=mirror` +
+  `mirror_port=<source>` on the destination port (docs/cisco.md, "Aggregation and mirroring").
 - Link aggregation needs `aggregate_members` in the port override on 10.6 (`aggregate_num_ports` is refused with
   `InvalidAggregateMember`); jumbo frames are refused per device and set on the site's `global_switch` setting.
 - The self-hosted controller now advertises UniFi OS Server, which may be the way to test against Network 11.x
