@@ -1,13 +1,14 @@
-"""The agent's SSH side: how a UniFi controller adopts a device.
+"""The agent's SSH side: how a UniFi controller adopts a device, and the device's console.
 
 When an admin presses Adopt, the controller logs in to the device over SSH with the factory login
 (ubnt / ubnt) and runs a command that hands over the new inform URL and authkey (seen in the lab controller's
 log: "SSH adopt ... uses_default_credentials[true]"). Without this the controller marks the device
-ADOPT_FAILED and rejects its default-key informs.
+ADOPT_FAILED and rejects its default-key informs. Once adopted, the login is the site's device credentials
+instead (devauth.py).
 
-This server accepts only that factory login, runs nothing: it parses the commands it recognises, answers
-exit 0 to every command, and logs each one with any 32-hex key replaced by <key>. It listens on the lab's own
-Docker network only (compose publishes no port), so nothing outside the stack can reach it.
+Commands run nothing: the server parses the ones it recognises, answers exit 0 to every command, and logs each
+one with any 32-hex key replaced by <key>. An interactive session gets the backend's console (the Catalyst's
+CLI, cisco_cmd.py), and only after a login with the site's credentials: the factory login is public knowledge.
 """
 
 import asyncio
@@ -19,12 +20,17 @@ import threading
 
 import asyncssh
 
+from devauth import DeviceAuth
+
 log = logging.getLogger("fakeswitch.ssh")
 HEX_KEY = re.compile(r"\b[0-9a-fA-F]{32}\b")
-USER, PASSWORD = "ubnt", "ubnt"
 
 
 class Server(asyncssh.SSHServer):
+    def __init__(self, auth):
+        self.auth = auth
+        self.login = None    # 'factory' or 'site' once a password was accepted
+
     def begin_auth(self, username):
         return True
 
@@ -32,7 +38,11 @@ class Server(asyncssh.SSHServer):
         return True
 
     def validate_password(self, username, password):
-        return username == USER and password == PASSWORD
+        self.login = self.auth.check(username, password)
+        if self.login is None:
+            log.info("ssh: password refused (%s)",
+                     "site credentials only" if self.auth.adopted else "factory login only")
+        return self.login is not None
 
 
 def parse(command, on_adopt):
@@ -67,30 +77,58 @@ LEGACY = dict(
 )
 
 
-def start(on_adopt, state_dir, port=22):
+NO_CONSOLE = "This device has no console.\r\n"
+
+
+async def handle(process, on_adopt, shell):
+    if process.command is None:
+        # An interactive session: the controller's debug console, or an admin with ssh.
+        login = process.get_extra_info("connection").get_owner().login
+        if login == "site" and shell:
+            log.info("ssh: console session opened")
+            try:
+                await shell(process)
+            finally:
+                log.info("ssh: console session closed")
+            return
+        process.stdout.write(NO_CONSOLE if shell is None else
+                             "Log in with the site's device credentials for the console.\r\n")
+        process.exit(1)
+        return
+    command = process.command
+    log.info("ssh command: %s", HEX_KEY.sub("<key>", command)[:300])
+    out = parse(command, on_adopt)
+    if out:
+        process.stdout.write(out)
+    process.exit(0)
+
+
+async def create(on_adopt, state_dir, port=22, auth=None, shell=None):
+    """The SSH server: auth decides logins (factory only by default); shell(process) serves a console and
+    ends the process."""
+    auth = auth or DeviceAuth()
+    paths = []
+    for name, alg, kwargs in HOST_KEYS:
+        path = os.path.join(state_dir, name)
+        if not os.path.exists(path):
+            asyncssh.generate_private_key(alg, **kwargs).write_private_key(path)
+            os.chmod(path, 0o600)
+        paths.append(path)
+    # No line editor: a console passes keystrokes through raw, so IOS does its own echo, "?" help and completion.
+    return await asyncssh.create_server(lambda: Server(auth), "", port, server_host_keys=paths,
+                                        process_factory=lambda p: handle(p, on_adopt, shell),
+                                        encoding="utf-8", line_editor=False, **LEGACY)
+
+
+async def serve(*args):
+    await create(*args)
+    log.info("ssh listening on port %d", args[2])
+    await asyncio.Event().wait()
+
+
+def start(on_adopt, state_dir, port=22, auth=None, shell=None):
     """Run the SSH server in a background thread."""
-
-    async def handle(process):
-        command = process.command or ""
-        log.info("ssh command: %s", HEX_KEY.sub("<key>", command)[:300])
-        out = parse(command, on_adopt)
-        if out:
-            process.stdout.write(out)
-        process.exit(0)
-
-    async def serve():
-        paths = []
-        for name, alg, kwargs in HOST_KEYS:
-            path = os.path.join(state_dir, name)
-            if not os.path.exists(path):
-                asyncssh.generate_private_key(alg, **kwargs).write_private_key(path)
-                os.chmod(path, 0o600)
-            paths.append(path)
-        await asyncssh.create_server(Server, "", port, server_host_keys=paths,
-                                     process_factory=handle, encoding="utf-8", **LEGACY)
-        log.info("ssh listening on port %d (factory login only)", port)
-        await asyncio.Event().wait()
-
-    thread = threading.Thread(target=lambda: asyncio.run(serve()), daemon=True, name="sshd")
+    thread = threading.Thread(target=lambda: asyncio.run(serve(on_adopt, state_dir, port, auth, shell)),
+                              daemon=True, name="sshd")
     thread.start()
     return thread

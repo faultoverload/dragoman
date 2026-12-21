@@ -20,7 +20,8 @@ allow; keep it off anything public.
    the same packet format and with the same fields a real switch sends (`docs/protocol.md`).
 2. **Adoption.** An unadopted device reports with the well-known default key. When an admin presses Adopt, the
    controller logs in to the device over SSH with the factory login and runs `syswrapper.sh set-adopt <url>
-   <key>`; the agent runs a small SSH server that accepts exactly that.
+   <key>`; the agent runs a small SSH server that accepts exactly that. Once adopted it takes the site's device
+   credentials instead, and gives that login the switch's own CLI as its console.
 3. **Configuration.** The controller answers informs with `setparam` messages carrying `system_cfg`, about 400
    lines of `key=value` settings. A backend translates what it understands and applies the difference to the
    switch (`docs/cisco.md` for the Catalyst backend).
@@ -31,7 +32,7 @@ allow; keep it off anything public.
 
 | Path | What |
 |---|---|
-| `agent/` | The agent and its Dockerfile: `inform.py` (packet format), `sshd.py` (adoption), `fakeswitch.py` (main loop, simulated backend), `cisco.py` (Catalyst backend), `redact.py` |
+| `agent/` | The agent and its Dockerfile: `inform.py` (packet format), `sshd.py` and `devauth.py` (adoption, device SSH), `fakeswitch.py` (main loop, simulated backend), `oneoff.py` (locate, restart, upgrade), `cisco.py` and `cisco_cmd.py` (Catalyst backend), `redact.py` |
 | `cisco/` | Bootstrapping a Catalyst over its console: `base-config.txt`, `console.py`, `setup-switch.sh` |
 | `tools/` | `decode-pcap.py` (decode captured inform traffic, secrets removed), `lab-tests.py` and `lab-shots.js` (tests against a lab controller) |
 | `docs/` | `protocol.md`, `cisco.md`, `testing.md` |
@@ -54,6 +55,9 @@ settings are environment variables:
 | `CISCO_PORTS` | port map, UniFi port 1 first, e.g. `Gi1/0/1-24,Te1/1/3-4` |
 | `CISCO_UPLINK` | UniFi port number of the uplink (optional; default: the up port with the most learned MACs) |
 | `CISCO_APPLY` | `1` applies translated config, `0` only logs the commands it would send |
+| `CISCO_ALLOW_RELOAD` | `1` lets the controller's Restart reload the switch (default: logged only) |
+| `CISCO_POWERCYCLE_BOUNCE`, `CISCO_POWERCYCLE_PAUSE` | `1` turns a PoE power-cycle into a link bounce on switches without PoE, down for the pause in seconds (default 5) |
+| `FAKE_ACCEPT_UPGRADE`, `FAKE_UPGRADE_SILENCE` | `1` makes a firmware upgrade look done: silent for the given seconds (default 90), then the new version (`docs/protocol.md`) |
 
 The container needs `net.ipv4.ip_unprivileged_port_start=0` (its SSH server listens on 22 as a normal user).
 

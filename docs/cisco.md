@@ -29,8 +29,7 @@ old record, so the next config retries. `CISCO_APPLY=0` logs the commands instea
 | STP on, RSTP | `spanning-tree mode rapid-pvst`, `spanning-tree vlan 1-4094 priority <n>` |
 | (always) | `lldp run`; `switchport nonegotiate` on every port (no DTP toward UniFi switches) |
 
-Logged, not translated yet: link aggregation, mirroring, storm control, isolation, the device name, locate and
-power-cycle.
+Logged, not translated yet: link aggregation, mirroring, storm control, isolation, the device name.
 
 Not saved: the agent never runs `write memory`. Saving is the operator's decision; until then a reboot returns the
 switch to its startup config while the agent's record still says applied, and the agent re-applies only when it
@@ -51,6 +50,28 @@ the Catalyst's spanning-tree frames on the uplink.
   topology. Moving the server's cable cost about 40 s, mostly spanning tree (below).
 - Re-adopting under a new `FAKE_MAC` with applying paused: the new device's default config was blocked, the
   port settings were restored in the controller, and the next config translated to "nothing to change".
+
+## One-off commands
+
+`agent/cisco_cmd.py`, proven on the 3850-12XS (16.12.07) with the agent's own code:
+
+| Controller | Catalyst |
+|---|---|
+| Locate on / off | `hw-module beacon on switch N` / `... off switch N` in config mode, for each stack member that holds a mapped port. Not part of the running config, so nothing to undo. `show beacon all` reads the state; the 3850-24T answers `NOT SUPPORTED` (no beacon LED), and the agent then only logs |
+| PoE power-cycle | no PoE on these switches: logged. With `CISCO_POWERCYCLE_BOUNCE=1` the link is bounced instead: `shutdown`, `CISCO_POWERCYCLE_PAUSE` seconds (default 5), `no shutdown`, each in its own session so a dropped session cannot leave the port down. Never on the uplink or a port that is already shut down |
+| Restart | logged. With `CISCO_ALLOW_RELOAD=1`: `reload`, answering `no` to "System configuration has been modified. Save?" and Enter to `[confirm]`; the agent forgets its applied record and pushes the controller's config again once RESTCONF answers |
+| SSH console (device debug console) | the Catalyst's CLI through the agent, behind a banner that says what it is, with the agent's Catalyst account |
+
+On the 3850 `hw-module beacon` exists only in config mode (exec-mode `hw-module` has no `beacon`), and takes
+`on|off` before `switch N`.
+
+The reload dialog is from IOS documentation and the unit tests' fake CLI, not the hardware: reloading either lab
+switch was off limits. Allow it only on a switch whose startup config brings its management address back, or the
+agent cannot reach it afterwards.
+
+The console passes keystrokes through raw, so `?` help, completion and line editing are IOS's own. IOS ignores
+window-size changes; the size the session started with stays. The account is the agent's, at full privilege: the
+console is offered only to a login with the site's device credentials (`docs/protocol.md`, "Device SSH").
 
 ## Kinks
 

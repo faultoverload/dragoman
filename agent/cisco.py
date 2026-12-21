@@ -23,6 +23,8 @@ import urllib.request
 
 import asyncssh
 
+import cisco_cmd
+
 log = logging.getLogger("fakeswitch.cisco")
 
 GE_CAPS, SFP_CAPS = 1048623, 1048928   # what a real US24PRO reports for a gigabit and an SFP+ port
@@ -174,12 +176,13 @@ class CiscoBackend:
         self.applied_file = os.path.join(state_dir, "cisco-applied.json")
         self._sys, self._sys_t, self._lldp = {}, 0, []
         self._rows = None
+        self.cmd = cisco_cmd.Commands(self)   # locate, power-cycle, reload, console
         log.info("cisco backend: %s, %d ports mapped, apply %s", self.host, len(self.ports),
                  "ON" if self.apply_enabled else "off (dry run)")
 
     # --- read side -------------------------------------------------------------------------------------
     def tick(self):
-        pass
+        self.cmd.tick()
 
     def table(self):
         try:
@@ -307,6 +310,7 @@ class CiscoBackend:
             return {}
 
     def apply(self, system_cfg):
+        self.cmd.last_cfg = system_cfg
         desired, notes = render(parse_cfg(system_cfg), self.ports)
         for n in notes:
             log.info("translator: %s", n)
@@ -358,4 +362,10 @@ class CiscoBackend:
         return buf
 
     def command(self, reply):
-        log.info("cmd %s: not translated for Cisco yet", reply.get("cmd"))
+        self.cmd.command(reply)
+
+    def reboot(self, reply):
+        return self.cmd.reboot(reply)
+
+    async def shell(self, process):
+        await self.cmd.console(process)
