@@ -25,13 +25,13 @@ allow; keep it off anything public.
    lines of `key=value` settings. A backend translates what it understands and applies the difference to the
    switch (`docs/cisco.md` for the Catalyst backend).
 4. **State.** The backend reads the switch on every inform: link, speed, counters, MAC table, LLDP neighbours,
-   uptime, CPU, memory. The controller shows them as the device's own.
+   uptime, CPU, memory, temperature, fans and SFP modules. The controller shows them as the device's own.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `agent/` | The agent and its Dockerfile: `inform.py` (packet format), `sshd.py` (adoption), `fakeswitch.py` (main loop, simulated backend), `cisco.py` (Catalyst backend), `cisco_site.py` (port disable and site-wide settings for it), `redact.py` |
+| `agent/` | The agent and its Dockerfile: `inform.py` (packet format), `sshd.py` (adoption), `fakeswitch.py` (main loop, simulated backend), `cisco.py` (Catalyst backend) with its feature modules `cisco_*.py` (`docs/cisco.md`), `redact.py` |
 | `cisco/` | Bootstrapping a Catalyst over its console: `base-config.txt`, `console.py`, `setup-switch.sh` |
 | `tools/` | `decode-pcap.py` (decode captured inform traffic, secrets removed), `lab-tests.py` and `lab-shots.js` (tests against a lab controller) |
 | `docs/` | `protocol.md`, `cisco.md`, `testing.md` |

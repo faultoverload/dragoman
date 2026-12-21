@@ -137,3 +137,12 @@ gateway on the network). The keys come from a `system_cfg` captured from a UDM P
 
 (`igmp_maxresponse`, `igmp_mcrtrexpiretime`, `igmp_groupmembership` and `igmp_supression` are there too.) `N` is
 the controller's VLAN index, as in `switch.vlan.N.id`.
+
+## Port table: SFP fields
+
+A cage reports `sfp_found`. A port with a module adds `sfp_vendor`, `sfp_part`, `sfp_serial`, `sfp_rev` and
+`sfp_compliance` (a string such as `10GBASE-CX1`), and, when the module has diagnostics, `sfp_temperature`,
+`sfp_txpower`, `sfp_rxpower` and `sfp_current`. These are the names UniFi's own API shows for a switch port; the
+inform captures decoded so far (no module with diagnostics among them) only show `sfp_found`, so the other names
+are from the API and unconfirmed in an inform. Top level: `has_temperature`, `general_temperature` (whole degrees C),
+`overheating`, `has_fan`, `fan_level`; a switch without a fan or sensor omits them.

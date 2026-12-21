@@ -203,13 +203,13 @@ class BackendReadTest(unittest.TestCase):
             b = cisco.CiscoBackend(state)
             with open(os.path.join(state, "cisco-applied.json"), "w") as fh:
                 json.dump({"GigabitEthernet1/0/6": ["spanning-tree portfast"]}, fh)
-            ifs = {"ietf-interfaces:interfaces-state": {"interface": [
-                {"name": n, "oper-status": "up", "speed": "1000000000"} for n in b.ports]}}
+            ifs = {"Cisco-IOS-XE-interfaces-oper:interface": [
+                {"name": n, "oper-status": "if-oper-state-ready", "speed": "1000000000"} for n in b.ports]}
 
             def get(path):
                 if path.startswith("Cisco-IOS-XE-spanning-tree-oper"):
                     raise json.JSONDecodeError("Expecting value", "", 0)   # what a 204 with no body gives
-                if path.startswith("ietf-interfaces"):
+                if path.startswith("Cisco-IOS-XE-interfaces-oper"):
                     return ifs
                 return {}
 
