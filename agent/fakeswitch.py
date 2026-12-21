@@ -89,6 +89,11 @@ class Ports:
     def lldp(self):
         return []
 
+    def environment(self):
+        """Top-level inform fields a backend reads for real (temperature, fan); a None value drops the field.
+        {} keeps the made-up ones."""
+        return {}
+
     def apply(self, system_cfg):
         pass
 
@@ -147,6 +152,14 @@ class Ports:
         return rows
 
 
+def with_environment(body, env):
+    """Overlay what a backend really reads (temperature, fan, supply budget); a None value drops the made-up field."""
+    body.update({k: v for k, v in env.items() if v is not None})
+    for k in [k for k, v in env.items() if v is None]:
+        body.pop(k, None)
+    return body
+
+
 def payload(state, ports, ip):
     now = time.time()
     table = ports.table()
@@ -156,7 +169,7 @@ def payload(state, ports, ip):
     poe_used = sum(float(p.get("poe_power", 0)) for p in table)
     adopted = state["adopted"]
     serial = MAC.replace(":", "").upper()
-    return {
+    return with_environment({
         "mac": MAC, "serial": serial, "model": MODEL, "model_display": MODEL_DISPLAY, "version": VERSION,
         "hostname": HOSTNAME, "ip": ip, "netmask": "255.255.255.0", "inform_url": state["inform_url"],
         "default": not adopted, "state": 2 if adopted else 1, "discovery_response": False,
@@ -182,7 +195,7 @@ def payload(state, ports, ip):
                         "max_mirror_sessions": 1, "max_aggregate_sessions": 13, "stp_caps": 11,
                         "igmp_snoop_caps": 15, "storm_control_caps": 1},
         "hw_caps": 24, "fw_caps": 2806578725, "fw2_caps": 1114112, "fw3_caps": 66,
-    }
+    }, ports.environment())
 
 
 def local_ip():

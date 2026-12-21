@@ -82,3 +82,12 @@ config is unchanged.
 
 Not found yet: how 10.6 disables a port. A port override with `forward: disabled` (with or without
 `enable: false`) is stored as `forward: all` and nothing reaches the device.
+
+## Port table: SFP fields
+
+A cage reports `sfp_found`. A port with a module adds `sfp_vendor`, `sfp_part`, `sfp_serial`, `sfp_rev` and
+`sfp_compliance` (a string such as `10GBASE-CX1`), and, when the module has diagnostics, `sfp_temperature`,
+`sfp_txpower`, `sfp_rxpower` and `sfp_current`. These are the names UniFi's own API shows for a switch port; the
+inform captures decoded so far (no module with diagnostics among them) only show `sfp_found`, so the other names
+are from the API and unconfirmed in an inform. Top level: `has_temperature`, `general_temperature` (whole degrees C),
+`overheating`, `has_fan`, `fan_level`; a switch without a fan or sensor omits them.

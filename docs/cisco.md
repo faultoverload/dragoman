@@ -5,13 +5,42 @@
 
 ## Read
 
-On every inform, over RESTCONF (`ietf-interfaces:interfaces-state`): link, speed and every counter of each mapped
-port. Also `Cisco-IOS-XE-matm-oper` (dynamic MAC entries; it names ports short, `Gi1/0/11`, the interface list
+On every inform, over RESTCONF (`Cisco-IOS-XE-interfaces-oper`, see Telemetry below): link, speed, duplex, flow
+control, MTU and every counter of each mapped port. Also `Cisco-IOS-XE-matm-oper` (dynamic MAC entries; it names ports short, `Gi1/0/11`, the interface list
 long, `GigabitEthernet1/0/11`), and once a minute `Cisco-IOS-XE-lldp-oper` (neighbours from
 `lldp-intf-details`, which has the neighbour's chassis MAC; `lldp-entry` does not), `device-hardware-oper` (boot
 time), `process-cpu-oper`, `memory-oper`.
 
 The uplink is `CISCO_UPLINK`, or else the up port with the most learned MACs.
+
+## Telemetry
+
+`agent/cisco_telemetry.py` fills the inform with what the switch reports. Every path was read on a 3850-24T (DAC in
+`Te1/1/3`, live links) and a 3850-12XS (no links, no modules) on IOS-XE 16.12.07.
+
+| Inform field | Source (RESTCONF, `/restconf/data/`) | Notes |
+|---|---|---|
+| port `up`, `enable`, `speed`, `full_duplex`, `flowctrl_rx/tx`, `jumbo` | `Cisco-IOS-XE-interfaces-oper:interfaces/interface?fields=name;admin-status;oper-status;last-change;speed;mtu;statistics;ether-state` | Up is `oper-status: if-oper-state-ready`. Speed is `ether-state/negotiated-port-speed` (`speed-1gb`); the `speed` leaf is a nominal 1.024 Gbit/s on a gigabit port. Jumbo = MTU above 1500. One read, 1.9 s on the 24T (the ietf-interfaces read it replaces took 6 s); it is the only read made on every inform |
+| port counters | same, `statistics` | In/out octets, packet kinds, discards, errors |
+| `link_down_count` | same, `last-change` and `statistics/num-flaps` | `num-flaps` stayed 0 on every port seen, including one whose link had changed, and an admin shutdown of a never-linked port did not move it. The agent therefore also counts, across informs, an up-to-down change or a moved `last-change` on a port that stays up; the larger number is reported, from zero at agent start. `last-change` carries a different sub-second part on every read, so only whole seconds are compared. A link cycled between two informs that left no trace in `last-change` would be missed; `num-flaps` was never seen to count a real flap, so this is unproven on a switch with a link to pull |
+| `sfp_found`, `sfp_vendor`, `sfp_part`, `sfp_serial`, `sfp_rev`, `sfp_compliance` | `Cisco-IOS-XE-transceiver-oper:transceiver-oper-data` (cached 60 s) | Only modules with `present: true`; the DAC reads vendor `OEM`, part `SFP-H10GB-CU3M`, compliance `SFP-10GBase-CX1` shown as `10GBASE-CX1`. An empty cage reports `sfp_found: false`. A switch with no modules answers 204 with an empty body |
+| `sfp_temperature`, `sfp_txpower`, `sfp_rxpower`, `sfp_current` | same, `internal-temp`, `output-power/instant`, `input-power/instant`, `laser-bias-current/instant` | Left out when all four read 0.0, which is what the DAC reports (`show interfaces transceiver detail`: "Diagnostic Monitoring is not implemented"). **Not proven:** no optic with DOM was at hand, so the units (dBm, mA) are the CLI's, and the model has no supply voltage (`sfp_voltage` is never sent) |
+| `general_temperature`, `has_temperature`, `overheating` | `Cisco-IOS-XE-environment-oper:environment-sensors` (cached 30 s) | The hotter of the inlet and outlet air sensors (32 C against 22 C inlet and 39 C ASIC hotspot on the 24T). `overheating` is any temperature sensor RED. The hotspot has its own limits (yellow 105 C) and is not shown as the temperature |
+| `has_fan` | same, sensors named `FAN - ...` | Present on both. `fan_level` is not sent: the 3850 reports no fan speed (environment-oper has state `Normal` only; platform-oper's fan `speed` property reads `0C` and so does every power-supply property), so no number is invented. Fan state changes are not forwarded: UniFi's inform has no field for a failed fan |
+| `total_max_power` | none | 0: the tested Catalysts have no PoE, and a supply rating is not a PoE budget |
+
+Power supplies (`Power Supply A/B`: `Normal`, or `Shutdown` with no input) have no place in a UniFi inform that we
+know of; a supply changing state is logged by the agent. On both tested switches supply A is `Shutdown`: one supply
+fitted.
+
+Still not read, so still made up: STP role, state, path cost and edge flag (`Cisco-IOS-XE-spanning-tree-oper:stp-details`
+answers an empty body on 16.12.07; the information is only in `show spanning-tree` over SSH), `autoneg` (the oper
+`auto-negotiate` leaf says `false` for a gigabit port that `show interfaces status` shows as `a-full a-1000`, so it
+is not trusted), `satisfaction`, `anomalies`, the capability masks, and `dot1x`.
+
+The inform is built from reads that are cached or run in about two seconds, so a slow or failed read costs one
+poll's data, not the inform: a failed interface read re-sends the previous table, and a failed environment or
+module read keeps its last good answer and is not retried until its cache expires.
 
 ## Write
 

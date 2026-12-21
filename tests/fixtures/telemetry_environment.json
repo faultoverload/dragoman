@@ -1,0 +1,102 @@
+{
+ "Cisco-IOS-XE-environment-oper:environment-sensors": {
+  "environment-sensor": [
+   {
+    "name": "Inlet Temp Sens",
+    "location": "Switch 1",
+    "state": "GREEN",
+    "current-reading": 22,
+    "sensor-units": "celsius",
+    "low-critical-threshold": 0,
+    "low-normal-threshold": 0,
+    "high-normal-threshold": 0,
+    "high-critical-threshold": 0,
+    "sensor-name": "temperature"
+   },
+   {
+    "name": "Outlet Temp Sen",
+    "location": "Switch 1",
+    "state": "GREEN",
+    "current-reading": 32,
+    "sensor-units": "celsius",
+    "low-critical-threshold": 0,
+    "low-normal-threshold": 0,
+    "high-normal-threshold": 0,
+    "high-critical-threshold": 0,
+    "sensor-name": "temperature"
+   },
+   {
+    "name": "HotSpot Temp Se",
+    "location": "Switch 1",
+    "state": "GREEN",
+    "current-reading": 39,
+    "sensor-units": "celsius",
+    "low-critical-threshold": 0,
+    "low-normal-threshold": 0,
+    "high-normal-threshold": 0,
+    "high-critical-threshold": 0,
+    "sensor-name": "temperature"
+   },
+   {
+    "name": "FAN - T1 1",
+    "location": "Switch 1",
+    "state": "Normal",
+    "current-reading": 0,
+    "sensor-units": "celsius",
+    "low-critical-threshold": 0,
+    "low-normal-threshold": 0,
+    "high-normal-threshold": 0,
+    "high-critical-threshold": 0,
+    "sensor-name": "temperature"
+   },
+   {
+    "name": "FAN - T1 2",
+    "location": "Switch 1",
+    "state": "Normal",
+    "current-reading": 0,
+    "sensor-units": "celsius",
+    "low-critical-threshold": 0,
+    "low-normal-threshold": 0,
+    "high-normal-threshold": 0,
+    "high-critical-threshold": 0,
+    "sensor-name": "temperature"
+   },
+   {
+    "name": "FAN - T1 3",
+    "location": "Switch 1",
+    "state": "Normal",
+    "current-reading": 0,
+    "sensor-units": "celsius",
+    "low-critical-threshold": 0,
+    "low-normal-threshold": 0,
+    "high-normal-threshold": 0,
+    "high-critical-threshold": 0,
+    "sensor-name": "temperature"
+   },
+   {
+    "name": "Power Supply A",
+    "location": "Switch 1",
+    "state": "Shutdown",
+    "current-reading": 0,
+    "sensor-units": "watts",
+    "low-critical-threshold": 0,
+    "low-normal-threshold": 0,
+    "high-normal-threshold": 0,
+    "high-critical-threshold": 0,
+    "sensor-name": "power"
+   },
+   {
+    "name": "Power Supply B",
+    "location": "Switch 1",
+    "state": "Normal",
+    "current-reading": 0,
+    "sensor-units": "watts",
+    "low-critical-threshold": 0,
+    "low-normal-threshold": 0,
+    "high-normal-threshold": 0,
+    "high-critical-threshold": 0,
+    "sensor-name": "power"
+   }
+  ]
+ }
+}

@@ -23,6 +23,8 @@ import urllib.request
 
 import asyncssh
 
+import cisco_telemetry
+
 log = logging.getLogger("fakeswitch.cisco")
 
 GE_CAPS, SFP_CAPS = 1048623, 1048928   # what a real US24PRO reports for a gigabit and an SFP+ port
@@ -155,7 +157,13 @@ class Restconf:
         req = urllib.request.Request(self.base + path, headers={
             "Authorization": self.auth, "Accept": "application/yang-data+json"})
         with urllib.request.urlopen(req, timeout=20, context=self.ctx) as r:
-            return json.load(r)
+            body = r.read()
+        # A model with nothing to report (no transceivers fitted) answers 204 with an empty body.
+        return json.loads(body) if body.strip() else {}
+
+
+def _int(v):
+    return cisco_telemetry._int(v)
 
 
 def mbps(speed_bps):
@@ -174,6 +182,8 @@ class CiscoBackend:
         self.applied_file = os.path.join(state_dir, "cisco-applied.json")
         self._sys, self._sys_t, self._lldp = {}, 0, []
         self._rows = None
+        self._psu = {}
+        self.tel = cisco_telemetry.Telemetry(self.rc)
         log.info("cisco backend: %s, %d ports mapped, apply %s", self.host, len(self.ports),
                  "ON" if self.apply_enabled else "off (dry run)")
 
@@ -183,38 +193,45 @@ class CiscoBackend:
 
     def table(self):
         try:
-            ifs = {i["name"]: i for i in self.rc.get("ietf-interfaces:interfaces-state")
-                   ["ietf-interfaces:interfaces-state"]["interface"]}
+            ifs = self.tel.interfaces()
         except Exception as exc:
             log.info("restconf read failed (%s); reporting the last port table", exc)
             return self._rows or []
         macs = self._macs()
+        modules = self.tel.transceivers()
         rows = []
         for idx, name in enumerate(self.ports, start=1):
-            i = ifs.get(name, {})
-            s = i.get("statistics", {})
-            up = i.get("oper-status") == "up"
+            i = ifs.get(name)
+            s = i["stats"] if i else {}
+            up = bool(i and i["up"])
             sfp = name.startswith("TenGigabitEthernet")
             mt = macs.get(name, [])
+            cap = lambda k: _int(s.get(k))
             rows.append({
-                "port_idx": idx, "name": name, "enable": i.get("admin-status", "up") == "up", "up": up,
-                "media": "SFP+" if sfp else "GE", "speed": mbps(i.get("speed")) if up else 0,
-                "full_duplex": True, "autoneg": not sfp, "speed_caps": SFP_CAPS if sfp else GE_CAPS,
-                "port_caps": 0, "is_uplink": False, "flowctrl_rx": False, "flowctrl_tx": False, "jumbo": False,
-                "anomalies": 0, "dot1x_mode": "unknown", "dot1x_status": "disabled", "link_down_count": 0,
-                "rx_bytes": int(s.get("in-octets", 0)), "tx_bytes": int(s.get("out-octets", 0)),
-                "rx_packets": int(s.get("in-unicast-pkts", 0)) + int(s.get("in-broadcast-pkts", 0)) + int(s.get("in-multicast-pkts", 0)),
-                "tx_packets": int(s.get("out-unicast-pkts", 0)) + int(s.get("out-broadcast-pkts", 0)) + int(s.get("out-multicast-pkts", 0)),
-                "rx_broadcast": int(s.get("in-broadcast-pkts", 0)), "tx_broadcast": int(s.get("out-broadcast-pkts", 0)),
-                "rx_multicast": int(s.get("in-multicast-pkts", 0)), "tx_multicast": int(s.get("out-multicast-pkts", 0)),
-                "rx_dropped": int(s.get("in-discards", 0)), "tx_dropped": int(s.get("out-discards", 0)),
-                "rx_errors": int(s.get("in-errors", 0)), "tx_errors": int(s.get("out-errors", 0)),
+                "port_idx": idx, "name": name, "enable": i["admin_up"] if i else True, "up": up,
+                "media": "SFP+" if sfp else "GE",
+                # The negotiated speed; the interface's nominal one only when the negotiation is not reported.
+                "speed": ((i["speed"] or mbps(i["speed_bps"])) if up else 0) if i else 0,
+                "full_duplex": i["full_duplex"] if i else True, "autoneg": not sfp,
+                "speed_caps": SFP_CAPS if sfp else GE_CAPS,
+                "port_caps": 0, "is_uplink": False, "flowctrl_rx": bool(i and i["flowctrl"]),
+                "flowctrl_tx": bool(i and i["flowctrl"]), "jumbo": bool(i and i["mtu"] > 1500),
+                "anomalies": 0, "dot1x_mode": "unknown", "dot1x_status": "disabled",
+                "link_down_count": self.tel.links.update(name, up, i["last_change"], i["flaps"]) if i else 0,
+                "rx_bytes": cap("in-octets"), "tx_bytes": cap("out-octets"),
+                "rx_packets": cap("in-unicast-pkts") + cap("in-broadcast-pkts") + cap("in-multicast-pkts"),
+                "tx_packets": cap("out-unicast-pkts") + cap("out-broadcast-pkts") + cap("out-multicast-pkts"),
+                "rx_broadcast": cap("in-broadcast-pkts"), "tx_broadcast": cap("out-broadcast-pkts"),
+                "rx_multicast": cap("in-multicast-pkts"), "tx_multicast": cap("out-multicast-pkts"),
+                "rx_dropped": cap("in-discards"), "tx_dropped": cap("out-discards"),
+                "rx_errors": cap("in-errors"), "tx_errors": cap("out-errors"),
                 "satisfaction": 100 if up else 0, "satisfaction_reason": 0, "stp_edge_port": False,
                 "stp_pathcost": (2000 if sfp else 20000) if up else 0,
                 "stp_role": "designated" if up else "disabled", "stp_state": "forwarding" if up else "disabled",
                 "stp_state_change_count": [{"change_count": 0, "mst": 0}],
                 "mac_table": mt, "mac_table_count": len(mt), "port_poe": False, "poe_caps": 0,
-                **({"sfp_found": up} if sfp else {}),
+                # A cage with no module reports sfp_found false; a module's identity and DOM come from the switch.
+                **(modules.get(name) or ({"sfp_found": False} if sfp else {})),
             })
         # The uplink (the port toward the gateway, whose speed UniFi shows for the device): CISCO_UPLINK names the
         # UniFi port; otherwise the up port that has learned the most MAC addresses, i.e. the one facing the network.
@@ -241,6 +258,22 @@ class CiscoBackend:
                                                          "static": False, "age": 0, "uptime": 0})
         except Exception:
             pass
+        return out
+
+    def environment(self):
+        """Temperature and fan fields for the inform's top level (cached 30 s). Before the first successful read
+        nothing is claimed: no sensor, no fan."""
+        env = self.tel.environment()
+        out = {"has_temperature": env.get("has_temperature", False), "has_fan": env.get("has_fan", False),
+               "overheating": env.get("overheating", False),
+               "general_temperature": env.get("general_temperature"),   # None drops the made-up value
+               "fan_level": None,   # a 3850 reports no fan speed, so none is shown (docs/cisco.md)
+               # No PoE on the tested Catalysts, and the supply rating is not a PoE budget.
+               "total_max_power": 0}
+        for name, state in env.get("psus", []):
+            if self._psu.get(name) not in (None, state):
+                log.info("%s: %s -> %s", name, self._psu[name], state)
+            self._psu[name] = state
         return out
 
     def lldp(self):
