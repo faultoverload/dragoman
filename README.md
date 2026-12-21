@@ -72,7 +72,7 @@ settings are environment variables:
 | `FAKE_FEATURES` | simulated backend only: what it claims to the controller, a comma list of `capabilities.FEATURES` names (default: what the Catalyst backend honours) |
 | `FAKE_SSH_PORT` | the port of the agent's SSH server (default 22, where a controller's SSH adoption connects) |
 | `FIRST_PUSH` | `hold` (default): the controller's first config after an adoption is applied only once it matches the switch; `apply`: as it comes (`docs/seed.md`) |
-| `CONTROLLER_URL`, `CONTROLLER_API_KEY` or `CONTROLLER_USER` + `CONTROLLER_PASS`, `CONTROLLER_SITE`, `CONTROLLER_CA`, `CONTROLLER_INSECURE` | optional REST access to the controller, to write the switch's own port settings into its device record after an adoption (`docs/seed.md`); keep the key or password in a secrets file |
+| `CONTROLLER_URL`, `CONTROLLER_API_KEY` or `CONTROLLER_USER` + `CONTROLLER_PASS`, `CONTROLLER_SITE`, `CONTROLLER_CA`, `CONTROLLER_PIN`, `CONTROLLER_INSECURE` | optional REST access to the controller, to write the switch's own port settings into its device record after an adoption (`docs/seed.md`); keep the key or password in a secrets file |
 | `FAKE_ACCEPT_UPGRADE`, `FAKE_UPGRADE_SILENCE` | `1` makes a firmware upgrade look done: silent for the given seconds (default 90), then the new version (`docs/protocol.md`) |
 
 The container needs `net.ipv4.ip_unprivileged_port_start=0` (its SSH server listens on 22 as a normal user).

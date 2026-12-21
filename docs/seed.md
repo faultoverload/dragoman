@@ -65,6 +65,14 @@ network) are kept.
 | `CONTROLLER_USER`, `CONTROLLER_PASS` | instead of the key: a local admin of a self-hosted controller (cookie login at `/api/login`) |
 | `CONTROLLER_SITE` | the site's short name (default `default`, UniFi's name for the first site) |
 | `CONTROLLER_CA` / `CONTROLLER_INSECURE` | a PEM file to verify the controller's certificate with / `1` to skip the check (a self-signed lab controller) |
+| `CONTROLLER_PIN` | instead of either: the SHA-256 fingerprint of the certificate the controller must present (hex, colons optional, as `openssl x509 -noout -fingerprint -sha256` prints it). No CA or name check; the certificate is compared right after the handshake, before a request carries the key |
+
+A UniFi OS console presents its own self-signed certificate, made for `unifi.local` (no IP address in it, no CA
+flag): a CA file cannot verify it, since the name differs from the address the agent uses and Python 3.13's strict
+X.509 default refuses a certificate without the CA flag as a trust anchor ("invalid CA certificate"). Pin it with
+`CONTROLLER_PIN` rather than turn verification off: the API key is an administrator's. If the console replaces its
+certificate, every call fails with "not the pinned" in the log; nothing is seeded and the first push stays held
+until the pin is updated.
 
 The agent reads only its own device record (`stat/device`; Network 11 has no GET on `rest/device`) and the site's
 networks (`rest/networkconf`), and writes only its own record (`PUT rest/device/<id>`, `port_overrides` sent whole
@@ -88,6 +96,14 @@ From the running config to the override (fields as a Network 10.6.109 controller
 | `speed`, `duplex` | `autoneg: false`, `speed`, `full_duplex` |
 | `hostname`, when the controller names no device (its config has no `resolv.host.1.name`) or another one | device `name` |
 | `spanning-tree vlan ... priority N` (MST: `mst 0 priority`) | device `stp_priority`; not seeded when VLANs run different priorities (UniFi has one per device, and a later push would set it on every VLAN) |
+
+On Network 11.2 (a UDM Pro on 11.2.51, written through its API on a spare port and read back): the disabled
+combination is stored as sent, plus `voice_networkconf_id: ""`, and sends `switch.port.N.status=disabled` with
+`port-security=enabled` and no MAC (the Catalyst backend shuts the port and adds no port security); a bare
+`forward: disabled` there comes back as `all`, as on 10.6. A forced speed (`autoneg: false`, `speed`,
+`full_duplex`) is stored as sent and sends `autoneg=disabled`, `speed`, `duplex`, whether or not the override
+carries the web UI's `setting_preference` (`auto` on ports the UI saved, `manual` once it sets a speed). The seed
+does not own that key and leaves it as it is.
 
 The controller rewrites what it stores: `customize` with `block_all` comes back as `native` (plus
 `voice_networkconf_id: ""`), Allow All on the default network as `all`. The seed writes those forms, and it never

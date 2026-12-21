@@ -4,16 +4,21 @@
 Fixtures from a 3850-12XS run against a Network 10.6 lab controller: seed_running_hand.txt is the switch's running
 config with a hand configuration on ports 2-7 (interface blocks and the global lines that matter only), and
 seed_controller_overrides.json the port overrides the controller stored after the agent seeded them."""
+import hashlib
+import http.server
 import json
 import logging
 import os
+import ssl
 import tempfile
+import threading
 import unittest
 import urllib.error
 from unittest import mock
 
 from tests.util import fixture
 from tests.test_drift import FakeIOS, VLANS
+from tests.test_pin import _Quiet, self_signed
 import cisco
 import cisco_drift as drift
 import cisco_seed
@@ -122,6 +127,16 @@ class OverrideTest(unittest.TestCase):
     def test_disabled_port_is_the_web_uis_combination(self):
         fields, _ = seed.override(seed.port_state(enabled=False, name="off"), NETS)
         self.assertEqual(fields, {"name": "off", **seed.DISABLED})
+
+    def test_network_11_stores_the_seeds_forms(self):
+        # Read back from a UDM Pro on Network 11.2.51 after the seed's own writes (docs/seed.md): the disabled
+        # combination is kept as sent plus voice_networkconf_id, and a forced speed is kept beside the UI's
+        # setting_preference (not a key the seed owns), so a second seed of either port writes nothing.
+        off, _ = seed.override(seed.port_state(enabled=False), NETS)
+        fixed, _ = seed.override(seed.port_state(native=1, tagged=seed.ALL, speed=100), NETS)
+        stored = [{"port_idx": 2, **off, "voice_networkconf_id": ""},
+                  {"port_idx": 3, "setting_preference": "auto", **fixed}]
+        self.assertEqual(seed.merged(stored, {2: off, 3: fixed}), (stored, []))
 
     def test_tagged_subset_excludes_the_other_networks(self):
         nets = {1: "n1", 30: "n30", 40: "n40"}
@@ -282,6 +297,69 @@ class ControllerApiTest(unittest.TestCase):
             {"_id": "c", "purpose": "wan", "vlan": 99},
             {"_id": "d", "purpose": "guest", "vlan": "40"}]}
         self.assertEqual(c.networks(), {1: "a", 30: "b", 40: "d"})
+
+
+class _ApiHandler(http.server.BaseHTTPRequestHandler):
+    keys = []
+
+    def do_GET(self):
+        _ApiHandler.keys.append(self.headers.get("X-API-KEY"))
+        body = json.dumps({"meta": {"rc": "ok"}, "data": [{"mac": "02:00:00:00:5e:01", "_id": "d1"}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+class ControllerPinTest(unittest.TestCase):
+    """CONTROLLER_PIN against a real HTTPS server on 127.0.0.1 with a self-signed certificate, as a UniFi OS console
+    presents (made for another name than the address the agent uses)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        _ApiHandler.keys = []
+        self.httpd = _Quiet(("127.0.0.1", 0), _ApiHandler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        cert, key = self_signed(self.tmp.name, "console.invalid")
+        ctx.load_cert_chain(cert, key)
+        with open(cert) as fh:
+            self.digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(fh.read())).hexdigest()
+        self.httpd.socket = ctx.wrap_socket(self.httpd.socket, server_side=True)
+        self.url = f"https://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.tmp.cleanup()
+
+    def test_the_pinned_certificate_is_accepted_whatever_its_name(self):
+        pin = ":".join(self.digest[i:i + 2] for i in range(0, 64, 2)).upper()   # as openssl prints it
+        c = controller_api.Controller.from_env({"CONTROLLER_URL": self.url, "CONTROLLER_API_KEY": "k",
+                                                "CONTROLLER_PIN": pin})
+        self.assertEqual(c.device("02:00:00:00:5e:01")["_id"], "d1")
+        self.assertEqual(_ApiHandler.keys, ["k"])
+
+    def test_another_certificate_is_refused_before_the_key_is_sent(self):
+        c = controller_api.Controller(self.url, "default", api_key="k", pin="ab" * 32)
+        with self.assertRaisesRegex(controller_api.APIError, "not the pinned"):
+            c.device("02:00:00:00:5e:01")
+        self.assertEqual(_ApiHandler.keys, [])
+
+    def test_without_a_pin_the_self_signed_certificate_fails_verification(self):
+        c = controller_api.Controller(self.url, "default", api_key="k")
+        self.assertRaises(controller_api.APIError, c.device, "02:00:00:00:5e:01")
+        self.assertEqual(_ApiHandler.keys, [])
+
+    def test_pin_settings(self):
+        base = {"CONTROLLER_URL": self.url, "CONTROLLER_API_KEY": "k"}
+        for bad in ({"CONTROLLER_PIN": "12:34"}, {"CONTROLLER_PIN": "zz" * 32},
+                    {"CONTROLLER_PIN": self.digest, "CONTROLLER_INSECURE": "1"},
+                    {"CONTROLLER_PIN": self.digest, "CONTROLLER_CA": "/x.pem"}):
+            self.assertRaises(ValueError, controller_api.Controller.from_env, {**base, **bad})
 
 
 class BackendHoldTest(unittest.TestCase):

@@ -11,9 +11,14 @@ Configured from the environment, with no defaults for where or who:
   CONTROLLER_SITE      the site's short name (default `default`, the name UniFi gives its first site)
   CONTROLLER_CA        a PEM file to verify the controller's certificate with; CONTROLLER_INSECURE=1 skips the
                        check (a self-signed lab controller)
+  CONTROLLER_PIN       instead: the SHA-256 fingerprint of the certificate the controller must present (hex, colons
+                       optional). For a UniFi OS console: its own certificate is self-signed for unifi.local with no
+                       CA flag, so neither a CA file nor its address can verify it, but a pin can
 Device records hold the device's authkey: they are never logged, only the fields named here are read.
 """
 
+import hashlib
+import http.client
 import http.cookiejar
 import json
 import os
@@ -26,8 +31,42 @@ class APIError(Exception):
     pass
 
 
+class PinMismatch(ConnectionError):
+    pass
+
+
+def _pin(value):
+    """A CONTROLLER_PIN as 64 lower-case hex characters (colons and spaces dropped), or ValueError."""
+    digest = value.replace(":", "").replace(" ", "").lower()
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValueError("CONTROLLER_PIN must be a SHA-256 fingerprint (64 hex characters)")
+    return digest
+
+
+class _PinnedHTTPS(urllib.request.HTTPSHandler):
+    """HTTPS that accepts exactly one certificate: no CA or name check, the fingerprint is the identity. It is
+    checked right after the handshake, before a request (and the API key in its headers) is sent."""
+
+    def __init__(self, digest):
+        super().__init__(context=ssl._create_unverified_context())
+        self.digest = digest
+
+    def https_open(self, req):
+        want = self.digest
+
+        class Conn(http.client.HTTPSConnection):
+            def connect(self):
+                super().connect()
+                got = hashlib.sha256(self.sock.getpeercert(binary_form=True)).hexdigest()
+                if got != want:
+                    self.sock.close()
+                    raise PinMismatch(f"certificate sha256 {got} is not the pinned {want} (CONTROLLER_PIN)")
+        return self.do_open(Conn, req, context=self._context)
+
+
 class Controller:
-    def __init__(self, url, site, api_key=None, user=None, password=None, ca=None, insecure=False, timeout=20):
+    def __init__(self, url, site, api_key=None, user=None, password=None, ca=None, insecure=False, pin=None,
+                 timeout=20):
         if not url.startswith(("https://", "http://")):
             raise ValueError("CONTROLLER_URL must start with https://")
         if bool(api_key) == bool(user):
@@ -36,11 +75,14 @@ class Controller:
         self.site = site
         self.api_key, self.user, self.password = api_key, user, password
         self.prefix = "/proxy/network" if api_key else ""   # UniFi OS serves Network under /proxy/network
-        if insecure:
-            ctx = ssl._create_unverified_context()
+        if pin and (ca or insecure):
+            raise ValueError("CONTROLLER_PIN replaces CONTROLLER_CA and CONTROLLER_INSECURE; set only one")
+        if pin:
+            handlers = [_PinnedHTTPS(_pin(pin))]
+        elif insecure:
+            handlers = [urllib.request.HTTPSHandler(context=ssl._create_unverified_context())]
         else:
-            ctx = ssl.create_default_context(cafile=ca or None)
-        handlers = [urllib.request.HTTPSHandler(context=ctx)]
+            handlers = [urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=ca or None))]
         if not api_key:
             handlers.append(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         self.opener = urllib.request.build_opener(*handlers)
@@ -58,7 +100,8 @@ class Controller:
         if bool(user) != bool(password):
             raise ValueError("CONTROLLER_USER and CONTROLLER_PASS go together")
         return cls(url, site, api_key=env.get("CONTROLLER_API_KEY") or None, user=user, password=password,
-                   ca=env.get("CONTROLLER_CA") or None, insecure=env.get("CONTROLLER_INSECURE", "0") == "1")
+                   ca=env.get("CONTROLLER_CA") or None, insecure=env.get("CONTROLLER_INSECURE", "0") == "1",
+                   pin=env.get("CONTROLLER_PIN") or None)
 
     def describe(self):
         return f"{self.base} site {self.site} ({'API key' if self.api_key else 'local admin'})"
