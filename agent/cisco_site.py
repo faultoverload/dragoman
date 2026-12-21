@@ -5,8 +5,8 @@ What is translated:
   port status=disabled      -> shutdown / no shutdown
   switch.jumboframes        -> system mtu 9198 / 1500
   switch.dhcp_snoop.status  -> ip dhcp snooping on the VLANs the switch carries, the uplink trusted
-What is only logged: DHCP guard server addresses and 802.1X (no IOS equivalent worth guessing, or it needs a RADIUS
-server the agent knows nothing of). IGMP snooping is cisco_multicast.py.
+What is only logged: DHCP guard server addresses (no IOS equivalent worth guessing). IGMP snooping is
+cisco_multicast.py, 802.1X cisco_dot1x.py.
 """
 
 import re
@@ -20,7 +20,7 @@ def parse(kv, vlans):
     (UniFi index -> {"id": ...})."""
     guard = sorted({kv[k] for k in kv if re.fullmatch(r"switch\.dhcp_guard\.\d+\.server", k)})
     return {"jumbo": kv.get("switch.jumboframes"), "dhcp_snoop": kv.get("switch.dhcp_snoop.status"),
-            "dot1x": kv.get("switch.dot1x.status"), "dhcp_guard": guard}
+            "dhcp_guard": guard}
 
 
 def port_lines(p):
@@ -62,7 +62,5 @@ def site_lines(cfg, ifnames, uplink, trusted=None):
     if site["dhcp_guard"]:
         notes.append(f"DHCP guard servers {', '.join(site['dhcp_guard'])} not translated: IOS trusts ports, not "
                      "server addresses (snooping with the uplink trusted is the nearest match)")
-    if site["dot1x"] == "enabled":
-        notes.append("802.1X not translated: needs RADIUS servers and per-port control the agent cannot derive")
     return g, late, per_if, notes
 

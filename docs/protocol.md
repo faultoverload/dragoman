@@ -241,7 +241,14 @@ the setting is `global_switch` unless a network is named):
 | DHCP snooping | `global_switch.dhcp_snoop` | `switch.dhcp_snoop.status=enabled` (the default; it was on in the production capture too) |
 | DHCP guarding | network `dhcpguard_enabled` + `dhcpd_ip_1..3` | `switch.dhcp_guard.N.server=<ip>`, `.vlan=<VLAN id>`, `.status=enabled`; the network's own gateway address is added as one more server |
 | IGMP snooping | the `igmp_snooping` setting (not the network's own `igmp_*` fields) | see "Multicast" below |
-| 802.1X | `global_switch.dot1x_portctrl_enabled` (needs `radiusprofile_id`, else `MissingRadiusProfileId`); `dot1x_fallback_networkconf_id`; per port `dot1x_ctrl`, `dot1x_idle_timeout` | `switch.dot1x.status=enabled`, `switch.dot1x.dynvlan=disabled`, `switch.radius.auth.1.ip/.port/.secret`, `switch.dot1x.guest_vlan=<VLAN id>`, and on every port `switch.port.N.dot1x.mode=force_authorized` (or `auto`, `mac_based` with `.idle_timeout=<s>`, `force_unauthorized`). With the site switch off the port settings send nothing |
+| 802.1X | `global_switch.dot1x_portctrl_enabled` (needs `radiusprofile_id`, else `MissingRadiusProfileId`); `dot1x_fallback_networkconf_id`; per port `dot1x_ctrl`, `dot1x_idle_timeout` | `switch.dot1x.status=enabled`, `switch.dot1x.dynvlan=disabled`, `switch.radius.auth.N.ip/.port/.secret` (one per auth server of the profile), `switch.dot1x.guest_vlan=<VLAN id>`, and on every port `switch.port.N.dot1x.mode=force_authorized` (or `auto`, `multi_host`, `mac_based` with `.idle_timeout=<s>`, `force_unauthorized`). Off: `switch.dot1x.status=disabled` alone (also what a device claiming 802.1X gets while it was never on). Details below |
+
+802.1X, checked again on 10.6.109 with a scratch simulated switch claiming it (ports 1-4, a RADIUS profile made for
+the test and deleted after): `dot1x_ctrl` `auto`, `multi_host`, `mac_based` (with `dot1x_idle_timeout` 600) and
+`force_unauthorized` arrive as those words; the profile's `vlan_enabled` is `switch.dot1x.dynvlan=enabled`, and each
+of its `auth_servers` is one `switch.radius.auth.N` in order; its `acct_servers` send nothing. Clearing the fallback
+network removes the `guest_vlan` line. A change to the RADIUS profile itself (servers, `vlan_enabled`) reached the
+device only at its next provision (a force-provision here); the site and port settings went out at once.
 
 ## Multicast
 
@@ -469,13 +476,13 @@ Checked on the lab controller (Network 10.6.109) with scratch agents (a simulate
 - A firmware update is still offered (`upgradable: true`) without `fw_caps` FWUPDATE.
 
 The Catalyst backend claims `fw_caps` 1025 (SSH with SHA-512 passwords: the site's device login, `devauth.py`),
-`feature_caps` 68690940 (STP, storm control, isolation, port security, LACP, jumbo frames, DHCP snooping, IGMP
-snooping, advanced IGMP snooping, LLDP-MED, egress rate limit, keepalive loop protection), `stp_caps` 3 (BPDU guard,
-auto edge), `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 (its `overheating` comes from the switch's
-sensors), one mirror session and channels up to half its mapped ports. Partly honoured, noted in `docs/cisco.md`:
-unknown-unicast storm control is logged, port security with no MAC leaves the port open, advanced IGMP snooping's
-flood-unknown-multicast is logged, a voice VLAN is advertised only on a port that tags nothing else, and LLDP-MED
-topology notification (SNMP) is logged. Not claimed and not honoured: L3 routing, 802.1X, FEC, flooding known
+`feature_caps` 68690942 (STP, 802.1X, storm control, isolation, port security, LACP, jumbo frames, DHCP snooping,
+IGMP snooping, advanced IGMP snooping, LLDP-MED, egress rate limit, keepalive loop protection), `stp_caps` 3 (BPDU
+guard, auto edge), `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 (its `overheating` comes from the
+switch's sensors), one mirror session and channels up to half its mapped ports. Partly honoured, noted in
+`docs/cisco.md`: unknown-unicast storm control is logged, port security with no MAC leaves the port open, advanced
+IGMP snooping's flood-unknown-multicast is logged, a voice VLAN is advertised only on a port that tags nothing else,
+and LLDP-MED topology notification (SNMP) is logged. Not claimed and not honoured: L3 routing, FEC, flooding known
 multicast protocols, per-port STP cost, SNMP, syslog, the touch screen and power port. The
 simulated switch claims the Catalyst's set without `overheating` (its temperature is made up), or `FAKE_FEATURES`
 (a comma list of `capabilities.FEATURES` names).

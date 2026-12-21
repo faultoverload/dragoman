@@ -121,11 +121,12 @@ adopted device's defaults (`docs/cisco.md`, "Multicast and blocked clients").
 Not seeded, so the push stays held until the operator decides (the notes say why, per port):
 
 - a VLAN that is not a network in the controller (native or tagged): create the network, the next check seeds it;
-- site-wide settings: jumbo frames (`system mtu`), DHCP snooping, IGMP snooping, the spanning-tree mode. They
-  belong to every switch of the site; one adoption does not get to change them. IGMP snooping counts for every
-  VLAN of the config: the controller sends no IGMP keys for a VLAN without snooping, which the agent renders as
-  `no ip igmp snooping vlan N`, so a switch at IOS's default (snooping on everywhere) holds the push until snooping
-  is set alike on both sides;
+- site-wide settings: jumbo frames (`system mtu`), DHCP snooping, IGMP snooping, the spanning-tree mode, 802.1X
+  and its RADIUS servers (a port's 802.1X lines are held for the same reason: they only work with the site's
+  802.1X on). They belong to every switch of the site; one adoption does not get to change them. IGMP snooping
+  counts for every VLAN of the config: the controller sends no IGMP keys for a VLAN without snooping, which the agent
+  renders as `no ip igmp snooping vlan N`, so a switch at IOS's default (snooping on everywhere) holds the push until
+  snooping is set alike on both sides;
 - multicast router ports (static `mrouter` lines) the switch has and the controller does not;
 - a trunk carrying only its native VLAN (UniFi makes that an access port, and the mode change bounces the port), a
   port in DTP mode (no `switchport mode`), port security without fixed MACs or with another violation mode,

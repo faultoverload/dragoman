@@ -41,9 +41,10 @@ fitted.
 
 Still not read, so still made up: `autoneg` (the oper
 `auto-negotiate` leaf says `false` for a gigabit port that `show interfaces status` shows as `a-full a-1000`, so it
-is not trusted) and `dot1x`. `satisfaction` is computed from the counters, `anomalies` and `error_disabled` come from
+is not trusted). `dot1x_mode` and `dot1x_status` come from the controller's config and `show authentication
+sessions` (802.1X, below). `satisfaction` is computed from the counters, `anomalies` and `error_disabled` come from
 the CLI (Alerts and aggregation state, below), and the capability masks from what the translator honours
-(`docs/protocol.md`, "Capabilities": the Catalyst claims `fw_caps` 1025, `feature_caps` 68690940, `stp_caps` 3,
+(`docs/protocol.md`, "Capabilities": the Catalyst claims `fw_caps` 1025, `feature_caps` 68690942, `stp_caps` 3,
 `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 for its sensor-backed `overheating`, and channels up to half
 its mapped ports).
 
@@ -95,12 +96,12 @@ agent pushes it again after 30 s, then 60, 120, ... up to 10 minutes (`docs/prot
 | IGMP snooping per VLAN | `ip igmp snooping vlan N`, `immediate-leave`, the querier with its address and timers, multicast router ports, each also undone (Multicast and blocked clients, below) |
 | Blocked clients (`blocked_sta`, `block-sta` / `unblock-sta`) | `mac address-table static <mac> vlan N drop` in every VLAN of the config (below) |
 | Voice VLAN, LLDP-MED, egress rate limit, loop protection | `switchport voice vlan`, `lldp med-tlv-select`, a shaping policy per port, `keepalive` (see Edge ports) |
+| 802.1X and its RADIUS servers | `radius server unifi-N`, `aaa group server radius unifi`, `aaa authentication dot1x default group unifi`, `dot1x system-auth-control`, per port `authentication ...`, `mab`, `dot1x pae authenticator` (see 802.1X) |
 | (always) | `lldp run`; `switchport nonegotiate` on every port (no DTP toward UniFi switches) |
 
 PoE lines (`poe=…`) are ignored: the tested Catalysts have none, so a PoE-powered UniFi switch cannot sit behind
 one of their ports. Logged, not translated yet: DHCP guard server addresses (IOS trusts ports, not servers;
-snooping with the uplink trusted is the nearest match), 802.1X (needs a RADIUS server, a key the agent would have
-to print to log, and per-port modes that can lock clients out), and the IGMP settings listed under Multicast.
+snooping with the uplink trusted is the nearest match) and the IGMP settings listed under Multicast.
 
 Not saved by default: saving is the operator's decision. With `CISCO_SAVE=1` the agent runs `write memory` after
 every push IOS took without an error, never after a partial one. Unsaved, a reboot returns the switch to its
@@ -396,6 +397,92 @@ Proved on the 3850-12XS (IOS-XE 16.12.07), and the traps behind the shape of the
   name in UniFi sends the model's default name, which is applied like any other; a name that sanitises to nothing
   leaves the hostname alone.
 
+## 802.1X
+
+`agent/cisco_dot1x.py`. What the controller sends was read from the lab controller (Network 10.6.109) with a scratch
+simulated switch claiming 802.1X (`docs/protocol.md`, "Site settings"). The global lines are one block (`@dot1x` in
+the applied record), sent whole when any of them changes, because the servers and the group are sub-modes.
+
+| UniFi `system_cfg` | IOS |
+|---|---|
+| `switch.dot1x.status=enabled` | `aaa authentication dot1x default group unifi`, `dot1x system-auth-control` |
+| `switch.radius.auth.N.ip`, `.port`, `.secret` | `radius server unifi-N` with `address ipv4 <ip> auth-port <port> acct-port <port+1>` and `key 0 <secret>`; every server in `aaa group server radius unifi`, in the controller's order |
+| `switch.dot1x.dynvlan=enabled` (the RADIUS profile's "RADIUS assigned VLAN") | `aaa authorization network default group unifi` (IOS applies a VLAN from the Access-Accept only with it) |
+| `switch.dot1x.guest_vlan=<id>` (the site's Fallback / Unauthorized VLAN) | on access ports that authenticate: `authentication event fail action authorize vlan <id>` and `... no-response ...`. On a trunk: logged, not set (IOS places hosts in VLANs on access ports only). A VLAN the site does not have: logged, not set |
+| port `dot1x.mode=force_authorized` (802.1X on, the port not controlled) | nothing: a port with no authentication lines is open |
+| `auto` (Credentials: one host authenticating opens the port to every host) | `authentication host-mode multi-host`, `authentication port-control auto` |
+| `multi_host` (Multiple Credentials: each host authenticates, only those pass) | `authentication host-mode multi-auth`, `authentication port-control auto` |
+| `mac_based` (MAC Address: each host by 802.1X or by its MAC) | multi-auth, `port-control auto`, `mab`, `authentication timer inactivity <idle_timeout>`, and globally `mab request format attribute 1 groupsize 12 separator - uppercase` |
+| `force_unauthorized` (Always Unauthorized) | `authentication port-control force-unauthorized` |
+| `switch.dot1x.status=disabled` | `no dot1x system-auth-control`, `no aaa authentication dot1x default`; the agent's servers, group, authorization line and MAB format removed; no port keeps an authentication line |
+
+Every controlled port also gets `dot1x pae authenticator`, and the three authenticating modes `authentication
+periodic` with `authentication timer reauthenticate server` (re-authentication only when the server sends a
+Session-Timeout; UniFi has no setting for it). The modes follow UniFi's help article (help.ui.com
+115004589707), whose wording disunified also settled on (NOTICE): Credentials opens the port once one host
+authenticates, Multiple Credentials admits each host that does. UniFi's `multi_host` is therefore IOS's
+`multi-auth`, and UniFi's `auto` IOS's `multi-host`. UniFi documents the MAB user name as twelve upper-case hex
+digits; IOS sends lower case unless told otherwise. IOS needs a `separator` in that line even for one group.
+
+Decisions:
+- **Removal.** render writes only the lines that turn something on. A port line that went away is removed by
+  name, before anything else in the push (`no authentication port-control`, `host-mode`, `periodic`, `timer
+  reauthenticate`, `timer inactivity`, `event fail`, `event no-response`, `no mab`, `no dot1x pae`); the drift check
+  removes the same lines when the switch has them and the controller does not, and a hand-made `authentication
+  open` (fail open) with them. The agent's servers and group carry its own names (`unifi`, `unifi-N`), so a
+  server the controller drops is taken out of the group (`no server name unifi-N`) and deleted, and turning 802.1X
+  off deletes the group and every `unifi-N`. Servers and groups with other names are never touched.
+- **Ports that do not authenticate:** a link-aggregation member and a mirror destination (IOS does not support
+  802.1X on either; not tried), the uplink named by `CISCO_UPLINK` or its aggregation (the switch above runs no
+  supplicant, so closing it cuts off every port), and a port whose VLANs are left as they are (native None). Their
+  mode is logged and the port stays open.
+- **No usable server** (a secret the agent will not type: empty, over 128 characters, with a space, a `?`, which
+  calls up IOS's help on a vty, or a character outside printable ASCII; or a bad address or port): that server is logged and left out.
+  With none left the group is empty and controlled ports admit nobody: fail closed, as a UniFi switch whose RADIUS
+  server does not answer.
+- **Reaching the server.** A Catalyst managed through Gi0/0 sends RADIUS from its global routing table unless told:
+  `CISCO_RADIUS_VRF` (e.g. `Mgmt-vrf`) adds `ip vrf forwarding <vrf>` to the group and `CISCO_RADIUS_SOURCE` adds
+  `ip radius source-interface <if>`. Unset, the requests leave by the global table.
+- **IOS's accounting port** defaults to 1646 when only `auth-port` is given (seen on 16.12). The controller sends no
+  accounting server, so the agent writes `acct-port` as the next port (1813 for 1812). Accounting itself is not
+  configured.
+- **The secret** is typed as `key 0 <secret>` and is in no log line: every line the agent's loggers write passes a
+  filter that hides each secret seen in a config and any `key ...` command, whatever form IOS shows it in. The applied
+  record (`cisco-applied.json`, mode 0600) holds the key like `system_cfg.txt` next to it. Without `service
+  password-encryption` IOS shows the key in clear (`key <secret>`); with it, as `key 7 ...`, which drift decodes to
+  compare (type 7 is a fixed XOR). A type 6 (AES) key cannot be compared, so drift reports it once after a re-push
+  and leaves it (Drift, "No loops").
+- `aaa new-model` must already be on (the base config sets it): the agent never changes it, since it changes how
+  every login is checked.
+- **Hold.** A newly adopted switch with 802.1X typed by hand differs from the controller's defaults, so its first
+  push is held until 802.1X is set in UniFi or removed from the switch. 802.1X is a site setting with a RADIUS
+  profile and is not seeded (`docs/seed.md`).
+
+Read: `dot1x_mode` and `dot1x_status` in the port table, in the words disunified read from UniFi's switches
+(NOTICE): 802.1X off `unknown` / `disabled`; `force_authorized` `force_auth` / `authorized`;
+`force_unauthorized` `force_unauth` / `unauthorized`; Credentials and Multiple Credentials `auto`, MAC Address
+`mac_based`, each `authorized` while `show authentication sessions` (in the once-a-minute session, below) lists an
+authorized host on the port, otherwise `unauthorized`. A port whose mode was not translated reports `force_auth`
+/ `authorized`: it is open. The session table's layout is IOS's documented one; no port had a link to show a real
+session. Not reported: authentication failures as `anomalies` 128 (IOS's counters for them were not read).
+
+Proven on the 3850-12XS (IOS-XE 16.12.07), by hand and then with the agent's own render, push and drift code run
+from a scratch copy against the lab controller's real `system_cfg` (two servers, RADIUS-assigned VLAN, Fallback
+VLAN, ports in mac_based and force_unauthorized), with `CISCO_RADIUS_VRF=Mgmt-vrf`:
+- every line above, on an access port and on a trunk (IOS 16.12 takes `authentication port-control auto` and
+  `dot1x pae authenticator` on a trunk; `show dot1x interface` lists the trunk as an authenticator), each mode, the
+  change from one mode to another (the new line replaces the old one), and each `no` form, which IOS takes
+  silently when nothing is set. `force-authorized` and `single-host` are IOS defaults and not shown;
+- the running config afterwards was drift-clean; a server dropped from the controller's config was found as drift
+  and removed (`no server name unifi-2`, `no radius server unifi-2`), leaving the check clean;
+- RADIUS end to end: a throwaway responder on the lab VM, given the secret from the controller's config, answered
+  `test aaa group unifi <user> <password> new-code` through Mgmt-vrf with Access-Accept for the right password
+  ("User successfully authenticated") and Access-Reject for a wrong one;
+- turning 802.1X off the agent's way (31 lines) left no authentication line on either port and the global
+  configuration exactly as before (`aaa new-model`, the login and exec lists, `aaa session-id common`).
+Not proven: a supplicant or a MAB host on a port, the Fallback VLAN and a RADIUS-assigned VLAN at work, 802.1X on a
+trunk with traffic. The 12XS has no link to test them on.
+
 ## Spanning tree
 
 `agent/cisco_stp.py`. The global lines are one block (`@stp` in the applied record), sent whole when any of them
@@ -492,7 +579,7 @@ console is offered only to a login with the site's device credentials (`docs/pro
 
 `agent/cisco_portstate.py`. The once-a-minute SSH session that reads `show spanning-tree` (Spanning tree, above)
 also runs `show interfaces status err-disabled`, `show storm-control`, `show port-security`, `show etherchannel
-summary` and `show lacp neighbor`. A command IOS refuses keeps the last reading of its part; before the first read
+summary`, `show lacp neighbor` and `show authentication sessions` (802.1X, above). A command IOS refuses keeps the last reading of its part; before the first read
 nothing is reported.
 
 | Port table | Source | Rule |

@@ -4,7 +4,7 @@ The controller stores the device's own fw_caps, hw_caps and switch_caps and offe
 claims it; a claim the backend cannot honour shows a control that silently does nothing. Every bit here is claimed
 only for a feature in the backend's `features` set (see FEATURES), and a bit with no feature behind it is never
 sent. Never claimed: fw_caps UTERM (the UI's debug console is a WebRTC session the controller asks the device to
-build, cmd build-ssh-session, not the device's SSH server), firmware updates (nothing is installed), SNMP, 802.1X,
+build, cmd build-ssh-session, not the device's SSH server), firmware updates (nothing is installed), SNMP,
 L3 routing.
 
 Bit names and values are from unifi-emu's catalog/capability_bits.json (MIT; NOTICE), which reads them
@@ -85,6 +85,7 @@ FEATURES = {
     "lacp": ("feature_caps", SW_LACP),
     "jumbo": ("feature_caps", SW_JUMBO),
     "dhcp-snooping": ("feature_caps", SW_DHCP_SNOOPING),
+    "dot1x": ("feature_caps", SW_DOT1X),                     # cisco_dot1x.py: RADIUS servers, per-port control
     "igmp-snooping": ("feature_caps", SW_IGMP_SNOOPING),
     # Per-VLAN fast leave, the querier's address, flood-unknown and multicast router ports: without this bit the
     # controller sends igmp_fastleave=false and an empty igmp_querier whatever is set, and no igmp_mroute_port.

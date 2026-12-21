@@ -212,6 +212,12 @@ SPEC = [
     Setting("CISCO_QOS_SOFTMAX", None, "cisco", None,
             "`100`-`1200` sets `qos queue-softmax-multiplier`, `default` resets it, unset leaves it alone; 1200 "
             "stops a 3850's microburst drops behind a 10G uplink (`docs/cisco.md`).", empty_ok=True),
+    Setting("CISCO_RADIUS_VRF", None, "cisco", None,
+            "The VRF the switch sends 802.1X's RADIUS requests from, e.g. `Mgmt-vrf` for a Catalyst managed through "
+            "Gi0/0 (unset: the global routing table). The servers come from the controller (`docs/cisco.md`, "
+            "\"802.1X\").", empty_ok=True),
+    Setting("CISCO_RADIUS_SOURCE", None, "cisco", None,
+            "The source interface of those requests, e.g. `GigabitEthernet0/0` (unset: IOS chooses).", empty_ok=True),
     Setting("CISCO_VERIFY_MIN", "10", "cisco", number(0),
             "Minutes between drift checks of the running config; `0` turns them off."),
     Setting("CISCO_STALE_MAX", "600", "cisco", integer(1),
@@ -290,6 +296,11 @@ def validate(env):
             except ValueError as exc:
                 errors.append(f"CISCO_QOS_SOFTMAX={env['CISCO_QOS_SOFTMAX']!r}: "
                               + (str(exc) if "IOS" in str(exc) else "must be 100-1200 or default"))
+        import cisco_dot1x
+        try:
+            cisco_dot1x.settings(env.get("CISCO_RADIUS_VRF", ""), env.get("CISCO_RADIUS_SOURCE", ""))
+        except ValueError as exc:
+            errors.append(str(exc))
         import controller_api
         if env.get("CONTROLLER_URL"):
             try:

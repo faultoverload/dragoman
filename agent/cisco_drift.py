@@ -23,6 +23,7 @@ import re
 import time
 
 import cisco_multicast as multicast
+import cisco_dot1x as dot1x
 import cisco_portpolicy as policy
 from cisco_session import vlan_ids, vlan_ranges
 
@@ -126,7 +127,8 @@ def canonical(lines):
     """Lines as IOS shows them where it rewrites what the agent typed (proven on 16.12): a SPAN line with the short
     interface name and without the default `both`; a storm-control percentage with two decimals and a pps rate as
     a plain number (IOS shows 2000 as 2k); a secure MAC in
-    dotted form (0200.0000.0007), without `vlan N` for the port's native VLAN."""
+    dotted form (0200.0000.0007), without `vlan N` for the port's native VLAN; a RADIUS `key` without its type,
+    in clear (`key 0 s`, `key s` and `key 7 <s encoded>` are all `key s`)."""
     native = "1"
     for l in lines:
         m = re.fullmatch(r"\s*switchport trunk native vlan (\d+)", l)
@@ -134,6 +136,9 @@ def canonical(lines):
             native = m.group(1)
     out = []
     for l in lines:
+        if l.strip().startswith("key "):
+            out.append(dot1x.canonical_key(l.strip()))
+            continue
         m = STORM_PPS_RE.fullmatch(l.strip())
         if m:   # IOS shortens round rates: pps 2000 -> pps 2k, 1500 -> 1.5k, 1000000 -> 1m (16.12)
             falling = f" {_pps(m.group(3).strip())}" if m.group(3) else ""
@@ -222,9 +227,10 @@ def compare(want_lines, have_lines):
 
 def leftovers(want_lines, have_lines):
     """Port-policy lines the switch has that the agent would not write (storm control, isolation, port security
-    left over from an earlier config or typed by hand), as the commands that remove them. render() writes only
-    the "on" form of these, so compare() alone never sees them."""
-    return policy.undo([l.strip() for l in have_lines], [l.strip() for l in want_lines], canonical)
+    left over from an earlier config or typed by hand), and 802.1X lines likewise, as the commands that remove
+    them. render() writes only the "on" form of these, so compare() alone never sees them."""
+    have, want = [l.strip() for l in have_lines], [l.strip() for l in want_lines]
+    return policy.undo(have, want, canonical) + dot1x.undo(have, want)
 
 
 def parse_running(text):
@@ -276,6 +282,8 @@ def diff(desired, running_text, vlan_text):
             d += [Diff(f"unwanted: {l}", "unwanted", line=l) for l in have if l not in lines]
         else:
             d = _diff_top(lines, top, sections, vlans)
+            if key == dot1x.BLOCK:   # the agent's own servers and group that the controller no longer names
+                d += [Diff(f"unwanted: {l}", "unwanted", line=l) for l in dot1x.stale(lines, sections)]
         if d:
             out[key] = d
     return out
@@ -347,6 +355,8 @@ def repair_base(desired, drift, sections=None):
             base[k] = list(sections.get(f"interface {k}", []))
         elif k in SET_BLOCKS and sections is not None:
             base[k] = set_lines(k, desired, list(sections))   # top-level lines are the sections' keys
+        elif k == dot1x.BLOCK and sections is not None:
+            base[k] = dot1x.live_lines(sections)   # so block_commands() removes what is no longer wanted
     if "global" in drift:
         gone = {d.split(": ", 1)[1] for d in drift["global"] if d.startswith("missing: ")}
         if gone and len(gone) == len(drift["global"]):

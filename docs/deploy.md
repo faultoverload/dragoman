@@ -164,6 +164,8 @@ the two differ or when the code reads a variable that is not in it.
 | `CISCO_UPLINK` | unset | cisco | UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). DHCP snooping trusts only this port (or its port-channel) and stays off without it. Never power-cycled. |
 | `CISCO_STP_MODE` | `rapid-pvst` | cisco | `mst` runs one tree with UniFi's RSTP switches (`docs/cisco.md`). |
 | `CISCO_QOS_SOFTMAX` | unset | cisco | `100`-`1200` sets `qos queue-softmax-multiplier`, `default` resets it, unset leaves it alone; 1200 stops a 3850's microburst drops behind a 10G uplink (`docs/cisco.md`). |
+| `CISCO_RADIUS_VRF` | unset | cisco | The VRF the switch sends 802.1X's RADIUS requests from, e.g. `Mgmt-vrf` for a Catalyst managed through Gi0/0 (unset: the global routing table). The servers come from the controller (`docs/cisco.md`, "802.1X"). |
+| `CISCO_RADIUS_SOURCE` | unset | cisco | The source interface of those requests, e.g. `GigabitEthernet0/0` (unset: IOS chooses). |
 | `CISCO_VERIFY_MIN` | `10` | cisco | Minutes between drift checks of the running config; `0` turns them off. |
 | `CISCO_STALE_MAX` | `600` | cisco | Seconds of failed RESTCONF reads after which the last port table's byte rates read as idle, with a warning (`docs/cisco.md`, "Identity pinning"). |
 | `CISCO_REPIN` | `0` | cisco | `1` replaces the pinned TLS certificate and SSH host key with what the switch presents next, once per start (after replacing or resetting a switch); unset it afterwards. |

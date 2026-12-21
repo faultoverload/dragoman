@@ -83,6 +83,10 @@ check) with its own `STATE_DIR`, only the test's ports in `CISCO_PORTS`, and the
 filtered out of what it renders, so nothing else on the switch changes; the running config compared before and
 after.
 
+802.1X was checked end to end the same way: a scratch copy of the agent in the 3850-12XS's container pushed the
+rendered RADIUS lines, and a throwaway PAP responder (a few lines of Python on the lab VM, the secret taken from the
+controller's config into a 0600 file, stopped and deleted after) answered the switch's `test aaa` requests.
+
 ## Which model to pose as
 
 Tested on Network 10.6.109 with 24 copper ports reported as 2.5G plus SFP+ cages. Every model adopted and drew
