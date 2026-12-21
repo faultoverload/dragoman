@@ -128,7 +128,10 @@ simulated switch, adopted over inform):
   later) brought the device back to Connected with its real uptime; an agent restarted while a config was owed
   applied it at start and reported it at once. `commit_errors` changes nothing for a switch: the controller reads
   it only from gateways (its inform handler checks the gateway feature first), so the only signal is
-  Provisioning. A new config (a new cfgversion) is applied at once, whatever is owed.
+  Provisioning. A new config (a new cfgversion) is applied at once, whatever is owed. Seen again on the
+  3850-12XS with the merged agent: a port name pushed onto a port made routed by hand (`no switchport`) was
+  refused by IOS, the device showed Provisioning, the retries came 30 and 60 s apart, and once `switchport` was
+  typed back the next retry applied it and the device was Connected.
 - **authkey gate.** `mgmt_cfg.authkey` is taken only while the device still holds the default key. An adopted
   device ignores another one: taking a stray or replayed key is unifi-emu's "stuck-adopt" bug. The controller
   sent no authkey in `mgmt_cfg` to an adopted device in any test, and it can only answer an inform it could
@@ -142,7 +145,8 @@ simulated switch, adopted over inform):
   setdefault (disunified's rule); seen: 13 informs over 120 s, then the default key, 404, and a new adoption
   worked. `FAKE_FORGET_ON_REJECT=0` only logs a warning instead. A 400 with a body, a refused connection or a 503
   (a controller starting) do not count. The other empty-body 400 seen, `invalid inform_ip`, cannot reach an
-  adopted key while the reported `inform_url` carries an IP literal.
+  adopted key while the reported `inform_url` carries an IP literal. A device adopted over SSH (the 3850-12XS
+  agent, twice) got its `setdefault` on the first inform after the Forget, 4 to 7 s later.
 - **URLs from the controller.** An inform URL in `mgmt_cfg` (`mgmt.servers.1.url`) or `set-adopt` is taken only if
   it is `http` or `https` with an IP-literal host, a valid port, no credentials, query or fragment and at most 2048
   characters; otherwise it is logged and the current URL kept. `INFORM_URL` itself may name a host; the agent
@@ -258,7 +262,10 @@ What the agent does with them (`agent/oneoff.py`; the backend does the hardware 
 - Per-port locate: `set-port-locate` posted to `cmd/devmgr` with `port_idx` answered ok on 10.6.109 and nothing
   reached the device. The UI posts it to `cmd/devmgr/port-locate` with `port_idx_list`; not tried.
 - Restart: the simulated backend resets its uptime; the Catalyst backend reloads only when allowed.
-- Upgrade: ignored by default, so the controller keeps offering the update. With `FAKE_ACCEPT_UPGRADE=1` the agent
+- Upgrade: ignored by default, so the controller keeps offering the update. A scheduled one (the site's nightly
+  auto-upgrade, `mgmt.auto_upgrade`) is worse: 10.6.109 sent `upgrade` again on every inform, showed the device as
+  upgrading (state 4), sent it no config, and refused its device commands with `api.err.DeviceOffline`, until
+  auto-upgrade was turned off. Keep auto-upgrade off on a controller that runs these agents. With `FAKE_ACCEPT_UPGRADE=1` the agent
   acts like a device that installed it: no informs for `FAKE_UPGRADE_SILENCE` seconds (default 90; three missed
   informs show it as disconnected, as during a real upgrade), then an uptime that starts again and the requested
   version. Nothing is downloaded. The version is kept in `state.json` while `FAKE_VERSION` stays the same.

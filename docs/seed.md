@@ -131,8 +131,16 @@ broadcast and multicast storm control in pps; BPDU filter with portfast trunk; a
 
 Not proven live: a trunk with some networks excluded (the lab has two networks), storm control in percent,
 forced speed and duplex (the 12XS has only 10G ports, which the translator leaves on auto), secure MACs, an API
-key on a UniFi OS console, and the SSH adoption path with applying on (the lab adopted over the inform; the guard
-is unit-tested).
+key on a UniFi OS console.
+
+The SSH adoption path with applying on was run after the merge, on the deployed 12XS agent (`CISCO_APPLY=1`,
+`FIRST_PUSH=hold`, seeding the lab controller): the device forgotten in the controller, ports 3-5 changed by hand
+(an access port in VLAN 30 with a description, portfast and BPDU guard; a shut-down port with a description;
+isolation with storm control in pps), Adopt. The factory-login `set-adopt` named the agent's own controller and was
+let through; the first config was held (3 ports, 10 differences), one seed wrote the three ports, and the next
+config passed with only the `@stp` block pushed (it adds `errdisable recovery cause bpduguard`). A second run,
+after the fix above, with one description typed by hand: held, seeded the port and the device name, released with
+nothing to change.
 
 ### Adoption over the inform alone (Network 10.6.109)
 
