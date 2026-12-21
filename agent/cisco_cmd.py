@@ -228,9 +228,17 @@ class Commands:
                 if i == 0:
                     ios.send("no\n")    # saving is the operator's decision, never the agent's
                 elif i == 1:
-                    ios.send("\n")
-                    log.info("restart: %s is reloading (running config not saved)", self.b.host)
-                    return True
+                    # [confirm] takes one keystroke: Enter as a terminal sends it (CR). Then wait: a reload drops the
+                    # session, a prompt means IOS did not take it. Returning at once (and closing the session) left
+                    # a 3850-24T running while the agent reported a reload.
+                    ios.send("\r")
+                    try:
+                        _, after = await ios.expect(PROMPT, timeout=15)
+                    except (TimeoutError, ConnectionError, OSError, asyncssh.Error):
+                        log.info("restart: %s is reloading (running config not saved)", self.b.host)
+                        return True
+                    log.info("restart: IOS did not reload after the confirmation: %s", after.strip()[-120:])
+                    return False
                 else:
                     log.info("restart: IOS did not reload: %s", "; ".join(ios_errors(out)) or out.strip()[-120:])
                     return False

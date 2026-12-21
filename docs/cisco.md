@@ -267,9 +267,13 @@ VLAN. A down port is `disabled`.
 On the 3850 `hw-module beacon` exists only in config mode (exec-mode `hw-module` has no `beacon`), and takes
 `on|off` before `switch N`.
 
-The reload dialog is from IOS documentation and the unit tests' fake CLI, not the hardware: reloading either lab
-switch was off limits. Allow it only on a switch whose startup config brings its management address back, or the
-agent cannot reach it afterwards.
+The reload dialog on a 3850-24T (16.12.07): `reload` asks `System configuration has been modified. Save?
+[yes/no]:` only when the running config differs from the saved one, then `Reload command is being issued on Active
+unit, this will reload the whole stack` / `Proceed with reload? [confirm]`. `[confirm]` reads one keystroke (`n`
+cancels at once, no Enter needed). The agent answers Enter as CR and then waits up to 15 s: a dropped session is a
+reload, a prompt means IOS did not take it, and the agent says so instead of dropping its record. A first version
+sent LF and closed the session at once; the switch kept running while the agent reported a reload. Allow reloads
+only on a switch whose startup config brings its management address back, or the agent cannot reach it afterwards.
 
 The console passes keystrokes through raw, so `?` help, completion and line editing are IOS's own. IOS ignores
 window-size changes; the size the session started with stays. The account is the agent's, at full privilege: the

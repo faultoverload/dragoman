@@ -59,12 +59,17 @@ class FakeIOS:
 
     def __init__(self, beacon="*2        OFF"):
         self.beacon, self.lines, self.reloaded, self.term, self.sizes = beacon, [], False, None, []
+        self.refuse_reload = False
 
     async def start(self):
         self.server = await asyncssh.listen(
             "127.0.0.1", 0, server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
             process_factory=self.handle, encoding="utf-8", line_editor=False, server_factory=_AnyLogin)
         self.port = self.server.sockets[0].getsockname()[1]
+
+    async def key(self, process):
+        """One keystroke, as IOS reads the answer to [confirm]."""
+        return await process.stdin.read(1)
 
     async def readline(self, process):
         buf = ""
@@ -109,10 +114,15 @@ class FakeIOS:
                 process.stdout.write(line + "\r\nSystem configuration has been modified. Save? [yes/no]: ")
                 self.lines.append(await self.readline(process))
                 process.stdout.write("\r\nProceed with reload? [confirm]")
-                self.lines.append(await self.readline(process))
-                self.reloaded = True
-                process.exit(0)
-                return
+                key = await self.key(process)
+                self.lines.append(key)
+                if key in ("\r", "y") and not self.refuse_reload:   # IOS: Enter or y confirms, else cancels
+                    self.reloaded = True
+                    process.stdout.write("\r\n\r\nReload Reason: Reload Command.\r\n")
+                    process.exit(0)
+                    return
+                process.stdout.write(f"{key.strip()}\r\nsw{mode}#")
+                continue
             process.stdout.write(line + "\r\n" + (out + "\r\n" if out else "") + f"sw{mode}#")
 
 
@@ -315,6 +325,17 @@ class CiscoCommandsTest(unittest.TestCase):
         self.assertFalse(self.cmd.reboot({"reboot_type": "soft"}))
         self.assertEqual(self.ios.lines, [])
 
+    def test_restart_that_ios_does_not_take_is_not_reported_as_a_reload(self):
+        # Seen on a 3850-24T: the agent closed the session right after its answer to [confirm], the switch kept
+        # running, and the agent reported a reload and pushed everything. Now a prompt after [confirm] means no.
+        with open(self.backend.applied_file, "w") as fh:
+            json.dump({"global": []}, fh)
+        self.cmd.allow_reload = True
+        self.ios.refuse_reload = True
+        self.assertFalse(self.cmd.reboot({"reboot_type": "soft"}))
+        self.assertTrue(os.path.exists(self.backend.applied_file))
+        self.assertIsNone(self.cmd.reapply_at)
+
     def test_restart_reloads_without_saving_and_reapplies_later(self):
         with open(self.backend.applied_file, "w") as fh:
             json.dump({"global": []}, fh)
@@ -322,7 +343,7 @@ class CiscoCommandsTest(unittest.TestCase):
         self.cmd.last_cfg = "switch.stp.status=enabled\n"
         self.assertTrue(self.cmd.reboot({"reboot_type": "soft"}))
         self.assertTrue(self.ios.reloaded)
-        self.assertEqual(self.ios.lines[-3:], ["reload", "no", ""])
+        self.assertEqual(self.ios.lines[-3:], ["reload", "no", "\r"])
         self.assertFalse(os.path.exists(self.backend.applied_file))
         self.cmd.tick()
         self.assertEqual(self.backend.applied, [])          # not before the switch had time to boot
