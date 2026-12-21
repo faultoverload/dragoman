@@ -77,6 +77,51 @@ class SiteSettingsTest(unittest.TestCase):
         self.assertIn("ip igmp snooping vlan 25 immediate-leave", g)
         self.assertIn("ip igmp snooping vlan 25 querier address 192.0.2.9", g)
 
+    Q3 = ("switch.vlan.3.igmp_snooping=true\nswitch.vlan.3.igmp_fastleave=true\n"
+          "switch.vlan.3.igmp_querier_status=true\nswitch.vlan.3.igmp_querier=192.0.2.9")
+
+    def igmp_cmds(self, before, after):
+        old, _ = render(before)
+        new, _ = render(after)
+        return [c for c in cisco.commands(new, old) if "igmp" in c]
+
+    def test_snooping_off_removes_immediate_leave_and_querier(self):
+        # Round-1 review: "no ip igmp snooping vlan N" alone leaves both lines in the running config (16.12).
+        cmds = self.igmp_cmds(self.Q3, self.Q3.replace("igmp_snooping=true", "igmp_snooping=false"))
+        self.assertEqual(cmds, ["no ip igmp snooping vlan 25 immediate-leave",
+                                "no ip igmp snooping vlan 25 querier address", "no ip igmp snooping vlan 25"])
+
+    def test_querier_off_and_fastleave_off_are_sent(self):
+        after = self.Q3.replace("querier_status=true", "querier_status=false").replace("fastleave=true",
+                                                                                       "fastleave=false")
+        self.assertEqual(self.igmp_cmds(self.Q3, after), ["no ip igmp snooping vlan 25 immediate-leave",
+                                                          "no ip igmp snooping vlan 25 querier address"])
+
+    def test_querier_address_change_is_one_line(self):
+        cmds = self.igmp_cmds(self.Q3, self.Q3.replace("192.0.2.9", "192.0.2.10"))
+        self.assertEqual(cmds, ["ip igmp snooping vlan 25 querier address 192.0.2.10"])
+
+    def test_and_back_on(self):
+        off = self.Q3.replace("igmp_snooping=true", "igmp_snooping=false")
+        self.assertEqual(self.igmp_cmds(off, self.Q3), ["ip igmp snooping vlan 25",
+                                                        "ip igmp snooping vlan 25 immediate-leave",
+                                                        "ip igmp snooping vlan 25 querier address 192.0.2.9"])
+
+    def test_vlan_without_igmp_keys_any_more_goes_back_to_ios_defaults(self):
+        # IOS keeps a VLAN's IGMP lines after "no vlan N", so they are removed from the applied record.
+        cmds = self.igmp_cmds(self.Q3 + "\nswitch.vlan.2.igmp_snooping=false", "")
+        self.assertCountEqual(cmds, ["no ip igmp snooping vlan 25 immediate-leave",
+                                "no ip igmp snooping vlan 25 querier address", "ip igmp snooping vlan 20"])
+
+    def test_igmp_leftovers_on_the_switch_are_drift(self):
+        import cisco_drift as drift
+        want, _ = render(self.Q3.replace("igmp_snooping=true", "igmp_snooping=false"))
+        running = ("ip igmp snooping vlan 25 querier address 192.0.2.9      \nno ip igmp snooping vlan 25\n"
+                   "ip igmp snooping vlan 25 immediate-leave\n")
+        found = drift.diff({"global": want["global"]}, running, "")
+        self.assertIn("unwanted: ip igmp snooping vlan 25 immediate-leave", found["global"])
+        self.assertIn("unwanted: ip igmp snooping vlan 25 querier address 192.0.2.9", found["global"])
+
     def test_dot1x_is_only_logged(self):
         desired, notes = render(replace=[("switch.dot1x.status=disabled", "switch.dot1x.status=enabled")])
         self.assertTrue(any("802.1X" in n for n in notes))

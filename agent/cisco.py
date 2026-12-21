@@ -212,6 +212,7 @@ def commands(desired, applied):
     new_vlans = {l for l in desired["global"] if l.startswith("vlan ")}
     if desired["global"] != applied.get("global"):
         cmds += [l for l in desired["global"] if l not in applied.get("global", [])]
+        cmds += cisco_site.igmp_undo(applied.get("global", []), desired["global"])
         cmds += [f"no {l}" for l in sorted(old_vlans - new_vlans)]
     for key, lines in desired.items():
         if key.startswith("@") and lines != applied.get(key):
