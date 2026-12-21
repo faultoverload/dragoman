@@ -53,6 +53,7 @@ FAMILIES = [
     (r"system mtu", r"\d+", "1500"),
     (r"switchport port-security maximum", r"\d+", "1"),
     (r"ip dhcp snooping vlan", r".+", None),
+    (r"qos queue-softmax-multiplier", r"\d+", "100"),
 ]
 VLAN_FAMILIES = {"switchport trunk allowed vlan", "ip dhcp snooping vlan"}   # values compared as VLAN sets
 _FAM = [(re.compile(rf"(?P<key>{k})(?: (?P<val>{v}))?"), d) for k, v, d in FAMILIES]

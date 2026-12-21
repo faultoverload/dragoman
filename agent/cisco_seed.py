@@ -25,6 +25,8 @@ def harmless(d, switch_vlans):
     switch, so nothing on that trunk loses its VLAN."""
     if d.kind == "missing":
         return bool(HARMLESS_MISSING.fullmatch(d.line))
+    if d.kind == "value" and d.key == "qos queue-softmax-multiplier":
+        return True   # the operator's buffer policy (CISCO_QOS_SOFTMAX), not a controller setting; no traffic stops
     if d.kind == "value" and d.key == "switchport trunk allowed vlan":
         have, want = d.have, d.want
         if isinstance(have, frozenset) and isinstance(want, frozenset):

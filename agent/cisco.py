@@ -130,7 +130,21 @@ def vlan_lines(native, tagged):
             f"switchport trunk native vlan {native}", f"switchport trunk allowed vlan {allowed}"]
 
 
-def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None):
+def qos_softmax(value=None):
+    """CISCO_QOS_SOFTMAX: None (unset: the switch's own setting is left alone), 0 ("default": IOS's default, 100)
+    or a multiplier 100-1200. A 10G uplink into 1G ports drops microbursts with the default (docs/cisco.md)."""
+    v = (os.environ.get("CISCO_QOS_SOFTMAX", "") if value is None else value).strip().lower()
+    if v == "":
+        return None
+    if v in ("default", "off"):
+        return 0
+    n = int(v)
+    if not 100 <= n <= 1200:
+        raise ValueError(f"CISCO_QOS_SOFTMAX {n}: IOS takes 100-1200")
+    return n
+
+
+def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None):
     """Desired IOS config as blocks: "global" (sent line by line), "@stp" (a global block sent whole when it
     changes), one block per mapped interface, a "Port-channelN" block per aggregation, "late" (global lines sent
     after the interfaces) and "monitor" (SPAN lines). `uplink` is the UniFi index of the uplink port
@@ -140,6 +154,10 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None):
     member_of, masters, span, lag_notes = lagmirror.plan(cfg["ports"], port_names)
     notes += lag_notes
     g = ["lldp run"]   # UniFi draws its topology from LLDP; IOS-XE has it off by default
+    if softmax:   # qos_softmax(): None leaves the switch's buffer setting alone
+        g.append(f"qos queue-softmax-multiplier {softmax}")
+    elif softmax == 0:
+        g.append("no qos queue-softmax-multiplier")
     for d in sorted(cfg["vlans"].values(), key=lambda d: int(d["id"])):
         if int(d["id"]) != 1:
             g += [f"vlan {d['id']}"]
@@ -322,6 +340,7 @@ class CiscoBackend:
         self.verify_every = drift.interval()
         self._verify_t, self._clean, self._reapply, self._cfg = 0, None, False, None
         self.stp_mode = cisco_stp.valid_mode(cisco_stp.MODE)
+        self.softmax = qos_softmax()   # a bad value refuses to start, like CISCO_STP_MODE
         self._stp, self._stp_t = {}, 0
         self.pins = pin.Pins(state_dir)   # the switch's TLS certificate and SSH host key, trusted on first use
         self.rc = Restconf(self.host, self.user, self.password, self.pins)
@@ -341,7 +360,8 @@ class CiscoBackend:
         log.info("cisco backend: %s, %d ports mapped, apply %s, spanning tree %s, first push %s%s", self.host,
                  len(self.ports), "ON" if self.apply_enabled else "off (dry run)", self.stp_mode,
                  "HELD until it matches the switch" if self.first.held else self.first.policy,
-                 f", seeding {api.describe()}" if self.seeder else "")
+                 (f", seeding {api.describe()}" if self.seeder else "")
+                 + ("" if self.softmax is None else f", qos softmax {self.softmax or 'default'}"))
 
     # --- read side -------------------------------------------------------------------------------------
     def tick(self):
@@ -567,7 +587,7 @@ class CiscoBackend:
             return {}
 
     def _render(self, system_cfg):
-        return render(parse_cfg(system_cfg), self.ports, self.stp_mode, self.uplink)
+        return render(parse_cfg(system_cfg), self.ports, self.stp_mode, self.uplink, self.softmax)
 
     def apply(self, system_cfg):
         """Push what the switch's running config lacks of the controller's config. Returns what _send returns,
