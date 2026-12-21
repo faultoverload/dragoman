@@ -347,7 +347,9 @@ backend does the hardware part, `docs/cisco.md`):
   switch commands, read from the application: `clear-switch-port-counters`, `clear-switch-counters`,
   `clear-all-switch-counters`, `port-recovery`, `power-cycle`, `rps-port-recovery`, `set-port-locate`,
   `unset-port-locate`), its web app has no cable test, and the 11.2.51 application on a UDM Pro has the same
-  command names and no cable test either. `cmd/devmgr` with `cable-test` and a port answers ok and sends nothing.
+  command names and no cable test either. `cmd/devmgr` with `cable-test` (or `run-cable-test`) and a port answers
+ok and sends nothing (checked again on 11.2 in December 2026 against a Catalyst agent's message log; `cmd/swmgr`
+answers `api.err.NotFound`).
   disunified lists `cable-test` (TDR) as not applicable for its switches as well.
 - Restart: the simulated backend resets its uptime; the Catalyst backend reloads only when allowed.
 - Upgrade: ignored by default, so the controller keeps offering the update. A scheduled one (the site's nightly

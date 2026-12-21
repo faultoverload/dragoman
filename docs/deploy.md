@@ -202,7 +202,9 @@ check's output says how the last inform went, and the problem when there is one:
     loop 9 s ago, last inform not informing: switch unreachable, last answered 912 s ago; PROBLEM: 192.0.2.21 unreachable for 905 s: not informing
 
 A switch out of reach for `CISCO_STALE_MAX` also stops the informs, so the controller shows the device as
-disconnected, as it would a real switch that went away, rather than its last ports and clients. Docker only marks
+disconnected, as it would a real switch that went away, rather than its last ports and clients. Seen on a lab VM with a
+scratch agent whose switch refused every connection (`CISCO_STALE_MAX=30`): the warning after 30 s, no inform after
+it, and the check printing the problem with exit code 1. Docker only marks
 the container unhealthy; it does not restart it. Watch the health status (and the controller's device list) with
 whatever monitors the host.
 

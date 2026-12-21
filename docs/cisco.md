@@ -166,6 +166,9 @@ Until the running config has been read once (the switch did not answer at start)
 band and unknown: no routing, the ACL keeping `CISCO_HOST` open; nothing is pushed until it can read the switch
 anyway.
 
+Read at start on both test Catalysts (December 2026): `management: ... is managed out of band
+(GigabitEthernet0/0, vrf Mgmt-vrf)`.
+
 ## Aggregation and mirroring
 
 `agent/cisco_lagmirror.py`. Proved on the 3850-12XS (IOS-XE 16.12.07), two ports in a channel with no links up.
@@ -295,6 +298,13 @@ keepalive`, a hand-made `unifi-egress-port1` attached to a port, the recovery li
 all seven and one push put them back; the next check found it clean. Then everything off (62 lines): the four ports
 read exactly as before the test, with no policy and no recovery line left. Not proven, for want of links: a phone
 learning its VLAN, a looped port tripping keepalive, the shaped rate under load.
+
+Live on a 3850-24T carrying a server, through a UDM Pro (Network 11.2), on spare ports only (December 2026): a voice
+VLAN with a 100 Mbit/s egress limit on one port (`switchport voice vlan 30` on an access port, `show policy-map` cir
+100000000), and loop protection claimed with every other copper port set to on in the UDM, so that only the test
+port changed (`no keepalive`, "Keepalive not set"; back on: "Keepalive set (10 sec)") and the server's port was not
+touched. The UDM 11.2 API drops `voice_networkconf_id` from an override that tags nothing: the voice network has to
+be among the port's tagged networks (`tagged_vlan_mgmt: custom`).
 
 ## Port disable and site settings
 
@@ -535,6 +545,15 @@ VLAN, ports in mac_based and force_unauthorized), with `CISCO_RADIUS_VRF=Mgmt-vr
   configuration exactly as before (`aaa new-model`, the login and exec lists, `aaa session-id common`).
 Not proven: a supplicant or a MAB host on a port, the Fallback VLAN and a RADIUS-assigned VLAN at work, 802.1X on a
 trunk with traffic. The 12XS has no link to test them on.
+
+Live on a 3850-24T carrying a server, through a UDM Pro (Network 11.2), config only (December 2026): a throwaway
+RADIUS profile with one server no switch can reach, 802.1X Control turned on for that one switch, Credentials and
+MAC Address on two spare ports. The UDM turns 802.1X on per switch only for a switch outside its global switch
+settings (`global_switch.switch_exclusions` holds its MAC; otherwise `api.err.Dot1xControlChangeNotAllowed`), and
+only for a switch that claims 802.1X; excluding the 3850 changed nothing else in its config (checked in a dry run).
+The agent wrote the server, group, MAB format, `dot1x system-auth-control` and the two ports' lines (62 lines, the
+key shown in no log line), the UDM showed the ports as `auto` / `mac_based`, unauthorized; turning it off (61
+lines) left the four original aaa lines and nothing else.
 
 ## Layer 3
 
