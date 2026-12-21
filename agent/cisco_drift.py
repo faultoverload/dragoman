@@ -1,0 +1,276 @@
+"""Drift detection for the Catalyst backend (docs/cisco.md, "Drift").
+
+The applied record (cisco-applied.json) says what the agent last pushed, not what the switch runs. Two things
+make them differ: a reboot of a switch whose config was never saved, and a change made by hand. So:
+  * reboot: the switch's uptime (current-time minus boot-time, both on the switch's clock, so a wrong clock does
+    not matter) gives its boot moment on the agent's clock; a later boot moment means a reboot, and the record is
+    dropped so the whole config is pushed again;
+  * verification: every CISCO_VERIFY_MIN minutes the running config is read and compared, line family by line
+    family, with what the controller's config renders to. IOS leaves defaults out (`speed auto`, `switchport
+    access vlan 1`, priority 32768) and rewrites VLAN lists (`1,20-22`, `allowed vlan add`), so both sides are
+    normalised first. Only blocks that differ are pushed again.
+Only what the translator renders is compared: a line the agent never writes (`no cdp enable` on an uplink, a
+hand-made `shutdown`) is not drift.
+"""
+
+import datetime
+import json
+import os
+import re
+import time
+
+from cisco_session import vlan_ids, vlan_ranges
+
+ALL_VLANS = frozenset(range(1, 4095))
+DEFAULT = object()   # "the family is at its IOS default", whether written out or left away
+BOOT_TOLERANCE = 120   # seconds; a 3850 takes far longer than this to reboot
+
+
+def interval():
+    """Seconds between verifications (CISCO_VERIFY_MIN, default 10 minutes; 0 turns it off)."""
+    return int(float(os.environ.get("CISCO_VERIFY_MIN", "10")) * 60)
+
+
+# Families of IOS lines that set one value: (key pattern, value pattern, IOS default or None). Proven on 16.12:
+# the defaults here are left out of the running config; `spanning-tree mode` is always shown, even after
+# `no spanning-tree mode`.
+FAMILIES = [
+    (r"description", r".+", None),
+    (r"switchport mode", r"\S+", None),
+    (r"switchport access vlan", r"\d+", "1"),
+    (r"switchport trunk native vlan", r"\d+", "1"),
+    (r"switchport trunk allowed vlan", r"(?!add |remove |except ).+", ALL_VLANS),
+    (r"speed", r"\S+", "auto"),
+    (r"duplex", r"\S+", "auto"),
+    (r"spanning-tree mode", r"\S+", None),
+    (r"spanning-tree vlan \S+ priority", r"\d+", "32768"),
+    (r"channel-group", r".+", None),
+]
+_FAM = [(re.compile(rf"(?P<key>{k})(?: (?P<val>{v}))?"), d) for k, v, d in FAMILIES]
+
+
+def family(line):
+    """(key, value, default) for a line in a known family; value None for the bare key (`no description`)."""
+    for rx, default in _FAM:
+        m = rx.fullmatch(line)
+        if m:
+            value = m.group("val")
+            if value is not None and default is ALL_VLANS:
+                value = vlan_set(value)
+            return m.group("key"), value, default
+    return None
+
+
+def vlan_set(text):
+    text = text.strip()
+    if text == "all":
+        return ALL_VLANS
+    if text == "none":
+        return frozenset()
+    try:
+        return frozenset(vlan_ids(text))
+    except ValueError:
+        return text
+
+
+def _norm(value, default):
+    return DEFAULT if value is None or value == default else value
+
+
+def _show(value):
+    if value is DEFAULT:
+        return "the IOS default"
+    if isinstance(value, frozenset):
+        return ",".join(vlan_ranges(value)) or "none"
+    return value
+
+
+def compare(want_lines, have_lines):
+    """Differences between the lines the agent would send for a block and the lines the switch shows for it."""
+    have = {}
+    for l in have_lines:
+        m = re.fullmatch(r"switchport trunk allowed vlan add (.+)", l)
+        if m:   # IOS's own continuation of a long list
+            key = "switchport trunk allowed vlan"
+            have[key] = have.get(key, frozenset()) | vlan_set(m.group(1))
+            continue
+        f = family(l)
+        if f and f[1] is not None:
+            have[f[0]] = f[1]
+    want, verbatim, absent = {}, [], []
+    for l in want_lines:
+        l = l.strip()
+        if l in ("", "exit"):
+            continue
+        neg = l.startswith("no ")
+        body = l[3:] if neg else l
+        f = family(body)
+        if f:
+            want[f[0]] = (None if neg else f[1], f[2])   # later lines win, as IOS applies them in order
+        elif neg:
+            absent.append(body)
+        else:
+            verbatim.append(l)
+    out = []
+    for key, (value, default) in want.items():
+        w, h = _norm(value, default), _norm(have.get(key), default)
+        if w != h:
+            out.append(f"{key}: switch has {_show(h)}, wanted {_show(w)}")
+    shown = set(have_lines)
+    out += [f"missing: {l}" for l in verbatim if l not in shown]
+    for body in absent:
+        if f"no {body}" not in shown and any(h == body or h.startswith(body + " ") for h in have_lines):
+            out.append(f"unwanted: {next(h for h in have_lines if h == body or h.startswith(body + ' '))}")
+    return out
+
+
+def parse_running(text):
+    """`show running-config` -> (top-level lines, {parent line: [child lines]}), children stripped."""
+    top, sections, parent = [], {}, None
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not line or line.lstrip().startswith("!") or line in ("end", "Building configuration...") \
+                or line.startswith("Current configuration"):
+            continue
+        if line[0] != " ":
+            top.append(line)
+            parent = line
+            sections.setdefault(line, [])
+        elif parent:
+            sections[parent].append(line.strip())
+    return top, sections
+
+
+def parse_vlans(text):
+    """VLAN ids from `show vlan brief` (in VTP server mode, the default, VLANs are not in the running config)."""
+    return {int(m.group(1)) for m in re.finditer(r"^(\d+)\s+\S+\s+(?:active|act/|sus)", text, re.M)}
+
+
+def is_interface(key):
+    return bool(re.match(r"[A-Za-z][A-Za-z\-]*\d", key))
+
+
+def diff(desired, running_text, vlan_text):
+    """{block key: [differences]} for every block of the rendered config that the switch does not run."""
+    top, sections = parse_running(running_text)
+    vlans = parse_vlans(vlan_text)
+    out = {}
+    for key, lines in desired.items():
+        if is_interface(key):
+            d = compare(lines, sections.get(f"interface {key}", []))
+            if f"interface {key}" not in sections:
+                d = [f"interface {key} is not in the running config"]
+        else:
+            d = _diff_top(lines, top, sections, vlans)
+        if d:
+            out[key] = d
+    return out
+
+
+def _diff_top(lines, top, sections, vlans):
+    """A block of global lines; indented lines belong to the sub-mode opened by the line before them."""
+    out, plain, i = [], [], 0
+    while i < len(lines):
+        l = lines[i]
+        kids = []
+        while i + 1 < len(lines) and lines[i + 1][:1] == " ":
+            kids.append(lines[i + 1])
+            i += 1
+        i += 1
+        m = re.fullmatch(r"vlan (\d+)", l)
+        if m:
+            if int(m.group(1)) not in vlans:
+                out.append(f"missing: vlan {m.group(1)}")
+        elif re.fullmatch(r"no vlan \d+", l):
+            if int(l.split()[2]) in vlans:
+                out.append(f"unwanted: vlan {l.split()[2]}")
+        elif kids:
+            if l not in sections:
+                out.append(f"missing: {l}")
+            else:
+                out += [f"{l}: {d}" for d in compare(kids, sections[l])]
+        else:
+            plain.append(l)
+    return compare(plain, top) + out
+
+
+def repair_base(desired, drift):
+    """An applied record that makes commands() send exactly the drifted blocks: the desired config with each
+    drifted block left out, and for the incremental "global" block only its drifted lines left out."""
+    base = {k: v for k, v in desired.items() if k not in drift}
+    if "global" in drift:
+        gone = {d.split(": ", 1)[1] for d in drift["global"] if d.startswith("missing: ")}
+        if gone and len(gone) == len(drift["global"]):
+            base["global"] = [l for l in desired["global"] if l not in gone]
+    return base
+
+
+def merge_record(desired, base, failed):
+    """The record after a push: `desired` for every block that went through, `base` (what was recorded before
+    the push) for blocks with an error, so they are sent again next time. "top" covers every global block."""
+    rec = dict(desired)
+    keys = {k for k in failed if k != "top"}
+    if "top" in failed:
+        keys |= {k for k in set(desired) | set(base) if not is_interface(k)}
+    for k in keys:
+        if k in base:
+            rec[k] = base[k]
+        else:
+            rec.pop(k, None)
+    return rec
+
+
+class BootWatch:
+    """Remembers the switch's boot moment (on the agent's clock) across agent restarts, in cisco-boot.json."""
+
+    def __init__(self, state_dir):
+        self.path = os.path.join(state_dir, "cisco-boot.json")
+        try:
+            with open(self.path) as fh:
+                self.boot = float(json.load(fh)["boot"])
+        except (OSError, ValueError, KeyError, TypeError):
+            self.boot = None
+
+    def observe(self, uptime, now=None):
+        """True when the switch has booted since the last observation."""
+        boot = (now or time.time()) - uptime
+        rebooted = self.boot is not None and boot > self.boot + BOOT_TOLERANCE
+        if self.boot is None or abs(boot - self.boot) > BOOT_TOLERANCE:
+            self.boot = boot
+            with open(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+                json.dump({"boot": int(boot)}, fh)
+        return rebooted
+
+
+def uptime(system_data):
+    """Seconds since boot from device-system-data: current-time minus boot-time, both from the switch's clock."""
+    def epoch(s):
+        return datetime.datetime.fromisoformat(s).timestamp()
+    return max(0, int(epoch(system_data["current-time"]) - epoch(system_data["boot-time"])))
+
+
+class Repairs:
+    """Remembers what each block's drift looked like when it was last pushed again. The same drift right after a
+    clean re-push means IOS shows the line differently from how the agent writes it (or keeps refusing it), so
+    pushing again would only repeat; the block is logged once and left until its desired lines change."""
+
+    def __init__(self):
+        self.last = {}    # block key -> (desired lines, drift) at the last re-push
+        self.stuck = set()
+
+    def filter(self, desired, drift):
+        fresh, stuck = {}, {}
+        for key, d in drift.items():
+            mark = (tuple(desired.get(key, [])), tuple(d))
+            if self.last.get(key) == mark:
+                stuck[key] = d
+            else:
+                fresh[key] = d
+        new_stuck = {k: d for k, d in stuck.items() if k not in self.stuck}
+        self.stuck = set(stuck)
+        self.last = {k: v for k, v in self.last.items() if k in drift}
+        return fresh, new_stuck
+
+    def pushed(self, desired, drift):
+        for key, d in drift.items():
+            self.last[key] = (tuple(desired.get(key, [])), tuple(d))
