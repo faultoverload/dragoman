@@ -43,7 +43,7 @@ Still not read, so still made up: `autoneg` (the oper
 `auto-negotiate` leaf says `false` for a gigabit port that `show interfaces status` shows as `a-full a-1000`, so it
 is not trusted) and `dot1x`. `satisfaction` is computed from the counters, `anomalies` and `error_disabled` come from
 the CLI (Alerts and aggregation state, below), and the capability masks from what the translator honours
-(`docs/protocol.md`, "Capabilities": the Catalyst claims `fw_caps` 1025, `feature_caps` 533452, `stp_caps` 3,
+(`docs/protocol.md`, "Capabilities": the Catalyst claims `fw_caps` 1025, `feature_caps` 67642316, `stp_caps` 3,
 `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 for its sensor-backed `overheating`, and channels up to half
 its mapped ports).
 
@@ -92,14 +92,14 @@ agent pushes it again after 30 s, then 60, 120, ... up to 10 minutes (`docs/prot
 | Port disabled (`switch.port.N.status=disabled`) | `shutdown`; every other port gets `no shutdown` |
 | Jumbo frames | `system mtu 9198`, off: `system mtu 1500` |
 | DHCP snooping | `no ip dhcp snooping vlan 1-4094`, `ip dhcp snooping vlan <carried VLANs>`, `no ip dhcp snooping information option`, `ip dhcp snooping`, `ip dhcp snooping trust` on the uplink (an aggregated uplink: its port-channel and every member); off, or with no valid `CISCO_UPLINK`: `no ip dhcp snooping`, `no ip dhcp snooping vlan 1-4094` |
-| IGMP snooping per VLAN | `ip igmp snooping vlan N`, `... immediate-leave`, `... querier address <ip>`, each also in its `no` form (below) |
+| IGMP snooping per VLAN | `ip igmp snooping vlan N`, `immediate-leave`, the querier with its address and timers, multicast router ports, each also undone (Multicast and blocked clients, below) |
+| Blocked clients (`blocked_sta`, `block-sta` / `unblock-sta`) | `mac address-table static <mac> vlan N drop` in every VLAN of the config (below) |
 | (always) | `lldp run`; `switchport nonegotiate` on every port (no DTP toward UniFi switches) |
 
 PoE lines (`poe=…`) are ignored: the tested Catalysts have none, so a PoE-powered UniFi switch cannot sit behind
 one of their ports. Logged, not translated yet: DHCP guard server addresses (IOS trusts ports, not servers;
 snooping with the uplink trusted is the nearest match), 802.1X (needs a RADIUS server, a key the agent would have
-to print to log, and per-port modes that can lock clients out), and IGMP report suppression / unknown-multicast
-flooding.
+to print to log, and per-port modes that can lock clients out), and the IGMP settings listed under Multicast.
 
 Not saved by default: saving is the operator's decision. With `CISCO_SAVE=1` the agent runs `write memory` after
 every push IOS took without an error, never after a partial one. Unsaved, a reboot returns the switch to its
@@ -157,8 +157,8 @@ The simulated switch reports the config-side fields, without `lacp_state`.
 
 ## Port disable and site settings
 
-`agent/cisco_site.py` holds the port-disable and site-setting translation. Port disable, MTU, DHCP snooping and
-IGMP render in both their on and off form, so a change back needs no bookkeeping. DHCP snooping needs
+`agent/cisco_site.py` holds the port-disable and site-setting translation. Port disable, MTU and DHCP snooping
+render in both their on and off form, so a change back needs no bookkeeping. DHCP snooping needs
 `CISCO_UPLINK` naming a mapped port: without a trusted port it would drop every DHCP offer, so the agent logs a
 note and renders snooping off instead. On an aggregated uplink the trust goes on the port-channel (IOS keeps a
 channel's trust state there) and on every member. The snooping lines (the "late" block) go after the interface
@@ -168,25 +168,93 @@ because `ip dhcp snooping vlan <list>` adds to IOS's list instead of replacing i
 every port but the uplink gets `no ip dhcp snooping trust`, so a trust made by hand is undone: on a switch with a
 DHCP server behind any other port, turn DHCP snooping off in UniFi before turning applying on.
 
-IGMP: IOS keeps `ip igmp snooping vlan N immediate-leave` and `... querier address <ip>` while snooping is off on
-the VLAN, and even after `no vlan N` (16.12). So snooping off renders `no ... immediate-leave`, `no ... querier
-address` and `no ip igmp snooping vlan N`; snooping on renders `immediate-leave` and the querier address in their
-on or `no` form; and a VLAN whose IGMP keys disappear (network deleted) gets its applied lines undone back to the
-IOS defaults. IOS takes each `no` form without a word when nothing is set, and a new querier address replaces the
-old one. Drift reports a leftover `immediate-leave` or querier address as unwanted. The keys come only from a UDM
-capture (the lab controller sends none, docs/protocol.md).
-
 Proven on the 3850-12XS (IOS-XE 16.12.07), each command and its undo: `shutdown` / `no shutdown` (status
 `disabled`, then `notconnect`), `system mtu 9198` / `1500` (`show system mtu` follows at once, no reload),
 `ip dhcp snooping` with a VLAN list that includes VLANs the switch does not have, `no ip dhcp snooping information
-option`, `ip dhcp snooping trust`, `no ip dhcp snooping vlan 1-4094`, `ip igmp snooping vlan N immediate-leave`,
-`ip igmp snooping vlan N querier address <ip>`. `ip igmp snooping vlan N querier` without an address is accepted
-but does not appear in the running config, so it is not sent. IGMP through the agent's own render and push, each
-step read back with `show running-config`: on with immediate-leave and a querier, off (the old code left both
-lines behind; now none), on with a new querier address (one line, replaced), querier and immediate-leave off (no
-IGMP line left), and the VLAN's keys removed (back to the defaults); drift found both lines when they were typed
-back by hand and the repair removed them.
+option`, `ip dhcp snooping trust`, `no ip dhcp snooping vlan 1-4094`.
 
+
+## Multicast and blocked clients
+
+`agent/cisco_multicast.py` (IGMP snooping, multicast router ports, the blocked clients' drop entries) and
+`agent/blocklist.py` (the controller's list of blocked clients). What the controller sends is in
+`docs/protocol.md` ("Multicast", "Blocked clients"); the backend claims `IGMP_SNOOPING_ADVANCED`, without which
+the controller sends neither fast leave, nor a querier address, nor router ports.
+
+| UniFi (`switch.vlan.N.*` unless named) | IOS-XE 16.12 |
+|---|---|
+| `igmp_snooping=true` | `ip igmp snooping vlan V` |
+| no IGMP keys for the VLAN, or `false` | `no ip igmp snooping vlan V`, with `immediate-leave`, the querier address and both querier timers negated (IOS keeps them while snooping is off, and after `no vlan V`) |
+| `igmp_fastleave` | `ip igmp snooping vlan V immediate-leave` / `no ...` |
+| `igmp_querier_status=true` on any VLAN | `ip igmp snooping querier` (global), and `no ip igmp snooping vlan V querier` on every other VLAN of the config; none on any VLAN: `no ip igmp snooping querier` |
+| `igmp_querier=<ip>` | `ip igmp snooping vlan V querier address <ip>`; empty: `no ... querier address` and a note (IOS then queries from the VLAN's interface address, and not at all on a VLAN without one) |
+| `igmp_maxresponse` | `ip igmp snooping vlan V querier max-response-time <s>` (querier VLANs; 1-25 on both sides) |
+| `igmp_groupmembership` | `ip igmp snooping vlan V querier query-interval <(membership - response) / 2>`: UniFi sends the RFC 3376 group membership interval (robustness 2), so its 260 and 10 give 125 s, the RFC default |
+| `igmp_mroute_port.K=<port>` | `ip igmp snooping vlan V mrouter interface <Te2/0/9>`; a port in an aggregation: its port-channel |
+| `igmp_mroute_lag.K=<lag>` | `ip igmp snooping vlan V mrouter interface Po<lag>` |
+| `blocked_sta`, `block-sta`, `unblock-sta` | `mac address-table static <aabb.ccdd.eeff> vlan V drop` for each VLAN of the config, VLAN 1 included |
+
+A VLAN the controller drops altogether gets its IGMP lines put back to the IOS defaults on the next push, since IOS
+keeps them after `no vlan V` (the last push says which VLANs the agent set).
+
+Logged, not translated: `forward_unknown_multicast` (flood unknown multicast in the VLAN or not; IOS-XE has no
+per-VLAN setting for it, only `switchport block multicast` per port across all its VLANs, and what the 3850 does
+with unknown multicast under snooping was not measured: the 12XS has no links), `igmp_supression=false` (IOS's
+report suppression is one global setting, on by default), `igmp_mcrtrexpiretime` other than 180 (no IOS setting),
+`switch.multicast.forward_unk_mcast_router_ports=false` (IOS always sends multicast to its router ports). Not
+claimed, so not sent: `switch.multicast.flood_known_protocols` (`igmp_snoop_caps` FLD_RSV_MCAST; it would need a
+static group per protocol, VLAN and port), the query interval and per-port fast leave (`igmp_snoop_caps`
+QUERY_INTERVAL and FST_LV_PER_PRT; the 10.6.109 config generator writes no key for either). There is no querier
+version key; IOS's snooping querier sends IGMPv2 queries (it takes version 1 or 2 only).
+
+IOS's querier, as found on the 12XS:
+
+- A VLAN's querier runs only while the global `ip igmp snooping querier` is on ("Command did not take effect due
+  to reason: IGMP switch querier is globally disabled"); then every VLAN inherits it ("Enabled (state
+  inherited)"), and `ip igmp snooping vlan V querier` is that inherited state, not shown in the running config.
+  So with any UniFi querier the global querier is on, and the agent writes `no ... vlan V querier` for each VLAN
+  of the config that does not query. VLANs the switch has outside the config inherit the querier too; a VLAN
+  without an interface address and without a querier address does not query ("IGMP Querier function cannot be
+  operationally enabled on some VLANs").
+- `ip igmp snooping vlan V querier` is refused while the VLAN has no forwarding port ("vlan is not forwarding"),
+  and the VLAN's `no ... querier` stays. `no ip igmp snooping querier` clears every VLAN's `no ... querier`. So a
+  VLAN's querier is turned back on with the global querier off and on, followed by the `no` line of each VLAN
+  that does not query (`querier_sequence()`); found when the first drift repair left the line in place.
+- The running config pads the querier address with spaces, and shows per-VLAN querier timers even at IOS's own
+  defaults (`query-interval 60`, `max-response-time 10`).
+
+Multicast router ports and drop entries are set blocks (`mrouter`, `blocked` in the applied record): compared line
+by line with the switch's lines in the block's scope, so a line the controller drops is removed (`no <line>`)
+and one typed by hand in that scope goes too. The scope is the mapped ports and the agent's port-channels for
+router ports, the VLANs of the config for drop entries; the last push adds a channel or VLAN the agent made and
+the controller dropped, because IOS keeps `mrouter interface Po1` after `no interface Port-channel1`. Removals go
+first, before a VLAN or channel they name is deleted; additions after the VLANs and channels are made. IOS
+writes both as typed: the short interface name (`Te2/0/9`, `Po1`), the MAC in dotted form.
+
+Blocked clients: every `setparam` carries the whole list (`blocked_sta`), and a Block or Unblock also arrives as a
+`block-sta` / `unblock-sta` command at the next inform, often long before the next `setparam`. The agent takes
+both, keeps the list in `blocked-sta.json` in the state directory, and pushes a change at once against the last
+config. Until a `setparam` has said what the list is, the switch's drop entries are left as they are. A drop entry
+discards frames from and to the address in its VLAN on every port (the source MAC is unicast; IOS refuses a
+multicast address with "Only unicast addresses can be configured to be dropped", so the agent refuses those
+itself), which is what UniFi's own switches do (a MAC ACL drop with no VLAN, per disunified's reading of an ECS).
+The switch's own addresses (`show interfaces | include address is`, read once when a client is first blocked)
+are never dropped: a note says so. A drop entry for a VLAN the switch does not have is accepted. A first push held
+after an adoption does not wait for drop entries (`docs/seed.md`).
+
+Proven on the 3850-12XS (IOS-XE 16.12.07) with the branch's backend run from a scratch copy in the 12XS agent's
+container (its own state directory, ports Te2/0/9-12 mapped, global lines other than VLANs and IGMP filtered out),
+fed the keys the lab controller sent (`tests/fixtures/system_cfg_multicast_lab.txt`) with ports 1-2 as router
+ports and ports 3-4 an aggregation that is one too, and client `02:00:00:00:b1:01` blocked: 48 lines, no IOS
+error; `show ip igmp snooping querier` gave VLAN 30 "Enabled (state inherited)" from 192.0.2.30 and VLAN 1
+"Disabled (state configured)", `show ip igmp snooping mrouter` `Te2/0/9(static), Te2/0/10(static), Po1(static)`,
+`show mac address-table static` the entry as `STATIC Drop`; a second apply sent nothing. Hand changes (a router
+port removed, a drop entry for another address added in VLAN 30, VLAN 30's querier and VLAN 1's snooping turned
+back on) were found by the drift check and repaired in 6 lines, after which it found nothing. `block-sta` for a
+second address and `unblock-sta` for the first each pushed two lines at once. The config with the IGMP keys,
+router ports and aggregation gone and no client blocked removed every line, the router port on `Po1` before the
+channel, and left `no ip igmp snooping vlan 1` / `vlan 30`. Ports Te2/0/9-12 and the IGMP lines read the same
+before and after the test.
 
 ## Port policy
 
@@ -443,11 +511,14 @@ before authentication: "Host key is not trusted"); `CISCO_REPIN=1` re-pinned bot
   the controller does not want (storm control, `switchport protected`, port security and its MACs) are removed
   first; render() writes only their "on" form, so they are also checked for separately (`unwanted: ...`). If the
   repair fails, the switch's lines stay in the record, and the next push removes them as well.
+  Router ports and drop entries are compared as sets in their scope (Multicast and blocked clients): a missing
+  line is added, one the controller does not want is removed.
   Each difference is logged (`drift on <block>: ...`). With `CISCO_APPLY=0` the check only logs.
 - **Normalising.** IOS 16.12 leaves defaults out of the running config: `speed auto`, `duplex auto`,
   `switchport access vlan 1`, `switchport trunk native vlan 1`, an allowed list of all VLANs, `spanning-tree
   vlan ... priority 32768` and `spanning-tree mst 0 priority 32768`, `system mtu 1500`, IGMP snooping on a VLAN
-  (only its `no` form is shown), `ip dhcp snooping information option` (likewise), `switchport port-security
+  and a VLAN's querier under the global one (only their `no` form is shown, so a wanted `no` form must be shown),
+  `ip dhcp snooping information option` (likewise), `switchport port-security
   maximum 1`, a removed description. It writes VLAN lists as ranges (`1,20-22,30`, the DHCP snooping list too) and long
   lists over several `allowed vlan add` lines. `spanning-tree mode` is always shown, even after `no spanning-tree
   mode`. It rewrites some lines the agent types: a SPAN line gets the short interface name and loses the default

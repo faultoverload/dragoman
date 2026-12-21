@@ -27,18 +27,21 @@ import capabilities
 
 log = logging.getLogger("fakeswitch")
 
-# The device commands a switch receives (docs/protocol.md, "One-off messages"): cmd -> (hook, takes a port, extra
-# arguments). Network 10.6.109's device manager has these switch commands (its command classes, read from the
+# The device commands a switch receives (docs/protocol.md, "One-off messages"): cmd -> (hook, what it takes from the
+# command: None, "port" or "mac", extra arguments). Network 10.6.109's device manager has these switch commands (its command classes, read from the
 # application, and the same names in 11.2.51): clear-switch-port-counters, clear-switch-counters and
 # clear-all-switch-counters (the device gets clear-counters / clear-all-counters), port-recovery, power-cycle,
 # rps-port-recovery, set-port-locate / unset-port-locate; set-locate / unset-locate are device-wide.
 COMMANDS = {
-    "set-locate": ("locate", False, (True,)),
-    "unset-locate": ("locate", False, (False,)),
-    "power-cycle": ("power_cycle", True, ()),
-    "port-recovery": ("port_recovery", True, ()),
-    "clear-counters": ("clear_counters", True, ()),
-    "clear-all-counters": ("clear_counters", False, (None,)),
+    "set-locate": ("locate", None, (True,)),
+    "unset-locate": ("locate", None, (False,)),
+    "power-cycle": ("power_cycle", "port", ()),
+    "port-recovery": ("port_recovery", "port", ()),
+    "clear-counters": ("clear_counters", "port", ()),
+    "clear-all-counters": ("clear_counters", None, (None,)),
+    # A client's Block or Unblock, at the next inform; every setparam also carries the whole list (blocked_sta()).
+    "block-sta": ("block_client", "mac", (True,)),
+    "unblock-sta": ("block_client", "mac", (False,)),
 }
 
 # Commands that never reach a switch posing as a USW, or that need a capability no backend claims.
@@ -102,14 +105,19 @@ def dispatch(target, reply):
     if cmd not in COMMANDS:
         log.info("cmd %s: not supported by this agent", cmd)
         return
-    hook, takes_port, extra = COMMANDS[cmd]
+    hook, takes, extra = COMMANDS[cmd]
     args = extra
-    if takes_port:
+    if takes == "port":
         port = port_arg(reply)
         if port is None:
             log.info("cmd %s: no port in the command; ignored", cmd)
             return
         args = (port,) + extra
+    elif takes == "mac":
+        if not isinstance(reply.get("mac"), str):
+            log.info("cmd %s: no mac in the command; ignored", cmd)
+            return
+        args = (reply["mac"],) + extra
     try:
         getattr(target, hook)(*args)
     except Exception as exc:
@@ -195,6 +203,15 @@ class Backend(abc.ABC):
     def clear_counters(self, port):
         """Zero one port's counters, or every port's when port is None (the UI's Reset Stats)."""
         log.info("clear counters %s: not supported by this backend", port if port is not None else "(all)")
+
+    # --- blocked clients ------------------------------------------------------------------------------------------
+    def blocked_sta(self, text, apply=True):
+        """The controller's blocked clients, newline-joined MACs, from every setparam. `apply` is False when a config
+        comes with it, which will carry the list anyway. Default: blocking is not enforced (and not claimed)."""
+
+    def block_client(self, mac, on):
+        """One client blocked (on) or unblocked at the controller (block-sta / unblock-sta)."""
+        log.info("%s %s: this backend does not block clients", "block" if on else "unblock", mac)
 
     # --- PoE ----------------------------------------------------------------------------------------------------
     def poe_ports(self):

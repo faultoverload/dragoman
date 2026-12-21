@@ -112,6 +112,17 @@ class DispatchTest(unittest.TestCase):
         self.assertIn("cmd cable-test: not supported", "\n".join(logs.output))
         cmd.clear_counters.assert_called_once_with(2)
 
+    def test_block_commands_take_the_mac(self):
+        b = Minimal()
+        b.block_client = mock.Mock()
+        with self.assertLogs("fakeswitch", "INFO") as logs:
+            b.command({"cmd": "block-sta", "mac": "02:00:00:00:00:01"})
+            b.command({"cmd": "unblock-sta", "mac": "02:00:00:00:00:01"})
+            b.command({"cmd": "block-sta"})
+        self.assertEqual(b.block_client.call_args_list,
+                         [mock.call("02:00:00:00:00:01", True), mock.call("02:00:00:00:00:01", False)])
+        self.assertIn("cmd block-sta: no mac in the command; ignored", "\n".join(logs.output))
+
     def test_default_hooks_only_log(self):
         with self.assertLogs("fakeswitch", "INFO") as logs:
             Minimal().command({"cmd": "power-cycle", "port": 4})

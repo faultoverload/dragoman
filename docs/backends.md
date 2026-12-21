@@ -8,29 +8,21 @@ capability claims, the heartbeat) is the same for every switch. Two exist: the s
 
 ## The interface
 
-`fakeswitch.main()` makes one backend object and calls it from the inform loop. Required:
+A backend subclasses `Backend` in `agent/backend.py`, whose docstrings are the reference; `docs/protocol.md`,
+"Backends", has the table of members. `fakeswitch.main()` makes one backend object and calls it from the inform
+loop. Three methods are abstract:
 
 | Member | Called | Returns |
 |---|---|---|
-| `features` | every inform | a set of `capabilities.FEATURES` names: what the backend really honours. The controller offers exactly these (`docs/protocol.md`, "Capabilities") |
-| `limits` | every inform | `max_aggregate_sessions`, `max_mirror_sessions`, `max_vlan_count` |
 | `tick()` | before every inform | nothing; time to refresh what changes |
-| `table()` | every inform | the port table: one dict per UniFi port, fields as `Ports.table()` and `docs/protocol.md` |
-| `system()` | every inform | overrides for `uptime`, `cpu`, `mem_total`, `mem_used`; `{}` keeps the made-up ones |
-| `lldp()` | every inform | the LLDP neighbour table |
-| `environment()` | every inform | top-level fields read for real (temperature, fans, power); a `None` value drops the field |
+| `table()` | every inform | the port table: one dict per UniFi port, fields as `Ports.table()` and `docs/protocol.md` (PoE fields are added by the agent from the PoE hooks) |
 | `apply(system_cfg)` | each new config, and the saved one at start | `True` when the switch took it; `False` for refused lines, `None` for a push that broke off, `lifecycle.HELD` for a held first push. Only after `True` is the cfgversion reported |
-| `command(reply)` | each `cmd` message | nothing (locate, power-cycle, counters: `docs/protocol.md`, "One-off messages") |
 
-Optional (the loop looks each one up and does without it):
-
-| Member | What |
-|---|---|
-| `adopted()` | a new adoption: forget anything kept from the earlier one |
-| `adopt_guard(login, url)` | a reason to refuse an adoption, or `None`; `login` is `"factory"` or `"site"` (SSH `set-adopt`) or `"inform"`, `url` the inform URL it leaves the agent on |
-| `reboot(reply)` | the controller's Restart; return True when the switch really restarts |
-| `shell(process)` | an asyncssh process handler: the switch's CLI for `FAKE_CONSOLE=1` |
-| `table_stale` | True while `table()` repeats an old read (byte rates then read as idle) |
+Everything else has a default that claims nothing and does nothing, and logs that it did nothing: `features` and
+`limits` (the claims; `capabilities()` computes the inform's bits from them alone), `system()`, `lldp()`,
+`environment()`, `adopted()`, `adopt_guard(login, url)`, `reboot(reply)`, `shell`, `table_stale`, the command hooks
+`command()` dispatches to (`locate`, `power_cycle`, `port_recovery`, `clear_counters`, `block_client`),
+`blocked_sta()`, and the PoE hooks (`poe_ports`, `poe_budget`, `poe_status`, `set_poe_mode`, `apply_poe`).
 
 Raise from `__init__` for a configuration the backend cannot run with; anything `apply()` raises is caught, logged
 and reported to the controller as a failed config.

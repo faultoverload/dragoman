@@ -74,6 +74,14 @@ deleted. A small wrapper made `apply()` fail while a flag file existed, to watch
 The PoE experiments (`docs/protocol.md`, "PoE") ran the same way with `FAKE_POE_CAPS=47`, so the controller would
 offer passive 24 V and passthrough, and the per-port locate one with a wrapper that added the Etherlighting claims
 to the inform; neither change is in the agent.
+A scratch device with other claims (`FAKE_FEATURES`, e.g. `igmp-snooping-advanced`, `igmp-flood-known-protocols`)
+shows which keys the controller withholds from a device without them (`docs/protocol.md`, "Multicast").
+
+A backend change was proven on the 3850-12XS the same way: the branch's `agent/` copied into the 12XS agent's
+container under `/tmp`, a script driving its `CiscoBackend` (render, compare with the running config, push, drift
+check) with its own `STATE_DIR`, only the test's ports in `CISCO_PORTS`, and the global lines outside the feature
+filtered out of what it renders, so nothing else on the switch changes; the running config compared before and
+after.
 
 ## Which model to pose as
 

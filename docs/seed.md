@@ -111,11 +111,18 @@ writes the same seed of a port twice in a row: a port that still differs after i
 controller cannot express, and writing it again would only make the controller send another config. The notes for
 what cannot be seeded are logged when they change, not on every once-a-minute check.
 
+The controller's blocked clients never hold the push: their drop entries are the site's decision, not a newly
+adopted device's defaults (`docs/cisco.md`, "Multicast and blocked clients").
+
 Not seeded, so the push stays held until the operator decides (the notes say why, per port):
 
 - a VLAN that is not a network in the controller (native or tagged): create the network, the next check seeds it;
 - site-wide settings: jumbo frames (`system mtu`), DHCP snooping, IGMP snooping, the spanning-tree mode. They
-  belong to every switch of the site; one adoption does not get to change them;
+  belong to every switch of the site; one adoption does not get to change them. IGMP snooping counts for every
+  VLAN of the config: the controller sends no IGMP keys for a VLAN without snooping, which the agent renders as
+  `no ip igmp snooping vlan N`, so a switch at IOS's default (snooping on everywhere) holds the push until snooping
+  is set alike on both sides;
+- multicast router ports (static `mrouter` lines) the switch has and the controller does not;
 - a trunk carrying only its native VLAN (UniFi makes that an access port, and the mode change bounces the port), a
   port in DTP mode (no `switchport mode`), port security without fixed MACs or with another violation mode,
   unicast storm control, storm control mixing pps and percent, an EtherChannel (aggregation is not seeded).

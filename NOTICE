@@ -29,6 +29,13 @@ holdInitialPush; internal/unifiapi/seed.go, seedOverrides and overrideFor), port
 override shapes for a port's VLANs (native network, tagged_vlan_mgmt, excluded networks) and the web UI's
 combination of fields for a disabled port. Checked against a Network 10.6 controller before use (docs/seed.md).
 
+Taken for multicast and blocked clients (no code): the shape of `blocked_sta` in every setparam and of the
+block-sta / unblock-sta commands, the static MAC drop entry per VLAN for a blocked client, and holding a client
+that is the switch's own address (docs/feature-map.md, docs/drivers/arista-eos.md 9.9); the list of per-VLAN IGMP
+keys and igmp_mroute_port, the reading of forward_unknown_multicast, and the query interval derived from the group
+membership interval (docs/drivers/sonic.md 8.10). Each checked against a Network 10.6 controller and the IOS side
+on a Catalyst 3850 before use (docs/protocol.md, docs/cisco.md).
+
 unifi-emu (https://github.com/oddparts/unifi-emu)
 -------------------------------------------------
 Copyright (c) 2026 James Braid, MIT License (text below).

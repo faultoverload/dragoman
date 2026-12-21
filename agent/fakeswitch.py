@@ -70,7 +70,8 @@ CLIENTS = int(os.environ.get("FAKE_CLIENTS", "0"))   # made-up clients (02:00:00
 # controller sends the lab the same settings it sends a Catalyst. It configures nothing either way.
 SIM_FEATURES = [f for f in os.environ.get("FAKE_FEATURES", ",".join(
     ("device-ssh", "stp", "stp-bpdu-guard", "stp-auto-edge", "storm-control", "storm-control-percent", "isolation",
-     "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "vlan-access", "vlan-tagging"))).split(",") if f]
+     "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "igmp-snooping-advanced", "vlan-access",
+     "vlan-tagging"))).split(",") if f]
 FLAGS = inform.ENCRYPTED | inform.GCM | inform.ZLIB
 # A run of empty-body HTTP 400s on the adopted key means the controller forgot the device (lifecycle.py).
 FORGET_ON_REJECT = os.environ.get("FAKE_FORGET_ON_REJECT", "1") == "1"
@@ -426,6 +427,14 @@ def handle(reply, state, backend):
             if key in reply and isinstance(reply[key], str):
                 save_text(f"{key}.txt", reply[key])
                 log.info("saved %s (%d lines)", key, reply[key].count("\n") + 1)
+        if isinstance(reply.get("blocked_sta"), str):
+            # Every setparam carries the controller's blocked clients. A config applied below takes the new list
+            # with it; otherwise the backend applies a change on its own.
+            applying = isinstance(reply.get("system_cfg"), str) and cfg.due(version)
+            try:
+                backend.blocked_sta(reply["blocked_sta"], apply=not applying)
+            except Exception as exc:   # must not stop the informs; the next setparam carries the list again
+                log.info("backend blocked clients failed: %s", exc)
         if isinstance(reply.get("system_cfg"), str):
             AUTH.configure(reply["system_cfg"])
             # A config the backend did not take keeps the old cfgversion; the controller sends it again with every

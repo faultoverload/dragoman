@@ -22,6 +22,7 @@ import os
 import re
 import time
 
+import cisco_multicast as multicast
 import cisco_portpolicy as policy
 from cisco_session import vlan_ids, vlan_ranges
 
@@ -58,8 +59,14 @@ FAMILIES = [
 VLAN_FAMILIES = {"switchport trunk allowed vlan", "ip dhcp snooping vlan"}   # values compared as VLAN sets
 _FAM = [(re.compile(rf"(?P<key>{k})(?: (?P<val>{v}))?"), d) for k, v, d in FAMILIES]
 
-# Lines that are on by IOS default: the running config shows only their "no" form.
-DEFAULT_ON = re.compile(r"ip igmp snooping vlan \d+|ip dhcp snooping information option")
+# Lines that are on by IOS default: the running config shows only their "no" form, so a wanted "no" form must be
+# shown. A VLAN's querier is on by default in that sense: it follows the global `ip igmp snooping querier`.
+DEFAULT_ON = re.compile(r"ip igmp snooping vlan \d+(?: querier)?|ip dhcp snooping information option")
+
+# Set blocks: global lines reconciled one by one against the lines the switch has in the block's scope, so a line
+# the controller drops is removed and one typed by hand in that scope goes too. "mrouter": static multicast router
+# ports on the mapped ports and the agent's port-channels; "blocked": drop entries in the config's VLANs.
+SET_BLOCKS = ("mrouter", "blocked")
 
 
 def family(line):
@@ -200,6 +207,10 @@ def compare(want_lines, have_lines):
     out += [Diff(f"missing: {l}", "missing", line=l) for l in verbatim
             if l not in shown and not (DEFAULT_ON.fullmatch(l) and f"no {l}" not in shown)]
     for body in absent:
+        if DEFAULT_ON.fullmatch(body):
+            if f"no {body}" not in shown:
+                out.append(Diff(f"missing: no {body}", "missing", line=f"no {body}"))
+            continue
         if f"no {body}" not in shown and any(h == body or h.startswith(body + " ") for h in have_lines):
             line = next(h for h in have_lines if h == body or h.startswith(body + " "))
             out.append(Diff(f"unwanted: {line}", "unwanted", line=line))
@@ -256,11 +267,42 @@ def diff(desired, running_text, vlan_text):
                 d += [Diff(f"unwanted: {h}", "unwanted", line=h) for h in have if h.startswith("channel-group ")]
             if f"interface {key}" not in sections:
                 d = [Diff(f"interface {key} is not in the running config", "block")]
+        elif key in SET_BLOCKS:
+            have = set_lines(key, desired, top)
+            d = [Diff(f"missing: {l}", "missing", line=l) for l in lines if l not in have]
+            d += [Diff(f"unwanted: {l}", "unwanted", line=l) for l in have if l not in lines]
         else:
             d = _diff_top(lines, top, sections, vlans)
         if d:
             out[key] = d
     return out
+
+
+def set_lines(key, desired, top, record=None):
+    """The switch's lines (`top`: the running config's top-level lines) in a set block's scope. The scope comes
+    from `desired`, and from `record` (the last push) when given: their interface blocks (mapped ports and the
+    agent's port-channels) for "mrouter", their VLANs (VLAN 1 and every `vlan N`) for "blocked". The record adds a
+    port-channel or VLAN the agent made and the controller dropped: IOS keeps an mrouter line after `no interface
+    Port-channelN` (16.12). Hand-made lines outside the scope are not the agent's to touch."""
+    blocks = [desired] + ([record] if record else [])
+    if key == "mrouter":
+        names = {multicast.short_name(b) for d in blocks for b in d if is_interface(b)}
+        return [l for l in top if (m := multicast.MROUTER_RE.fullmatch(l)) and m.group(2) in names]
+    vids = {1} | {int(l.split()[1]) for d in blocks for l in d.get("global", []) if re.fullmatch(r"vlan \d+", l)}
+    return [l for l in top if (m := multicast.DROP_RE.fullmatch(l)) and int(m.group(2)) in vids]
+
+
+def set_changes(desired, applied):
+    """(removals, additions) for the set blocks: `no <line>` for each line `applied` has and `desired` does not,
+    each new line as it is. A block missing from `desired` (blocked clients not known yet) is left alone."""
+    off, on = [], []
+    for key in SET_BLOCKS:
+        if key not in desired:
+            continue
+        want, have = desired[key], applied.get(key, [])
+        off += [f"no {l}" for l in have if l not in want]
+        on += [l for l in want if l not in have]
+    return off, on
 
 
 def _diff_top(lines, top, sections, vlans):
@@ -300,6 +342,8 @@ def repair_base(desired, drift, sections=None):
     for k in drift:
         if is_interface(k) and sections is not None:
             base[k] = list(sections.get(f"interface {k}", []))
+        elif k in SET_BLOCKS and sections is not None:
+            base[k] = set_lines(k, desired, list(sections))   # top-level lines are the sections' keys
     if "global" in drift:
         gone = {d.split(": ", 1)[1] for d in drift["global"] if d.startswith("missing: ")}
         if gone and len(gone) == len(drift["global"]):
@@ -321,12 +365,21 @@ def live_base(desired, running_text, vlan_text, record, found=None):
     vlans = parse_vlans(vlan_text)
     ours = [l for l in record.get("global", []) if re.fullmatch(r"vlan \d+", l)
             and int(l.split()[1]) in vlans and l not in desired.get("global", [])]
+    # IOS keeps a VLAN's IGMP lines after `no vlan N`: those of a VLAN the agent set and the controller dropped are
+    # recorded as present, so cisco_multicast.igmp_undo() puts them back to the defaults.
+    igmp = multicast.IGMP_RE.fullmatch
+    keep = {m.group(2) for m in map(igmp, desired.get("global", [])) if m}
+    mine = {m.group(2) for m in map(igmp, record.get("global", [])) if m} - keep
+    ours += [l for l in top if (m := igmp(l)) and m.group(2) in mine]
     if ours:
         base["global"] = list(base.get("global", [])) + ours
     for block in record:
         if is_interface(block) and block not in desired and f"interface {block}" in sections:
             base[block] = list(sections[f"interface {block}"])   # a port-channel the agent made: removed
     base["monitor"] = _live_sessions(desired.get("monitor", []), record.get("monitor", []), top)
+    for key in SET_BLOCKS:
+        if key in desired:
+            base[key] = set_lines(key, desired, top, record)
     return base
 
 

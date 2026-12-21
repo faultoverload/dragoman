@@ -6,7 +6,10 @@ version 16.12
 !
 hostname sw-seed
 ip dhcp snooping vlan 1,30
+no ip dhcp snooping information option
 ip dhcp snooping
+no ip igmp snooping vlan 1
+no ip igmp snooping vlan 30
 spanning-tree mode rapid-pvst
 spanning-tree extend system-id
 spanning-tree vlan 1-4094 priority 8192

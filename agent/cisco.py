@@ -26,7 +26,7 @@ import urllib.request
 
 import asyncssh
 
-from backend import Backend
+from backend import Backend, dispatch
 import cisco_drift as drift
 import cisco_seed
 import controller_api
@@ -36,6 +36,8 @@ import cisco_stp
 import cisco_portpolicy as policy
 import cisco_lagmirror as lagmirror
 import cisco_site
+import cisco_multicast as multicast
+import blocklist
 import cisco_telemetry
 import cisco_cmd
 import pin
@@ -88,6 +90,7 @@ def parse_cfg(text):
         if m:
             ports.setdefault(int(m.group(2)), {}).setdefault("vlan_modes", {})[int(m.group(1))] = v
     return {"vlans": vlans, "ports": ports, "site": cisco_site.parse(kv, vlans),
+            "multicast": multicast.parse(kv, vlans),
             "stp_status": kv.get("switch.stp.status"), "stp_version": kv.get("switch.stp.version"),
             "stp_priority": kv.get("switch.stp.priority"), "hostname": kv.get("resolv.host.1.name")}
 
@@ -145,12 +148,15 @@ def qos_softmax(value=None):
     return n
 
 
-def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None):
+def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, blocked=None, own_macs=frozenset()):
     """Desired IOS config as blocks: "global" (sent line by line), "@stp" (a global block sent whole when it
     changes), one block per mapped interface, a "Port-channelN" block per aggregation, "late" (global lines sent
-    after the interfaces) and "monitor" (SPAN lines). `uplink` is the UniFi index of the uplink port
-    (CISCO_UPLINK), which DHCP snooping trusts. Returns (blocks, notes); commands() turns two of these into the IOS
-    commands between them."""
+    after the interfaces), "monitor" (SPAN lines) and the set blocks "mrouter" and "blocked" (drift.SET_BLOCKS:
+    reconciled line by line against what the switch has in their scope). `uplink` is the UniFi index of the uplink
+    port (CISCO_UPLINK), which DHCP snooping trusts. `blocked` is the controller's blocked clients (None: not known
+    yet, the switch's drop entries are left alone) and `own_macs` the switch's own addresses in IOS's dotted form,
+    which are never dropped. Returns (blocks, notes); commands() turns two of these into the IOS commands between
+    them."""
     out, notes = {}, []
     member_of, masters, span, lag_notes = lagmirror.plan(cfg["ports"], port_names)
     notes += lag_notes
@@ -172,7 +178,12 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None):
     site_g, late, site_if, site_notes = cisco_site.site_lines(cfg, ifnames, uplink, trusted)
     g += site_g
     notes += site_notes
+    mc_g, out["mrouter"] = multicast.render(cfg, port_names, member_of, masters, notes)
+    g += mc_g
     out["global"] = g
+    if blocked is not None:
+        vids = {int(d["id"]) for d in cfg["vlans"].values()} | {1}
+        out["blocked"] = multicast.blocked_lines(blocked, vids, own_macs, notes)
     guarded = any(cisco_stp.bpdu_guard(cfg["ports"].get(i, {})) for i in range(1, len(port_names) + 1))
     out["@stp"] = cisco_stp.global_block(cfg, stp_mode, guarded, notes)
     for idx, ifname in enumerate(port_names, start=1):
@@ -228,8 +239,12 @@ def commands(desired, applied):
       * a changed SPAN session is removed before it is rebuilt (a second `source` line adds, not replaces);
       * a port-channel is built before its members join, and members leave before the channel goes;
       * "late" global lines follow the interfaces (DHCP snooping needs its trusted port first); they are sent
-        whole when any of them changes, as `ip dhcp snooping vlan` adds to a list and needs its clearing line."""
+        whole when any of them changes, as `ip dhcp snooping vlan` adds to a list and needs its clearing line;
+      * set blocks (multicast router ports, blocked clients): lines that went are removed first, before the VLAN
+        or port-channel they name goes; new ones are added once the interfaces and channels are written."""
     cmds = []
+    set_off, set_on = drift.set_changes(desired, applied)
+    cmds += set_off
     for ifname, lines in desired.items():
         gone = policy.undo(applied.get(ifname), lines, drift.canonical) if drift.is_interface(ifname) else []
         if gone:
@@ -237,8 +252,9 @@ def commands(desired, applied):
     old_vlans = {l for l in applied.get("global", []) if l.startswith("vlan ")}
     new_vlans = {l for l in desired["global"] if l.startswith("vlan ")}
     if desired["global"] != applied.get("global"):
-        cmds += [l for l in desired["global"] if l not in applied.get("global", [])]
-        cmds += cisco_site.igmp_undo(applied.get("global", []), desired["global"])
+        cmds += multicast.querier_sequence([l for l in desired["global"] if l not in applied.get("global", [])],
+                                           desired["global"])
+        cmds += multicast.igmp_undo(applied.get("global", []), desired["global"])
         cmds += [f"no {l}" for l in sorted(old_vlans - new_vlans)]
     for key, lines in desired.items():
         if key.startswith("@") and lines != applied.get(key):
@@ -252,6 +268,7 @@ def commands(desired, applied):
             lines = lagmirror.leaving_lines(applied.get(ifname), lines)
             cmds += [f"interface {ifname}"] + [f" {l}" for l in lines] + [" exit"]
     cmds += lagmirror.removed_channels(desired, applied)
+    cmds += set_on
     if desired.get("late", []) != applied.get("late", []):
         cmds += desired.get("late", [])
     return cmds + span_on
@@ -314,11 +331,12 @@ def mbps(speed_bps):
 
 class CiscoBackend(Backend):
     # What the translator honours (capabilities.py); each is in docs/cisco.md with its IOS form. Partly: storm
-    # control (unknown unicast is logged, not sent) and port security (an empty MAC list leaves the port open).
+    # control (unknown unicast is logged, not sent), port security (an empty MAC list leaves the port open) and
+    # advanced IGMP snooping (flood unknown multicast is logged, not sent).
     features = frozenset({
         "device-ssh", "stp", "stp-bpdu-guard", "stp-auto-edge", "storm-control", "storm-control-percent",
-        "isolation", "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "vlan-access",
-        "vlan-tagging", "overheating"})
+        "isolation", "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "igmp-snooping-advanced",
+        "vlan-access", "vlan-tagging", "overheating"})
 
     def __init__(self, state_dir, mac=None):
         self.host = os.environ["CISCO_HOST"]
@@ -346,6 +364,8 @@ class CiscoBackend(Backend):
         self.pins = pin.Pins(state_dir)   # the switch's TLS certificate and SSH host key, trusted on first use
         self.rc = Restconf(self.host, self.user, self.password, self.pins)
         self.applied_file = os.path.join(state_dir, "cisco-applied.json")
+        self.blocklist = blocklist.Blocklist(state_dir)   # the controller's blocked clients (blocked_sta)
+        self._own = None   # the switch's own MAC addresses, read once when a client is blocked
         self._sys, self._sys_t, self._lldp = {}, 0, []
         self._lags = lagmirror.members_from_record(self._applied(), self.ports)
         self._rows, self.table_stale, self._mac_last, self._mac_failed = None, False, {}, False
@@ -586,7 +606,42 @@ class CiscoBackend(Backend):
             return {}
 
     def _render(self, system_cfg):
-        return render(parse_cfg(system_cfg), self.ports, self.stp_mode, self.uplink, self.softmax)
+        blocked = self.blocklist.macs if self.blocklist.known else None
+        own = frozenset()
+        if blocked:
+            own = self._own_macs()
+            if own is None:
+                log.info("translator: the switch's own addresses could not be read; blocked clients left as they "
+                         "are on the switch until they can")
+                blocked, own = None, frozenset()
+        return render(parse_cfg(system_cfg), self.ports, self.stp_mode, self.uplink, self.softmax, blocked, own)
+
+    def _own_macs(self):
+        """The MAC addresses of the switch's own interfaces (ports, VLAN interfaces, management), as IOS writes them;
+        a blocked client with one of them is not dropped. Read once; None when the switch cannot be read."""
+        if self._own is None:
+            try:
+                out = asyncio.run(self._show(["show interfaces | include address is"]))[0]
+            except (session.SessionError, OSError, asyncssh.Error) as exc:
+                log.info("translator: cannot read the interface addresses of %s (%s)", self.host, exc)
+                return None
+            found = set(re.findall(r"address is ([0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4})", out))
+            found |= set(re.findall(r"\(bia ([0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4})\)", out))
+            if not found:
+                log.info("translator: no interface addresses in the answer of %s", self.host)
+                return None
+            self._own = frozenset(found)
+        return self._own
+
+    def blocked_sta(self, text, apply=True):
+        """The controller's blocked clients from a setparam (fakeswitch.py). A changed list is pushed at once with
+        the last config unless `apply` is False (a config that comes with it is about to be applied anyway)."""
+        if self.blocklist.replace(text) and apply:
+            self._blocked_changed()
+
+    def _blocked_changed(self):
+        if self._cfg and not self.first.held:
+            self._reconcile(self._render(self._cfg)[0])
 
     def apply(self, system_cfg):
         """Push what the switch's running config lacks of the controller's config. Returns what _send returns,
@@ -839,7 +894,14 @@ class CiscoBackend(Backend):
                 "applying back on")
 
     def command(self, reply):
-        self.cmd.command(reply)
+        # Client blocking is the backend's own; the other commands are cisco_cmd's (same hooks, backend.dispatch).
+        dispatch(self if reply.get("cmd") in ("block-sta", "unblock-sta") else self.cmd, reply)
+
+    def block_client(self, mac, on):
+        # The only timely signal for a Block or Unblock when no config is due; the next setparam's blocked_sta then
+        # says the same.
+        if self.blocklist.block(mac, on):
+            self._blocked_changed()
 
     def reboot(self, reply):
         return self.cmd.reboot(reply)
