@@ -35,6 +35,9 @@ import cisco_stp
 import cisco_portpolicy as policy
 import cisco_lagmirror as lagmirror
 import cisco_site
+import cisco_l3
+import cisco_acl
+import cisco_objects
 import cisco_telemetry
 import cisco_cmd
 import pin
@@ -87,6 +90,8 @@ def parse_cfg(text):
         if m:
             ports.setdefault(int(m.group(2)), {}).setdefault("vlan_modes", {})[int(m.group(1))] = v
     return {"vlans": vlans, "ports": ports, "site": cisco_site.parse(kv, vlans),
+            "l3": cisco_l3.parse(kv), "acl": cisco_acl.parse(kv),
+            "qos": sorted({m.group(1) for m in map(re.compile(r"switch\.qos\.(\d+)\.mode").fullmatch, kv) if m}),
             "stp_status": kv.get("switch.stp.status"), "stp_version": kv.get("switch.stp.version"),
             "stp_priority": kv.get("switch.stp.priority"), "hostname": kv.get("resolv.host.1.name")}
 
@@ -158,9 +163,15 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None):
         g.append(f"qos queue-softmax-multiplier {softmax}")
     elif softmax == 0:   # IOS refuses the bare "no" form (Incomplete command); 100 is its default and not shown
         g.append("qos queue-softmax-multiplier 100")
-    for d in sorted(cfg["vlans"].values(), key=lambda d: int(d["id"])):
-        if int(d["id"]) != 1:
-            g += [f"vlan {d['id']}"]
+    svis, l3_blocks, l3_vlans, l3_notes = cisco_l3.render(cfg["l3"], description)
+    notes += l3_notes
+    for vid in sorted({int(d["id"]) for d in cfg["vlans"].values()} | l3_vlans):
+        if vid != 1:
+            g += [f"vlan {vid}"]   # a routed network's VLAN, even if no port carries it
+    acl_block, acl_notes = cisco_acl.render(cfg["acl"])
+    notes += acl_notes
+    if cfg["qos"]:
+        notes.append(f"QoS profiles {', '.join(cfg['qos'])} not translated (docs/cisco.md, \"QoS\")")
     g += policy.global_lines(cfg)
     ifnames = dict(enumerate(port_names, start=1))
     ifnames.update({-lag: lagmirror.channel_block(lag) for lag in masters})
@@ -201,7 +212,7 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None):
             else:
                 lines += ["speed auto", "duplex auto"]
         pl, pn = policy.port_lines(p, idx, native, tagged)
-        lines += pl
+        lines += pl + cisco_acl.port_lines(acl_block)
         notes += pn
         if lag:
             lines.append(f"channel-group {lag} mode active")   # last: the channel must already exist and match
@@ -213,7 +224,10 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None):
         native, tagged = port_vlans(cfg, master)
         block = lagmirror.channel_block(lag)
         out[block] = (vlan_lines(native, tagged) + cisco_stp.port_lines(cfg["ports"].get(master, {}), bool(tagged))
-                      if native is not None else []) + site_if.get(block, [])
+                      if native is not None else []) + site_if.get(block, []) + cisco_acl.port_lines(acl_block)
+    out.update(svis)
+    out.update(l3_blocks)
+    out["acl"] = acl_block
     out["late"] = late   # DHCP snooping starts only once its trusted port is set
     out["monitor"] = [l for session in sorted(span) for l in span[session]]
     return out, notes
@@ -226,11 +240,20 @@ def commands(desired, applied):
       * global lines, then "@" blocks (sent whole: the MST region is a sub-mode);
       * a changed SPAN session is removed before it is rebuilt (a second `source` line adds, not replaces);
       * a port-channel is built before its members join, and members leave before the channel goes;
+      * access lists are written before an interface names them and removed after; routes, DHCP pools and
+        `ip routing` follow the SVIs, and a removed SVI goes after its routes (cisco_objects.py);
       * "late" global lines follow the interfaces (DHCP snooping needs its trusted port first); they are sent
         whole when any of them changes, as `ip dhcp snooping vlan` adds to a list and needs its clearing line."""
     cmds = []
+    obj = {key: cisco_objects.changes(desired.get(key, []), applied.get(key, [])) for key in cisco_objects.KEYS}
+    early = obj["acl"][0] + obj["isolation"][0]
+    removals = obj["routing"][1] + obj["dhcp-pools"][1]
+    objects_late = (obj["routing"][0] + obj["dhcp-pools"][0] + [l for l in removals if l != "no ip routing"]
+                    + cisco_l3.removed_svis(desired, applied) + [l for l in removals if l == "no ip routing"]
+                    + obj["acl"][1] + obj["isolation"][1])
     for ifname, lines in desired.items():
-        gone = policy.undo(applied.get(ifname), lines, drift.canonical) if drift.is_interface(ifname) else []
+        gone = (policy.undo(applied.get(ifname), lines, drift.canonical) + cisco_l3.undo(applied.get(ifname), lines)
+                if drift.is_interface(ifname) else [])
         if gone:
             cmds += [f"interface {ifname}"] + [f" {l}" for l in gone] + [" exit"]
     old_vlans = {l for l in applied.get("global", []) if l.startswith("vlan ")}
@@ -243,13 +266,14 @@ def commands(desired, applied):
         if key.startswith("@") and lines != applied.get(key):
             cmds += lines
     span_off, span_on = lagmirror.span_changes(desired.get("monitor"), applied.get("monitor"))
-    cmds += span_off
+    cmds += span_off + early
     blocks = [b for b in desired if drift.is_interface(b)]
     for ifname in sorted(blocks, key=lambda b: not lagmirror.is_channel(b)):
         lines = desired[ifname]
         if lines != applied.get(ifname):
             lines = lagmirror.leaving_lines(applied.get(ifname), lines)
             cmds += [f"interface {ifname}"] + [f" {l}" for l in lines] + [" exit"]
+    cmds += objects_late
     cmds += lagmirror.removed_channels(desired, applied)
     if desired.get("late", []) != applied.get("late", []):
         cmds += desired.get("late", [])
@@ -314,10 +338,11 @@ def mbps(speed_bps):
 class CiscoBackend:
     # What the translator honours (capabilities.py); each is in docs/cisco.md with its IOS form. Partly: storm
     # control (unknown unicast is logged, not sent) and port security (an empty MAC list leaves the port open).
+    # Not claimed: MAC ACL rules (a 3850 matches them against non-IP frames only) and QoS profiles (docs/cisco.md).
     features = frozenset({
         "device-ssh", "stp", "stp-bpdu-guard", "stp-auto-edge", "storm-control", "storm-control-percent",
         "isolation", "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "vlan-access",
-        "vlan-tagging", "overheating"})
+        "vlan-tagging", "overheating", "l3-routing", "acl-ip"})
 
     def __init__(self, state_dir, mac=None):
         self.host = os.environ["CISCO_HOST"]
@@ -331,8 +356,10 @@ class CiscoBackend:
                      "snooping stays off", self.uplink, len(self.ports))
             self.uplink = None
         # A channel takes at least two ports; one SPAN session is all the agent was proven with.
+        # Layer 3 as a USW Pro Aggregation claims it (64 routed networks, 256 routes): far inside a 3850's limits.
         self.limits = {"max_aggregate_sessions": min(len(self.ports) // 2, lagmirror.MAX_CHANNEL),
-                       "max_mirror_sessions": 1, "max_vlan_count": 1000}
+                       "max_mirror_sessions": 1, "max_vlan_count": 1000, "max_l3_intf": 64,
+                       "max_static_routes": 256, "max_custom_ip_acls": cisco_acl.MAX_RULES}
         self.save = os.environ.get("CISCO_SAVE", "0") == "1"
         self.ssh_timeout = 15   # seconds to wait for any answer from the switch's CLI
         self.boot = drift.BootWatch(state_dir)

@@ -78,7 +78,7 @@ class CapabilitiesTest(unittest.TestCase):
         everything = caps.inform_fields(set(caps.FEATURES))
         self.assertFalse(everything["fw_caps"] & (caps.FW_UTERM | caps.FW_FWUPDATE | caps.FW_HTTPS_UPGRADE))
         self.assertFalse(everything["switch_caps"]["feature_caps"] & (
-            caps.SW_DOT1X | caps.SW_L3_ROUTING | caps.SW_KEEPALIVE_LOOP_PROTECTION | caps.SW_LLDP_MED))
+            caps.SW_DOT1X | caps.SW_KEEPALIVE_LOOP_PROTECTION | caps.SW_LLDP_MED))
         self.assertEqual(everything["hw_caps"], 0)
 
     def test_catalyst_claims(self):
@@ -86,19 +86,25 @@ class CapabilitiesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env):
             b = cisco.CiscoBackend(d)
         f = fakeswitch.caps_fields(b)
-        # What the lab controller stored for a scratch agent on the 12XS (docs/protocol.md, "Capabilities").
+        # What the lab controller stored for a scratch agent on the 12XS (docs/protocol.md, "Capabilities"), plus
+        # L3 routing (feature_caps 1, max_l3_intf, max_static_routes) and IPv4 ACL rules (max_custom_ip_acls), as
+        # stored for a scratch simulated switch claiming them; no max_custom_mac_acls: MAC rules are not honoured.
         self.assertEqual(f["fw_caps"], 1025)
         self.assertEqual(f["sys_error_caps"], 2)
-        self.assertEqual(f["switch_caps"], {"feature_caps": 533452, "feature_caps2": 0, "stp_caps": 3,
+        self.assertEqual(f["switch_caps"], {"feature_caps": 533453, "feature_caps2": 0, "stp_caps": 3,
                                             "storm_control_caps": 1, "vlan_caps": 6, "igmp_snoop_caps": 0,
                                             "max_aggregate_sessions": 6, "max_mirror_sessions": 1,
-                                            "max_vlan_count": 1000})
+                                            "max_vlan_count": 1000, "max_l3_intf": 64, "max_static_routes": 256,
+                                            "max_custom_ip_acls": 64})
         self.assertNotIn("udapi_version", f)
 
     def test_simulated_switch_claims_what_the_catalyst_does_without_sensors(self):
         sim = fakeswitch.caps_fields(fakeswitch.Ports())
-        self.assertEqual(sim["switch_caps"]["feature_caps"], 533452)
+        self.assertEqual(sim["switch_caps"]["feature_caps"], 533453)
         self.assertEqual(sim["sys_error_caps"], 0)
+        self.assertEqual((sim["switch_caps"]["max_custom_ip_acls"], sim["switch_caps"]["max_l3_intf"]), (64, 64))
+        self.assertNotIn("max_custom_mac_acls", sim["switch_caps"])
+        self.assertNotIn("max_qos_profiles", sim["switch_caps"])
         self.assertEqual(caps.names("stp_caps", sim["switch_caps"]["stp_caps"]), ["stp-auto-edge", "stp-bpdu-guard"])
 
 

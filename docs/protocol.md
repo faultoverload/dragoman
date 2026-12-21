@@ -311,8 +311,10 @@ terminal (`fw_caps` UTERM). The simulated backend has no console.
 
 The inform's `fw_caps`, `hw_caps`, `fw2_caps`, `fw3_caps`, `sys_error_caps` and `switch_caps` (`feature_caps`,
 `feature_caps2`, `stp_caps`, `storm_control_caps`, `vlan_caps`, `igmp_snoop_caps` and the limits
-`max_aggregate_sessions`, `max_mirror_sessions`, `max_vlan_count`) are computed by `agent/capabilities.py` from the
-backend's `features`: only what it honours. Bit names are unifi-emu's (NOTICE). Before this the agent sent the
+`max_aggregate_sessions`, `max_mirror_sessions`, `max_vlan_count`, `max_l3_intf`, `max_static_routes`,
+`max_custom_ip_acls`, `max_custom_mac_acls`, `max_qos_profiles`, `max_class_maps`) are computed by
+`agent/capabilities.py` from the backend's `features`: only what it honours, a limit only with its feature
+(`capabilities.LIMITS`). Bit names are unifi-emu's (NOTICE). Before this the agent sent the
 values of a real USW-Pro-24-PoE (`feature_caps` 79211519, `fw_caps` 2806578725, `hw_caps` 24, ...), which claim a
 touch screen, a redundant power port, 802.1X, LLDP-MED, loop protection, SNMP, firmware updates, remote syslog and
 the debug terminal.
@@ -336,14 +338,82 @@ Checked on the lab controller (Network 10.6.109) with scratch agents (a simulate
 - A firmware update is still offered (`upgradable: true`) without `fw_caps` FWUPDATE.
 
 The Catalyst backend claims `fw_caps` 1025 (SSH with SHA-512 passwords: the site's device login, `devauth.py`),
-`feature_caps` 533452 (STP, storm control, isolation, port security, LACP, jumbo frames, DHCP snooping, IGMP
-snooping), `stp_caps` 3 (BPDU guard, auto edge), `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 (its
-`overheating` comes from the switch's sensors), one mirror session and channels up to half its mapped ports.
-Partly honoured, noted in `docs/cisco.md`: unknown-unicast storm control is logged, and port security with no MAC
-leaves the port open. Not claimed and not honoured: L3 routing, 802.1X, LLDP-MED, egress rate limits, loop
-protection, FEC, advanced IGMP snooping, per-port STP cost, SNMP, syslog, the touch screen and power port. The
-simulated switch claims the Catalyst's set without `overheating` (its temperature is made up), or `FAKE_FEATURES`
-(a comma list of `capabilities.FEATURES` names).
+`feature_caps` 533453 (L3 routing, STP, storm control, isolation, port security, LACP, jumbo frames, DHCP snooping,
+IGMP snooping), `stp_caps` 3 (BPDU guard, auto edge), `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2
+(its `overheating` comes from the switch's sensors), one mirror session, channels up to half its mapped ports, 64
+routed networks and 256 routes (`max_l3_intf`, `max_static_routes`, what a USW Pro Aggregation claims) and 64 IPv4
+ACL rules (`max_custom_ip_acls`). Partly honoured, noted in `docs/cisco.md`: unknown-unicast storm control is
+logged, and port security with no MAC leaves the port open. Not claimed and not honoured: MAC ACL rules, QoS
+profiles, OSPF, BGP, routed ports, VRRP, 802.1X, LLDP-MED, egress rate limits, loop protection, FEC, advanced IGMP
+snooping, per-port STP cost, SNMP, syslog, the touch screen and power port. The simulated switch claims the
+Catalyst's set without `overheating` (its temperature is made up), or `FAKE_FEATURES` (a comma list of
+`capabilities.FEATURES` names; `acl-mac` and `qos-profile` exist for captures like the ones below).
+
+## Layer 3, ACL rules and QoS
+
+Captured on the lab controller (Network 10.6.109) with a scratch simulated switch posing as a USW Pro Max 24 PoE,
+adopted over inform, that claimed `feature_caps` L3_ROUTING (1) with `max_l3_intf` 64 and `max_static_routes` 256,
+`max_custom_ip_acls` and `max_custom_mac_acls` 64, and PROAV_QOS (8388608) with `max_qos_profiles` 8 and
+`max_class_maps` 64. Every setting was made through the controller's API with the bodies below and removed again;
+the pushes are `tests/fixtures/system_cfg_l3_*.txt` (switch lines only, the transit's subnet rewritten).
+
+**Claims.** With L3 routing claimed, every push carries `switch.routing_enabled=false` and a `# switch ACL` header
+even while nothing is routed or ruled. The controller stores only the switch_caps keys it knows:
+`max_qos_polies_per_profile` and `max_custom_qos_polies` (names in its code) were dropped, and a QoS profile was
+refused (`api.err.MaxQosPoliciesExceeded`, `max_qos_polies: 0`) until the device claimed `max_class_maps`.
+
+**Inter-VLAN routing on the switch** (`rest/networkconf`: a `corporate` network with `gateway_type: switch`,
+`gateway_device: <mac>`, `vlan`, `ip_subnet`). The controller then made a network of its own, "Inter-VLAN routing"
+(VLAN 4040, `10.255.253.1/24`, routed by the gateway), and pushed:
+
+    switch.routing_enabled=true
+    switch.routing_interface.1.{id=1,name=Inter-VLAN routing,vlan=4040,opmode=manual,ip=<.2>,mask,default_route=<.1>}
+    switch.routing_interface.2.{id=2,name=<network>,type=vlan,opmode=manual,ip=<gateway>,mask,default_route,purpose=corporate,vlan}
+    switch.routing_interface.1.route.1.{prefix=0.0.0.0,mask=0.0.0.0,gateway=<.1>}      (the switch's default route)
+    switch.routing_interface.guest_network=false
+    switch.netconf.public.N.{id,ip,mask}
+
+and both VLANs in `switch.vlan.*` with the default membership (`tagged`: every port of the default profile carries
+them). The transit has no `type`. `switch.netconf.public.*` (the routed network's address, and a mask alone) is not
+used by the agent. The network's DHCP settings: `dhcpd_enabled` with `dhcpd_start`/`dhcpd_stop`/`dhcpd_leasetime`/
+`dhcpd_dns_1` gives `opmode=dhcp_server`, `dhcp_server.{ipstart,ipend,gateway,leasetime,dns.1}` and
+`switch.dhcp_server=true`; `dhcp_relay_enabled` with `dhcp_relay_servers` gives `opmode=dhcp_relay`,
+`dhcp_relay.K.{id,ip}` and `switch.dhcp_relay=true`; `purpose: guest` (Isolate Network) gives `purpose=guest` and
+`guest_network=true`. Deleting the network removed the transit too and left `switch.routing_enabled=false` alone.
+
+**Switch static routes** (`rest/routing`: `type: static-route`, `gateway_type: switch`, `gateway_device: <mac>`,
+`static-route_type` `nexthop-route` / `blackhole` / `interface-route`, `static-route_network`,
+`static-route_nexthop` or `static-route_interface: <networkconf id>`) arrive filed under the routed network:
+`switch.routing_interface.2.route.K.{id,name,prefix,mask}` plus `gateway=<ip>`, or `gateway=Null0` and
+`interface=0`, or `interface=<routing_interface id>` alone. `static-route_distance` is not pushed.
+
+**ACL rules** (v2 `acl-rules`: `type` `IPV4` or `MAC`, `action` `ALLOW` / `BLOCK`, `specific_enforcers: [<mac>]`,
+`ip_acl_protocol` `ALL` / `TCP` / `UDP` / `TCP_AND_UDP`, `traffic_source` / `traffic_destination` as `{type:
+IP_OR_SUBNET, ips_or_subnets, ports}` or `{type: NETWORK, network_ids, ports}` (empty lists = any), a MAC rule
+`mac_acl_network_id` and `{type: CLIENT_MAC, specific_mac_addresses, mac_mask}`; removal `acl-rules/batch-delete`
+with the ids) arrive as disunified recorded them (NOTICE), MAC groups then IPv4 groups, each numbered from 1:
+
+    switch.acl.ip.N.{name=<rule>-<k>,action=permit|deny,type=ip|tcp|udp,src.ip,dst.ip}   any, or a CIDR
+    switch.acl.ip.N.{src,dst}.port=<n> or .port_range=1-65535 (a tcp/udp side without a port)
+    switch.acl.mac.N.{name,action,vlan=<VLAN id>,src.mac,src.mask,dst.mac=any,dst.mask=00:00:00:00:00:00}
+
+A rule expands to one group per protocol, address and port: TCP/UDP with two sources and two destination ports was
+eight groups. A network side is the network's gateway address with its prefix length (`198.18.13.1/24`), a single
+address a /32. The Default network's VLAN is `vlan=1`. `ICMP` is not a protocol the API takes.
+
+**QoS profiles** (port override `qos_profile: {qos_profile_mode, qos_policies: [{qos_matching: {dscp_code |
+cos_code | ip_precedence_code, protocol, src_port, dst_port}, qos_marking: {dscp_code | cos_code |
+ip_precedence_code, queue}}]}`; every policy needs a queue, `api.err.MissingQoSQueueDefinition` otherwise; modes
+`custom`, `unifi_play`, `aes67_audio`, `crestron_audio_video`, `dante_audio`, `ndi_aes67_audio`, ...):
+
+    switch.qos.status=true
+    switch.qos.<id>.{id,mode}                     custom profiles from 65 up, presets below (dante_audio = 1)
+    switch.qos.<id>.policy.K.match.{dscp|cos|precedence,protocol=<IP protocol number>,srcl4port,dstl4port}
+    switch.qos.<id>.policy.K.mark.{dscp|cos|precedence,queue}
+    switch.port.N.qos=<id>                        ports with the same profile share one id
+
+The `dante_audio` preset is twelve policies that only choose a queue (DSCP 56 to queue 7, 46 to 6, UDP 5353 and
+8700-8708 to 4).
 
 ## Port alerts
 

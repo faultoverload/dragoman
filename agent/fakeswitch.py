@@ -53,7 +53,8 @@ CLIENTS = int(os.environ.get("FAKE_CLIENTS", "0"))   # made-up clients (02:00:00
 # controller sends the lab the same settings it sends a Catalyst. It configures nothing either way.
 SIM_FEATURES = [f for f in os.environ.get("FAKE_FEATURES", ",".join(
     ("device-ssh", "stp", "stp-bpdu-guard", "stp-auto-edge", "storm-control", "storm-control-percent", "isolation",
-     "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "vlan-access", "vlan-tagging"))).split(",") if f]
+     "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "vlan-access", "vlan-tagging",
+     "l3-routing", "acl-ip"))).split(",") if f]
 FLAGS = inform.ENCRYPTED | inform.GCM | inform.ZLIB
 # A run of empty-body HTTP 400s on the adopted key means the controller forgot the device (lifecycle.py).
 FORGET_ON_REJECT = os.environ.get("FAKE_FORGET_ON_REJECT", "1") == "1"
@@ -105,7 +106,11 @@ class Ports:
     and command(reply); cisco.CiscoBackend is the real-hardware one (FAKE_BACKEND=cisco)."""
 
     features = frozenset(SIM_FEATURES)
-    limits = {"max_aggregate_sessions": NUM_PORTS // 2, "max_mirror_sessions": 1, "max_vlan_count": 1000}
+    # Counts are sent only for claimed features (capabilities.LIMITS); the layer 3 and ACL ones are a USW Pro
+    # Aggregation's for L3 and the Catalyst backend's for ACL rules.
+    limits = {"max_aggregate_sessions": NUM_PORTS // 2, "max_mirror_sessions": 1, "max_vlan_count": 1000,
+              "max_l3_intf": 64, "max_static_routes": 256, "max_custom_ip_acls": 64, "max_custom_mac_acls": 64,
+              "max_qos_profiles": 8, "max_class_maps": 64}
 
     def system(self):
         return {}
