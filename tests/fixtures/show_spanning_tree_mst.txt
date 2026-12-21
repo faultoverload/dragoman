@@ -1,0 +1,20 @@
+
+MST0
+  Spanning tree enabled protocol mstp
+  Root ID    Priority    4096
+             Address     0200.0000.0a01
+             Cost        2000
+             Port        3 (TenGigabitEthernet2/0/3)
+             Hello Time   2 sec  Max Age 20 sec  Forward Delay 15 sec
+
+  Bridge ID  Priority    32768  (priority 32768 sys-id-ext 0)
+             Address     0200.0000.0c01
+             Hello Time   2 sec  Max Age 20 sec  Forward Delay 15 sec
+
+Interface           Role Sts Cost      Prio.Nbr Type
+------------------- ---- --- --------- -------- --------------------------------
+Te2/0/3             Root FWD 2000      128.3    P2p Bound(RSTP) 
+Te2/0/5             Desg FWD 2000      128.5    P2p Edge 
+Te2/0/6             Desg LRN 2000      128.6    P2p 
+
+lab-sw#

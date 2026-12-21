@@ -23,6 +23,8 @@ import urllib.request
 
 import asyncssh
 
+import cisco_stp
+
 log = logging.getLogger("fakeswitch.cisco")
 
 GE_CAPS, SFP_CAPS = 1048623, 1048928   # what a real US24PRO reports for a gigabit and an SFP+ port
@@ -82,19 +84,17 @@ def port_vlans(cfg, idx):
     return native, sorted(set(tagged) - {native})
 
 
-def render(cfg, port_names):
-    """Desired IOS config: {"global": [lines], "<interface>": [lines]} for every mapped port."""
+def render(cfg, port_names, stp_mode="rapid-pvst"):
+    """Desired IOS config: {"global": [lines], "@stp": [lines], "<interface>": [lines]} for every mapped port.
+    Keys starting with "@" are global blocks sent whole when they change (commands())."""
     out, notes = {}, []
     g = ["lldp run"]   # UniFi draws its topology from LLDP; IOS-XE has it off by default
     for d in sorted(cfg["vlans"].values(), key=lambda d: int(d["id"])):
         if int(d["id"]) != 1:
             g += [f"vlan {d['id']}"]
-    if cfg["stp_status"] == "enabled":
-        if cfg["stp_version"] in ("rstp", "stp"):
-            g.append("spanning-tree mode rapid-pvst")
-        if cfg["stp_priority"]:
-            g.append(f"spanning-tree vlan 1-4094 priority {int(cfg['stp_priority'])}")
     out["global"] = g
+    guarded = any(cisco_stp.bpdu_guard(cfg["ports"].get(i, {})) for i in range(1, len(port_names) + 1))
+    out["@stp"] = cisco_stp.global_block(cfg, stp_mode, guarded, notes)
     for idx, ifname in enumerate(port_names, start=1):
         p = cfg["ports"].get(idx, {})
         lines = []
@@ -114,6 +114,7 @@ def render(cfg, port_names):
             lines += ["switchport mode trunk", "switchport nonegotiate", "no switchport access vlan",
                       f"switchport trunk native vlan {native}",
                       f"switchport trunk allowed vlan {allowed}"]
+        lines += cisco_stp.port_lines(p, None if native is None else bool(tagged))
         if ifname.startswith("GigabitEthernet"):
             if p.get("autoneg") == "disabled" and p.get("speed"):
                 if p["speed"] in ("10", "100", "1000"):
@@ -140,7 +141,10 @@ def commands(desired, applied):
         cmds += [l for l in desired["global"] if l not in applied.get("global", [])]
         cmds += [f"no {l}" for l in sorted(old_vlans - new_vlans)]
     for ifname, lines in desired.items():
-        if ifname != "global" and lines != applied.get(ifname):
+        if ifname.startswith("@"):
+            if lines != applied.get(ifname):
+                cmds += lines
+        elif ifname != "global" and lines != applied.get(ifname):
             cmds += [f"interface {ifname}"] + [f" {l}" for l in lines] + [" exit"]
     return cmds
 
@@ -170,12 +174,14 @@ class CiscoBackend:
         self.password = os.environ["CISCO_PW"]
         self.ports = expand_ports(os.environ["CISCO_PORTS"])
         self.apply_enabled = os.environ.get("CISCO_APPLY", "0") == "1"
+        self.stp_mode = cisco_stp.valid_mode(cisco_stp.MODE)
+        self._stp, self._stp_t = {}, 0
         self.rc = Restconf(self.host, self.user, self.password)
         self.applied_file = os.path.join(state_dir, "cisco-applied.json")
         self._sys, self._sys_t, self._lldp = {}, 0, []
         self._rows = None
-        log.info("cisco backend: %s, %d ports mapped, apply %s", self.host, len(self.ports),
-                 "ON" if self.apply_enabled else "off (dry run)")
+        log.info("cisco backend: %s, %d ports mapped, apply %s, spanning tree %s", self.host, len(self.ports),
+                 "ON" if self.apply_enabled else "off (dry run)", self.stp_mode)
 
     # --- read side -------------------------------------------------------------------------------------
     def tick(self):
@@ -189,6 +195,8 @@ class CiscoBackend:
             log.info("restconf read failed (%s); reporting the last port table", exc)
             return self._rows or []
         macs = self._macs()
+        stp = self._stp_ports()
+        applied = self._applied()   # the oper model has no edge leaf: fall back to the portfast we configured
         rows = []
         for idx, name in enumerate(self.ports, start=1):
             i = ifs.get(name, {})
@@ -209,9 +217,9 @@ class CiscoBackend:
                 "rx_multicast": int(s.get("in-multicast-pkts", 0)), "tx_multicast": int(s.get("out-multicast-pkts", 0)),
                 "rx_dropped": int(s.get("in-discards", 0)), "tx_dropped": int(s.get("out-discards", 0)),
                 "rx_errors": int(s.get("in-errors", 0)), "tx_errors": int(s.get("out-errors", 0)),
-                "satisfaction": 100 if up else 0, "satisfaction_reason": 0, "stp_edge_port": False,
-                "stp_pathcost": (2000 if sfp else 20000) if up else 0,
-                "stp_role": "designated" if up else "disabled", "stp_state": "forwarding" if up else "disabled",
+                "satisfaction": 100 if up else 0, "satisfaction_reason": 0,
+                **cisco_stp.port_fields(stp.get(name), up, any(l.startswith("spanning-tree portfast")
+                                                                for l in applied.get(name, []))),
                 "stp_state_change_count": [{"change_count": 0, "mst": 0}],
                 "mac_table": mt, "mac_table_count": len(mt), "port_poe": False, "poe_caps": 0,
                 **({"sfp_found": up} if sfp else {}),
@@ -226,6 +234,23 @@ class CiscoBackend:
             up["is_uplink"] = True
         self._rows = rows
         return rows
+
+    def _stp_ports(self):
+        """Per-port spanning-tree state, read once a minute: the oper model if the switch fills it in, else
+        `show spanning-tree` over SSH. A failed read keeps the last one."""
+        if time.time() - self._stp_t < 60:
+            return self._stp
+        self._stp_t = time.time()
+        try:
+            self._stp = cisco_stp.parse_oper(self.rc.get("Cisco-IOS-XE-spanning-tree-oper:stp-details"))
+        except (OSError, ValueError):   # 404, or 204 with no body: the model is empty on this platform
+            self._stp = {}
+        if not self._stp:
+            try:
+                self._stp = cisco_stp.parse_show(asyncio.run(self._session(["show spanning-tree"])))
+            except Exception as exc:
+                log.info("spanning tree read failed (%s); keeping the last reading", exc)
+        return self._stp
 
     def _macs(self):
         """Dynamic MAC entries per interface from the switch's MAC table (best effort)."""
@@ -307,7 +332,7 @@ class CiscoBackend:
             return {}
 
     def apply(self, system_cfg):
-        desired, notes = render(parse_cfg(system_cfg), self.ports)
+        desired, notes = render(parse_cfg(system_cfg), self.ports, self.stp_mode)
         for n in notes:
             log.info("translator: %s", n)
         cmds = commands(desired, self._applied())
@@ -320,7 +345,7 @@ class CiscoBackend:
         if not self.apply_enabled:
             return
         out = asyncio.run(self._push(cmds))
-        errors = [l for l in out.splitlines() if l.lstrip().startswith("%")]
+        errors = [l for l in out.splitlines() if cisco_stp.is_error(l)]
         for e in errors:
             log.info("IOS: %s", e.strip())
         if errors:
@@ -331,10 +356,14 @@ class CiscoBackend:
         log.info("translator: applied to %s (running config only)", self.host)
 
     async def _push(self, cmds):
+        return await self._session(["configure terminal"] + cmds + ["end"])
+
+    async def _session(self, script):
+        """Run lines in one interactive SSH session (IOS-XE pages and prompts like a terminal); return the output."""
         async with asyncssh.connect(self.host, username=self.user, password=self.password, known_hosts=None,
                                     client_keys=None) as conn:
             proc = await conn.create_process(term_type="vt100", term_size=(200, 50))
-            script = ["terminal length 0", "configure terminal"] + cmds + ["end"]
+            script = ["terminal length 0"] + script
             out = ""
             for line in script:
                 proc.stdin.write(line + "\n")

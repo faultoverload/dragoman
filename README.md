@@ -54,6 +54,7 @@ settings are environment variables:
 | `CISCO_PORTS` | port map, UniFi port 1 first, e.g. `Gi1/0/1-24,Te1/1/3-4` |
 | `CISCO_UPLINK` | UniFi port number of the uplink (optional; default: the up port with the most learned MACs) |
 | `CISCO_APPLY` | `1` applies translated config, `0` only logs the commands it would send |
+| `CISCO_STP_MODE` | `rapid-pvst` (default) or `mst`: MST runs one tree with UniFi's RSTP switches (`docs/cisco.md`) |
 
 The container needs `net.ipv4.ip_unprivileged_port_start=0` (its SSH server listens on 22 as a normal user).
 
