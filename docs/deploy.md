@@ -1,0 +1,187 @@
+# Deploying the agent
+
+One container per switch. Each container is one UniFi device to the controller: its own `FAKE_MAC`, its own state
+volume, its own address for the adoption SSH login. The image is built from `agent/`; CI publishes it to the
+repository's GitHub container registry for every `v*` tag (`.github/workflows/ci.yml`).
+
+    docker build -t unifi-switch-bridge agent/
+
+`examples/compose.yaml` runs two Catalysts for a controller elsewhere on the network: `switch-a.env` and
+`switch-b.env` hold each one's settings, `secrets/` its login (`secrets/switch-a.env.example` shows the form). Copy
+the folder, fill in the files, `docker compose up -d`, check the log for the commands the agent would send (it starts
+with `CISCO_APPLY=0`), then adopt each device in the controller.
+
+## The image
+
+| | |
+|---|---|
+| Base | `python:3.13-slim` (Debian trixie), pinned by digest; Python packages pinned with hashes (`agent/requirements.txt`), wheels only, pip removed |
+| User | uid/gid 1000, never root |
+| Filesystem | everything the agent writes is under `STATE_DIR` (default `/state`): the root filesystem can be read-only (`read_only: true`) and the container needs no capabilities (`cap_drop: [ALL]`) |
+| Platforms | `linux/amd64`, `linux/arm64` |
+| Labels | `org.opencontainers.image.version`, `.revision` and `.source`, from the build arguments `VERSION`, `REVISION` and `SOURCE` (CI sets them from the tag, the commit and the repository) |
+| Stop | the agent exits at once on SIGTERM (0.3 s in a test), so `docker stop` does not wait out its timeout; only in the first moments after a start, before Python has set that up, is it killed after the timeout |
+
+## State
+
+`STATE_DIR` holds the device's adoption (its authkey: whoever reads it can talk to the controller as the device), the
+controller's config texts, the message log, the switch's pinned certificate and host key, the SSH server's host keys
+and the heartbeat. Mount a volume there that uid 1000 can write. A named volume gets that from the image; a bind
+mount needs it set once:
+
+    install -d -o 1000 -g 1000 -m 0700 /srv/unifi-switch-bridge/switch-a
+
+The volume is the device: keep it across upgrades. A new, empty one is a factory-reset device that the controller
+must adopt again (and a new `FAKE_MAC` is a new device even with the old volume).
+
+## Networking
+
+Two connections matter:
+
+| | Direction | What |
+|---|---|---|
+| Informs | agent → controller, TCP 8080 | `INFORM_URL`. Every few seconds, for as long as the agent runs |
+| Adoption SSH | controller → agent, TCP 22 | on Adopt, the controller may log in to the address the device reports and run `set-adopt`. The same login takes the site's device credentials afterwards (`docs/protocol.md`, "Device SSH") |
+
+The address the device reports is `FAKE_IP` when set, otherwise the container's own source address toward the
+controller. When the controller sees informs come from the address the device reports, it adopts over SSH to that
+address, port 22; when they come from another address (NAT), it skips SSH and adopts over inform (`docs/protocol.md`,
+"Adoption"). Either works; three setups follow from it.
+
+**The controller in the same compose stack** (a self-hosted Network application). Put both on one Docker network and
+set `INFORM_URL=http://<controller service>:8080/inform`. The controller reaches the container's own address
+directly, so the agent must listen on 22 itself: set the sysctl below. Nothing is published.
+
+**A controller elsewhere, the container on a bridge network** (a UniFi OS console, or another host). Informs leave
+through the Docker host's NAT. Set `FAKE_IP` to an address of the Docker host that the controller can reach, and
+publish that address's port 22 to the agent's SSH port. Each switch needs its own port 22, and the host's own sshd
+usually holds 22 on its main address, so give the host one extra address per switch:
+
+```yaml
+    environment:
+      FAKE_IP: 192.0.2.21
+      FAKE_SSH_PORT: "2222"      # an unprivileged port inside the container: no sysctl needed
+    ports:
+      - "192.0.2.21:22:2222"
+```
+
+Since informs then come from the host's main address, the controller adopts over inform. The published port is still
+the device's SSH login.
+
+**A macvlan or ipvlan network.** The container gets its own address on the LAN, like a real switch: no `FAKE_IP`,
+nothing published, the agent listens on 22 with the sysctl.
+
+Wherever the agent listens on 22 itself, the container needs
+
+```yaml
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+```
+
+(a per-container setting). Avoid `network_mode: host`: the sysctl cannot be set per container there, and port 22 is
+the host's own.
+
+A real-hardware backend also needs a route to the switch's management address (`CISCO_HOST`: HTTPS for RESTCONF and
+SSH for the CLI) and, with `CONTROLLER_URL`, HTTPS to the controller's API.
+
+## Secrets
+
+Passwords and keys go in an env file of their own, mode 0600 and outside version control, named in `env_file:` next
+to the settings file. Never put them in `compose.yaml`, the image or a build argument.
+
+| Setting | What |
+|---|---|
+| `CISCO_PW` | the switch's login |
+| `CONTROLLER_API_KEY` or `CONTROLLER_PASS` | the controller's API key or admin password (only with `CONTROLLER_URL`) |
+
+Anyone who can run `docker inspect` on the host sees a container's environment, so access to the Docker socket is
+access to these. The agent never logs them, and the settings check never prints a secret's value, not even a wrong
+one.
+
+## Settings
+
+The agent checks every setting before it starts: a wrong value, a missing required one, a variable that looks like a
+setting but is not one (a typo such as CISCO_APLY), or a state directory it cannot write. Each problem is one line on stderr and
+the container exits with code 78 (`EX_CONFIG`), so `docker compose up` shows them and a restart policy does not hide
+a typo as a running container that ignores it:
+
+    settings: error: CISCO_APPLY='yes': must be 0 or 1
+    settings: error: CISCO_PORTS: required with FAKE_BACKEND=cisco
+    settings: 2 error(s); the agent did not start (docs/deploy.md, "Settings")
+
+A setting for the other backend only draws a warning. Flags are `0` or `1`, nothing else. A variable set to the empty
+string is an error, except where the agent reads empty as unset: the settings whose default is unset (`FAKE_IP=`),
+`CONTROLLER_SITE` and `FAKE_FEATURES` (empty: it claims nothing).
+
+This table is generated from `agent/settings.py` (`python3 tools/env-table.py`); `tests/test_settings.py` fails when
+the two differ or when the code reads a variable that is not in it.
+
+<!-- env-table:start -->
+| Variable | Default | Backend | Meaning |
+|---|---|---|---|
+| `INFORM_URL` | `http://controller:8080/inform` | all | The controller's inform URL, `http://<controller>:8080/inform`. |
+| `STATE_DIR` | `/state` | all | Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000). |
+| `FAKE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic) or `cisco` (a Catalyst, `docs/cisco.md`). |
+| `FAKE_MAC` | `02:4e:49:43:00:01` | all | The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's serial. A new MAC is a new device: the controller adopts it again. |
+| `FAKE_MODEL` | `US24PRO` | all | The UniFi model code it poses as (`docs/testing.md` has tested choices). |
+| `FAKE_MODEL_DISPLAY` | `USW-Pro-24-PoE` | all | The model's display name. |
+| `FAKE_SYSID` | `0` | all | The catalog's `systemIdHexadecimal` for the model, as a decimal number; `0` leaves it out. |
+| `FAKE_VERSION` | `8.0.8.17876` | all | The firmware version it reports. |
+| `FAKE_HOSTNAME` | `lab-sw01` | all | Initial device name, until the controller names it. |
+| `FAKE_IP` | unset | all | The address to report when the controller cannot reach the container's own (bridge networking); publish the adoption SSH port there (`docs/deploy.md`, "Networking"). |
+| `FAKE_SSH_PORT` | `22` | all | The port of the agent's SSH server, which a controller's SSH adoption reaches on port 22 of `FAKE_IP`. Below 1024 the container needs `net.ipv4.ip_unprivileged_port_start=0`. |
+| `FIRST_PUSH` | `hold` | cisco | `hold`: the controller's first config after an adoption is applied only once it matches the switch; `apply`: as it comes (`docs/seed.md`). |
+| `FAKE_FORGET_ON_REJECT` | `1` | all | `1`: a run of empty-body HTTP 400s on the adopted key (a Forget whose setdefault never arrived) puts the agent back on the default key, pending; `0` only logs a warning (`docs/protocol.md`, "Lifecycle"). |
+| `FAKE_CONSOLE` | `0` | all | `1` turns on the SSH console (the backend's CLI for a login with the site's device credentials). The controller's debug console does not use it (`docs/protocol.md`, "Device SSH"). |
+| `FAKE_ACCEPT_UPGRADE` | `0` | all | `1` makes a firmware upgrade look done: silent for `FAKE_UPGRADE_SILENCE` seconds, then the new version (`docs/protocol.md`). Nothing is installed. |
+| `FAKE_UPGRADE_SILENCE` | `90` | all | Seconds of silence for an accepted upgrade. |
+| `HEARTBEAT_MAX_AGE` | `300` | health check | The health check fails when the agent's loop has not written its heartbeat for this many seconds. |
+| `CONTROLLER_URL` | unset | cisco | Optional REST access to the controller, to write the switch's own port settings into its device record after an adoption (`docs/seed.md`): `https://<console>` or a self-hosted controller's `https://<host>:8443`. |
+| `CONTROLLER_API_KEY` | unset | cisco | A UniFi OS console's API key; or `CONTROLLER_USER` + `CONTROLLER_PASS`. Keep it in an env file. |
+| `CONTROLLER_USER` | unset | cisco | A self-hosted controller's local admin. |
+| `CONTROLLER_PASS` | unset | cisco | That admin's password. Keep it in an env file. |
+| `CONTROLLER_SITE` | `default` | cisco | The site's short name. |
+| `CONTROLLER_CA` | unset | cisco | A PEM file in the container to verify the controller's certificate with. |
+| `CONTROLLER_PIN` | unset | cisco | Instead of a CA: the SHA-256 fingerprint of the controller's certificate (a UniFi OS console's own self-signed one). |
+| `CONTROLLER_INSECURE` | `0` | cisco | `1` skips the certificate check (a self-signed lab controller). |
+| `FAKE_COPPER_PORTS` | `24` | sim | Copper ports, numbered first. |
+| `FAKE_SFP_PORTS` | `2` | sim | SFP+ cages after them; the last port is the uplink. |
+| `FAKE_COPPER_MEDIA` | `GE` | sim | Copper port media: `GE`, or `2P5GE` for 2.5G. |
+| `FAKE_COPPER_CAPS` | `1048623` | sim | Copper `speed_caps` bitmap (`1048687` for 2.5G, as a USW Flex 2.5G reports). |
+| `FAKE_COPPER_SPEED` | `1000` | sim | Copper link speed in Mbit/s. |
+| `FAKE_CLIENTS` | `0` | sim | This many made-up clients on its connected ports. |
+| `FAKE_FEATURES` | the Catalyst's | sim | What it claims to the controller, a comma list of `capabilities.FEATURES` names (default: what the Catalyst backend honours; empty claims nothing). |
+| `CISCO_HOST` | required | cisco | The Catalyst's management address. |
+| `CISCO_USER` | required | cisco | Its login (privilege 15). |
+| `CISCO_PW` | required | cisco | Its password. Keep it in an env file. |
+| `CISCO_PORTS` | required | cisco | Port map, UniFi port 1 first, e.g. `Gi1/0/1-24,Te1/1/3-4`. |
+| `CISCO_APPLY` | `0` | cisco | `1` applies the translated config; `0` only logs the commands it would send. |
+| `CISCO_SAVE` | `0` | cisco | `1` runs `write memory` after every push IOS took without an error; `0` changes the running config only. |
+| `CISCO_UPLINK` | unset | cisco | UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). DHCP snooping trusts only this port (or its port-channel) and stays off without it. Never power-cycled. |
+| `CISCO_STP_MODE` | `rapid-pvst` | cisco | `mst` runs one tree with UniFi's RSTP switches (`docs/cisco.md`). |
+| `CISCO_QOS_SOFTMAX` | unset | cisco | `100`-`1200` sets `qos queue-softmax-multiplier`, `default` resets it, unset leaves it alone; 1200 stops a 3850's microburst drops behind a 10G uplink (`docs/cisco.md`). |
+| `CISCO_VERIFY_MIN` | `10` | cisco | Minutes between drift checks of the running config; `0` turns them off. |
+| `CISCO_STALE_MAX` | `600` | cisco | Seconds of failed RESTCONF reads after which the last port table's byte rates read as idle, with a warning (`docs/cisco.md`, "Identity pinning"). |
+| `CISCO_REPIN` | `0` | cisco | `1` replaces the pinned TLS certificate and SSH host key with what the switch presents next, once per start (after replacing or resetting a switch); unset it afterwards. |
+| `CISCO_ALLOW_RELOAD` | `0` | cisco | `1` lets the controller's Restart reload the switch. |
+| `CISCO_POWERCYCLE_BOUNCE` | `0` | cisco | `1` turns a PoE power-cycle into a link bounce on a switch without PoE. |
+| `CISCO_POWERCYCLE_PAUSE` | `5` | cisco | Seconds the bounced port stays down. |
+<!-- env-table:end -->
+
+## Health
+
+The agent writes `STATE_DIR/heartbeat` once per inform cycle, whatever the controller answers. The image's
+`HEALTHCHECK` (`agent/healthcheck.py`, every 30 s after a 120 s start period) fails when the file is older than
+`HEARTBEAT_MAX_AGE` (300 s): the loop is stuck or never started. A controller that does not answer leaves the
+container healthy, because restarting the agent would not fix it; the check's output says how the last inform went:
+
+    $ docker inspect --format '{{(index .State.Health.Log 0).Output}}' switch-a
+    loop 4 s ago, last inform HTTP 200, last answered 4 s ago
+
+Docker only marks the container unhealthy; it does not restart it. Watch the health status (or the controller's
+device list) with whatever monitors the host.
+
+## Upgrading
+
+Pull or build the new image and recreate the container with the same volume and settings. Read the release's
+changes for new or renamed settings first: the agent refuses to start on a setting it does not know.

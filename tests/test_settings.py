@@ -1,0 +1,259 @@
+"""The settings check (agent/settings.py), the docs' settings table, the heartbeat and the image's health check."""
+
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+import tests.util  # noqa: F401  (puts agent/ on the path)
+import fakeswitch
+import healthcheck
+import settings
+
+AGENT = os.path.join(tests.util.ROOT, "agent")
+DOCS = os.path.join(tests.util.ROOT, "docs")
+# A variable name read from the environment: os.environ["X"], os.environ.get("X"), env.get("X"), env["X"].
+READ = re.compile(r"""\b(?:environ|env)(?:\.get\(|\[)\s*["']([A-Z][A-Z0-9_]+)["']""")
+CISCO = {"FAKE_BACKEND": "cisco", "CISCO_HOST": "192.0.2.10", "CISCO_USER": "admin", "CISCO_PW": "s3cret-value",
+         "CISCO_PORTS": "Gi1/0/1-24,Te1/1/3-4"}
+
+
+def read_names():
+    names = {}
+    for fn in sorted(os.listdir(AGENT)):
+        if fn.endswith(".py") and fn != "settings.py":
+            with open(os.path.join(AGENT, fn)) as fh:
+                for name in READ.findall(fh.read()):
+                    names.setdefault(name, fn)
+    return names
+
+
+class DocsMatchCode(unittest.TestCase):
+    def test_every_variable_the_code_reads_is_a_setting(self):
+        missing = {n: fn for n, fn in read_names().items() if n not in settings.BY_NAME}   # name: file
+        self.assertEqual(missing, {}, "add these to settings.SPEC, then run tools/env-table.py")
+
+    def test_every_setting_is_read_by_the_code(self):
+        self.assertEqual(sorted(set(settings.BY_NAME) - set(read_names())), [])
+
+    def test_names_are_unique_and_fit_the_prefixes(self):
+        self.assertEqual(len(settings.BY_NAME), len(settings.SPEC))
+        for s in settings.SPEC:
+            self.assertIn(s.scope, settings.SCOPES)
+            if not s.name.startswith(settings.PREFIXES):
+                self.assertIn(s.name, ("INFORM_URL", "STATE_DIR", "FIRST_PUSH"))
+
+    def test_deploy_doc_table_is_generated_from_spec(self):
+        with open(os.path.join(DOCS, "deploy.md")) as fh:
+            text = fh.read()
+        block = text.split("<!-- env-table:start -->\n", 1)[1].split("<!-- env-table:end -->", 1)[0]
+        self.assertEqual(block, settings.markdown_table(), "run python3 tools/env-table.py")
+
+    def test_docs_name_only_real_settings(self):
+        pattern = re.compile(r"`((?:FAKE|CISCO|CONTROLLER|HEARTBEAT)_[A-Z0-9_]+)")
+        paths = [os.path.join(DOCS, fn) for fn in os.listdir(DOCS) if fn.endswith(".md")]
+        paths.append(os.path.join(tests.util.ROOT, "README.md"))
+        for path in paths:
+            with open(path) as fh:
+                for name in pattern.findall(fh.read()):
+                    self.assertTrue(name in settings.BY_NAME, f"{os.path.basename(path)} names {name}")
+
+    def test_defaults_pass_their_own_checks(self):
+        for s in settings.SPEC:
+            if s.default and s.check and " " not in s.default:
+                s.check(s.default)
+
+
+def env_file(path):
+    with open(path) as fh:
+        return dict(l.strip().split("=", 1) for l in fh if l.strip() and not l.startswith("#"))
+
+
+class Examples(unittest.TestCase):
+    def test_example_settings_pass_the_check(self):
+        examples = os.path.join(tests.util.ROOT, "examples")
+        secrets = {"CISCO_USER": "admin", "CISCO_PW": "x"}
+        for name in ("switch-a.env", "switch-b.env"):
+            env = dict(env_file(os.path.join(examples, name)), **secrets)
+            self.assertEqual(settings.validate(env), ([], []), name)
+        self.assertEqual(set(env_file(os.path.join(examples, "secrets", "switch-a.env.example"))),
+                         {"CISCO_USER", "CISCO_PW"})
+
+
+class Validate(unittest.TestCase):
+    def errors(self, env):
+        return settings.validate(env)[0]
+
+    def test_empty_environment_runs_the_simulated_switch(self):
+        self.assertEqual(settings.validate({}), ([], []))
+
+    def test_a_complete_catalyst_setup_passes(self):
+        env = dict(CISCO, CISCO_APPLY="1", CISCO_UPLINK="26", CISCO_QOS_SOFTMAX="1200", CISCO_STP_MODE="mst",
+                   FIRST_PUSH="hold", CONTROLLER_URL="https://192.0.2.1", CONTROLLER_API_KEY="k" * 20,
+                   CONTROLLER_PIN="ab" * 32, TZ="UTC", PATH="/usr/bin")
+        self.assertEqual(settings.validate(env), ([], []))
+
+    def test_catalyst_needs_its_login_and_port_map(self):
+        errs = self.errors({"FAKE_BACKEND": "cisco"})
+        self.assertEqual(sorted(e.split(":")[0] for e in errs), ["CISCO_HOST", "CISCO_PORTS", "CISCO_PW", "CISCO_USER"])
+
+    def test_flags_take_only_0_or_1(self):
+        self.assertEqual(self.errors(dict(CISCO, CISCO_APPLY="true")), ["CISCO_APPLY='true': must be 0 or 1"])
+
+    def test_numbers_choices_and_addresses(self):
+        env = {"FAKE_SSH_PORT": "70000", "FAKE_BACKEND": "simulated", "FAKE_MAC": "01:00:5e:00:00:01",
+               "FAKE_IP": "controller", "INFORM_URL": "controller:8080", "FAKE_SYSID": "0xeb36",
+               "HEARTBEAT_MAX_AGE": "5"}
+        errs = "\n".join(self.errors(env))
+        for name in ("FAKE_SSH_PORT='70000': must be 1-65535", "FAKE_BACKEND='simulated': must be one of sim, cisco",
+                     "FAKE_MAC='01:00:5e:00:00:01': is a multicast", "FAKE_IP='controller': must be an IPv4",
+                     "INFORM_URL='controller:8080'", "FAKE_SYSID='0xeb36': must be a whole number",
+                     "HEARTBEAT_MAX_AGE='5': must be at least 30"):
+            self.assertIn(name, errs)
+        self.assertIn("FAKE_FEATURES='stp,routing': unknown features routing",
+                      self.errors({"FAKE_FEATURES": "stp,routing"})[0])
+        self.assertEqual(self.errors(dict(CISCO, FIRST_PUSH="later")),
+                         ["FIRST_PUSH='later': must be one of hold, apply"])
+
+    def test_a_typo_is_an_error_with_a_hint(self):
+        self.assertEqual(self.errors({"CISCO_APLY": "1"}),
+                         ["CISCO_APLY: not a setting of this agent (did you mean CISCO_APPLY?)"])
+        self.assertEqual(self.errors({"FAKE_COLOUR": "red"}), ["FAKE_COLOUR: not a setting of this agent"])
+
+    def test_secret_values_are_never_shown(self):
+        errs = self.errors(dict(CISCO, CISCO_PW=" s3cret-value "))
+        self.assertEqual(errs, ["CISCO_PW: (hidden) has leading or trailing spaces"])
+        self.assertNotIn("s3cret", "\n".join(errs))
+
+    def test_empty_values(self):
+        self.assertEqual(self.errors({"FAKE_SSH_PORT": ""}),
+                         ["FAKE_SSH_PORT: set but empty; remove it to use the default (22)"])
+        self.assertEqual(self.errors({"FAKE_IP": "", "FAKE_FEATURES": ""}), [])
+
+    def test_other_backend_settings_only_warn(self):
+        errs, warns = settings.validate({"CISCO_APPLY": "1"})
+        self.assertEqual((errs, warns), ([], ["CISCO_APPLY: ignored with FAKE_BACKEND=sim"]))
+
+    def test_port_map_uplink_and_softmax_use_the_backend_parsers(self):
+        self.assertIn("bad port spec 'Fa0/1'", self.errors(dict(CISCO, CISCO_PORTS="Gi1/0/1-24,Fa0/1"))[0])
+        self.assertEqual(self.errors(dict(CISCO, CISCO_UPLINK="27")),
+                         ["CISCO_UPLINK=27: not a port in CISCO_PORTS (1-26)"])
+        self.assertEqual(self.errors(dict(CISCO, CISCO_QOS_SOFTMAX="5000")),
+                         ["CISCO_QOS_SOFTMAX='5000': CISCO_QOS_SOFTMAX 5000: IOS takes 100-1200"])
+        self.assertEqual(self.errors(dict(CISCO, CISCO_QOS_SOFTMAX="max")),
+                         ["CISCO_QOS_SOFTMAX='max': must be 100-1200 or default"])
+        self.assertEqual(self.errors(dict(CISCO, CISCO_QOS_SOFTMAX="default", CISCO_UPLINK="0")), [])
+
+    def test_controller_access_is_checked_whole(self):
+        self.assertEqual(self.errors(dict(CISCO, CONTROLLER_URL="https://192.0.2.1", CONTROLLER_USER="admin")),
+                         ["CONTROLLER_*: CONTROLLER_USER and CONTROLLER_PASS go together"])
+        self.assertIn("SHA-256", self.errors(dict(CISCO, CONTROLLER_URL="https://192.0.2.1",
+                                                  CONTROLLER_API_KEY="k", CONTROLLER_PIN="abc"))[0])
+        errs, warns = settings.validate(dict(CISCO, CONTROLLER_SITE="lab"))
+        self.assertEqual((errs, warns), ([], ["CONTROLLER_SITE: ignored without CONTROLLER_URL"]))
+
+
+class CheckOrExit(unittest.TestCase):
+    def test_exits_78_and_names_every_problem(self):
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(SystemExit) as cm:
+            settings.check_or_exit({"STATE_DIR": tmp, "FAKE_CONSOLE": "yes", "CISCO_SAVE": "1"}, out=out)
+        self.assertEqual(cm.exception.code, 78)
+        self.assertEqual(out.getvalue().splitlines(), [
+            "settings: warning: CISCO_SAVE: ignored with FAKE_BACKEND=sim",
+            "settings: error: FAKE_CONSOLE='yes': must be 0 or 1",
+            "settings: 1 error(s); the agent did not start (docs/deploy.md, \"Settings\")"])
+
+    def test_passes_quietly_with_a_writable_state_dir(self):
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            settings.check_or_exit({"STATE_DIR": os.path.join(tmp, "new")}, out=out)
+            self.assertEqual(os.listdir(os.path.join(tmp, "new")), [])
+        self.assertEqual(out.getvalue(), "")
+
+    @unittest.skipIf(os.getuid() == 0, "root writes anywhere")
+    def test_an_unwritable_state_dir_stops_the_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chmod(tmp, 0o500)
+            try:
+                problem = settings.check_state_dir(tmp)
+            finally:
+                os.chmod(tmp, 0o700)
+        self.assertIn("not writable by uid", problem)
+
+    def test_the_agent_checks_before_its_modules_read_settings(self):
+        # FAKE_UPGRADE_SILENCE is parsed when oneoff is imported: the check must stop the start before that.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"PATH": os.environ.get("PATH", ""), "STATE_DIR": tmp, "FAKE_UPGRADE_SILENCE": "soon",
+                   "PYTHONPATH": ""}
+            run = subprocess.run([sys.executable, os.path.join(AGENT, "fakeswitch.py")], env=env, capture_output=True,
+                                 text=True, timeout=60)
+        self.assertEqual(run.returncode, 78, run.stderr)
+        self.assertIn("settings: error: FAKE_UPGRADE_SILENCE='soon': must be a whole number", run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+
+
+class Heartbeat(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "heartbeat")
+
+    def check(self, **env):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, dict(STATE_DIR=self.tmp.name, **env)), mock.patch("sys.stdout", out):
+            return healthcheck.main(), out.getvalue().strip()
+
+    def test_beat_writes_the_last_outcome(self):
+        with mock.patch.object(fakeswitch, "STATE_DIR", self.tmp.name):
+            fakeswitch.beat("HTTP 200", 1700000000)
+        with open(self.path) as fh:
+            beat = json.load(fh)
+        self.assertEqual((beat["inform"], beat["last_answered"]), ("HTTP 200", 1700000000))
+        self.assertEqual(os.listdir(self.tmp.name), ["heartbeat"])
+
+    def test_fresh_heartbeat_is_healthy_even_when_the_controller_is_silent(self):
+        with mock.patch.object(fakeswitch, "STATE_DIR", self.tmp.name):
+            fakeswitch.beat("no answer", None)
+        code, line = self.check()
+        self.assertEqual(code, 0)
+        self.assertRegex(line, r"^loop \d+ s ago, last inform no answer, last answered never$")
+
+    def test_stale_or_missing_heartbeat_is_unhealthy(self):
+        self.assertEqual(self.check()[0], 1)
+        with mock.patch.object(fakeswitch, "STATE_DIR", self.tmp.name):
+            fakeswitch.beat("HTTP 200", int(time.time()) - 400)
+        old = time.time() - 400
+        os.utime(self.path, (old, old))
+        self.assertEqual(self.check()[0], 1)
+        self.assertEqual(self.check(HEARTBEAT_MAX_AGE="600")[0], 0)
+
+
+class Image(unittest.TestCase):
+    def test_dockerfile_runs_the_agent_and_its_health_check(self):
+        with open(os.path.join(AGENT, "Dockerfile")) as fh:
+            text = fh.read()
+        self.assertIn('CMD ["python", "fakeswitch.py"]', text)
+        self.assertIn('CMD ["python", "healthcheck.py"]', text)
+        self.assertRegex(text, r"FROM python:[\d.]+-slim-\w+@sha256:[0-9a-f]{64}")
+        self.assertIn("USER 1000:1000", text)
+        self.assertIn("--require-hashes", text)
+
+    def test_requirements_are_pinned_with_hashes(self):
+        with open(os.path.join(AGENT, "requirements.txt")) as fh:
+            text = fh.read()
+        pins = re.findall(r"^([a-z0-9-]+)==([\w.]+) \\$", text, re.M)
+        self.assertEqual({p for p, _ in pins} >= {"asyncssh", "cryptography", "passlib"}, True)
+        for name, _ in pins:
+            block = text.split(f"{name}==", 1)[1].split("\n#", 1)[0]
+            self.assertIn("--hash=sha256:", block, name)
+
+
+if __name__ == "__main__":
+    unittest.main()

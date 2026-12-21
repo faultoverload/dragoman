@@ -16,10 +16,20 @@ import json
 import logging
 import os
 import random
+import signal
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+
+import settings
+if __name__ == "__main__":
+    # As a container's PID 1 the agent would ignore SIGTERM (PID 1 has no default action), and docker stop would wait
+    # out its timeout and kill it; exiting at once is no worse than that kill.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # Before the agent's own modules: some read their settings at import (settings.py, docs/deploy.md).
+    settings.check_or_exit()
 
 import capabilities
 import cisco_lagmirror as lagmirror
@@ -84,9 +94,11 @@ def save_state(state):
 
 
 def save_text(name, text):
+    """Written whole (a temporary file, then a rename): a stop in the middle leaves the previous text."""
     path = os.path.join(STATE_DIR, name)
-    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+    with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
         fh.write(text)
+    os.replace(path + ".tmp", path)
 
 
 def kv(text):
@@ -422,6 +434,18 @@ def handle(reply, state, backend):
     return 10
 
 
+def beat(outcome, last_ok):
+    """The heartbeat file the image's health check reads (healthcheck.py): written once per inform cycle, whatever
+    the controller answered, so its age says whether the loop runs. The text says how the last inform went."""
+    path = os.path.join(STATE_DIR, "heartbeat")
+    try:
+        with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+            json.dump({"time": int(time.time()), "inform": outcome, "last_answered": last_ok}, fh)
+        os.replace(path + ".tmp", path)
+    except OSError as exc:
+        log.info("heartbeat not written: %s", exc)
+
+
 def console(backend):
     """The backend's CLI for an SSH login with the site's credentials, only with FAKE_CONSOLE=1. Off by default: the
     controller's debug console does not use it (that is WebRTC, cmd build-ssh-session), so it would only be a second
@@ -482,8 +506,9 @@ def main():
     sshd.start(on_adopt, STATE_DIR, int(os.environ.get("FAKE_SSH_PORT", "22")), auth=AUTH, shell=console(ports),
                adopt_guard=getattr(ports, "adopt_guard", None))
     log.info("fake %s %s at %s, adopted=%s", MODEL, MAC, INFORM_URL, state["adopted"])
-    wait = 1
+    wait, outcome, last_ok = 1, "starting", None
     while True:
+        beat(outcome, last_ok)
         adopt_now.wait(wait)   # an adoption cuts the wait short, as a real device informs at once
         adopt_now.clear()
         ports.tick()
@@ -506,17 +531,18 @@ def main():
                 body_len = -1   # unknown: not counted as an empty answer
             log.info("inform: HTTP %s%s", exc.code, "" if body_len else " (empty)")
             answered(exc.code, body_len, snap["authkey"], state, ports)
-            wait = 10
+            wait, outcome = 10, f"HTTP {exc.code}"
             continue
         except OSError as exc:
             log.info("inform failed: %s", exc)
-            wait = 15
+            wait, outcome = 15, "no answer"
             continue
         except inform.InformError as exc:
             log.info("inform: answer refused (%s)", exc)
-            wait = 10
+            wait, outcome = 10, "answer refused"
             continue
         answered(status, len(raw), snap["authkey"], state, ports)
+        outcome, last_ok = f"HTTP {status}", int(time.time())
         if not raw:
             wait = 10
             continue
