@@ -27,6 +27,7 @@ import asyncssh
 import cisco_drift as drift
 import cisco_session as session
 import cisco_stp
+import cisco_portpolicy as policy
 
 log = logging.getLogger("fakeswitch.cisco")
 
@@ -35,7 +36,8 @@ GE_CAPS, SFP_CAPS = 1048623, 1048928   # what a real US24PRO reports for a gigab
 
 def ios_error(line):
     """An output line that means IOS refused a command; known harmless notices are not errors."""
-    return session.is_error(line) and not cisco_stp.BENIGN.match(line.strip())
+    line = line.strip()
+    return (session.is_error(line) or bool(policy.ERROR_RE.match(line))) and not cisco_stp.BENIGN.match(line)
 
 
 def expand_ports(spec):
@@ -73,7 +75,8 @@ def parse_cfg(text):
         if m:
             ports.setdefault(int(m.group(2)), {}).setdefault("vlan_modes", {})[int(m.group(1))] = v
     return {"vlans": vlans, "ports": ports, "stp_status": kv.get("switch.stp.status"),
-            "stp_version": kv.get("switch.stp.version"), "stp_priority": kv.get("switch.stp.priority")}
+            "stp_version": kv.get("switch.stp.version"), "stp_priority": kv.get("switch.stp.priority"),
+            "hostname": kv.get("resolv.host.1.name")}
 
 
 def port_vlans(cfg, idx):
@@ -100,6 +103,7 @@ def render(cfg, port_names, stp_mode="rapid-pvst"):
     for d in sorted(cfg["vlans"].values(), key=lambda d: int(d["id"])):
         if int(d["id"]) != 1:
             g += [f"vlan {d['id']}"]
+    g += policy.global_lines(cfg)
     out["global"] = g
     guarded = any(cisco_stp.bpdu_guard(cfg["ports"].get(i, {})) for i in range(1, len(port_names) + 1))
     out["@stp"] = cisco_stp.global_block(cfg, stp_mode, guarded, notes)
@@ -134,15 +138,21 @@ def render(cfg, port_names, stp_mode="rapid-pvst"):
                 lines += ["speed auto", "duplex auto"]
         if p.get("opmode", "switch") != "switch":
             notes.append(f"port {idx}: opmode {p['opmode']} not translated yet")
-        if p.get("stormctrl.status") == "enabled" or p.get("isolation") == "enabled":
-            notes.append(f"port {idx}: storm control / isolation not translated yet")
+        pl, pn = policy.port_lines(p, idx, native, tagged)
+        lines += pl
+        notes += pn
         out[ifname] = lines
     return out, notes
 
 
 def commands(desired, applied):
     """IOS commands that turn `applied` (the last config we pushed) into `desired`; only changed blocks."""
+    # Policy lines that went away are removed first, while the VLANs they name still exist on the port.
     cmds = []
+    for ifname, lines in desired.items():
+        gone = policy.undo(applied.get(ifname), lines) if drift.is_interface(ifname) else []
+        if gone:
+            cmds += [f"interface {ifname}"] + [f" {l}" for l in gone] + [" exit"]
     old_vlans = {l for l in applied.get("global", []) if l.startswith("vlan ")}
     new_vlans = {l for l in desired["global"] if l.startswith("vlan ")}
     if desired["global"] != applied.get("global"):
