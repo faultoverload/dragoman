@@ -394,7 +394,12 @@ switch's identity on first use, in `pins.json` in the state directory:
 - SSH: the host key. With a pin, asyncssh checks it during the key exchange, so a different key ends the
   connection before authentication. The console and the one-off command sessions use the same pin.
 - A mismatch refuses the connection and logs an error naming both fingerprints (repeated at most every 5 minutes
-  per identity); reads keep their last data, pushes count as broken off and are retried. After replacing or
+  per identity); reads keep their last data, pushes count as broken off and are retried. Kept data has a limit:
+  after `CISCO_STALE_MAX` seconds (default 600) of failed RESTCONF reads, for any reason, the port table is still
+  the last one read but its byte rates are no longer repeated (they read as idle, so the controller's traffic
+  graphs show the gap) and a warning names how long reads have failed. Link states and clients stay as last read:
+  the controller has no field for "unknown", and a port reported down would be a different lie. A pin refused only
+  for RESTCONF leaves SSH, and so applying, working: the log is the only full account. After replacing or
   resetting a switch, or giving it a new key or certificate, restart the agent once with `CISCO_REPIN=1`: the
   first connection of each kind takes the new identity (logged as a warning), later ones are checked. An
   unreadable `pins.json` stops the agent instead of trusting anything.

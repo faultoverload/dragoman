@@ -153,12 +153,19 @@ class ConfigApply:
         return out
 
 
+# A backend's apply() result for a config it is holding back on purpose (cisco.py: the first push after an
+# adoption, until the controller's config matches the switch). Not applied: the controller keeps the device in
+# Provisioning, which is the only place the operator sees it without reading the agent's log.
+HELD = "held"
+
+
 def apply_result(result):
     """A backend's apply() result as (ok, error): True is success; False means the switch refused lines, None that
-    the push broke off (cisco.py)."""
+    the push broke off, HELD that the backend holds the config back (cisco.py)."""
     if result is True:
         return True, None
-    return False, {False: "the switch refused some lines", None: "the push to the switch broke off"}.get(
+    return False, {False: "the switch refused some lines", None: "the push to the switch broke off",
+                   HELD: "held: the first config after adoption differs from the switch (agent log: first push)"}.get(
         result, f"backend returned {result!r}")
 
 

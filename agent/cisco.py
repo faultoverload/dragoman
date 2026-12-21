@@ -39,6 +39,7 @@ import cisco_telemetry
 import cisco_cmd
 import pin
 import cisco_portstate
+import lifecycle
 
 log = logging.getLogger("fakeswitch.cisco")
 
@@ -248,6 +249,10 @@ def split_late(cmds, late):
 
 
 HELD_RECHECK = 60   # seconds between checks of a held first push
+HELD_RELOG = 3600   # an unchanged HOLDING block is logged again after this many seconds
+# RESTCONF reads failing for this long: the last port table is still reported, but its byte rates no longer repeat
+# (they read as idle, so the controller's graphs show the gap) and a warning is logged (CISCO_STALE_MAX).
+STALE_MAX = int(os.environ.get("CISCO_STALE_MAX", "600"))
 
 
 def same_controller(url, inform_url):
@@ -324,6 +329,7 @@ class CiscoBackend:
         self._sys, self._sys_t, self._lldp = {}, 0, []
         self._lags = lagmirror.members_from_record(self._applied(), self.ports)
         self._rows, self.table_stale, self._mac_last, self._mac_failed = None, False, {}, False
+        self._stale_since = 0
         self._psu = {}
         self.portstate = cisco_portstate.PortState()
         self.tel = cisco_telemetry.Telemetry(self.rc)
@@ -331,7 +337,7 @@ class CiscoBackend:
         self.first = seed.FirstPush(state_dir, os.path.exists(self.applied_file))
         api = controller_api.Controller.from_env()
         self.seeder = seed.Seeder(api, mac) if api and mac else None
-        self._held_seen, self._held_t = None, 0
+        self._held_seen, self._held_t, self._held_logged, self._seed_notes = None, 0, 0, None
         log.info("cisco backend: %s, %d ports mapped, apply %s, spanning tree %s, first push %s%s", self.host,
                  len(self.ports), "ON" if self.apply_enabled else "off (dry run)", self.stp_mode,
                  "HELD until it matches the switch" if self.first.held else self.first.policy,
@@ -360,10 +366,22 @@ class CiscoBackend:
         try:
             ifs = self.tel.interfaces()
         except Exception as exc:
-            log.info("restconf read failed (%s); reporting the last port table", exc)
-            self.table_stale = True   # rates.py repeats the last rates instead of reading this as idle
+            now = time.time()
+            self._stale_since = self._stale_since or now
+            if now - self._stale_since < STALE_MAX:
+                log.info("restconf read failed (%s); reporting the last port table", exc)
+                self.table_stale = True   # rates.py repeats the last rates instead of reading this as idle
+            else:
+                # The last table may be hours old: links and clients as they were, so its traffic is not repeated.
+                if self.table_stale:
+                    log.info("WARNING: restconf reads of %s have failed for %d s (%s): port states and clients are "
+                             "as last read, rates read as idle until a read works (a refused TLS pin needs "
+                             "CISCO_REPIN=1)", self.host, int(now - self._stale_since), exc)
+                self.table_stale = False
             return self._rows or []
-        self.table_stale = False
+        if self._stale_since:
+            log.info("restconf reads of %s work again after %d s", self.host, int(time.time() - self._stale_since))
+        self._stale_since, self.table_stale = 0, False
         macs = self._macs()
         stp = self._stp_ports()
         applied = self._applied()   # the oper model has no edge leaf: fall back to the portfast we configured
@@ -565,9 +583,10 @@ class CiscoBackend:
         running, vlans = asyncio.run(self._show(["show running-config", "show vlan brief"]))
         return running, vlans
 
-    def _reconcile(self, desired, live=None):
+    def _reconcile(self, desired, live=None, record=None):
         """Compare `desired` with the running config (`live`, as (running, vlans), or read now) and push the
-        difference; a held first push goes to _held instead."""
+        difference; a held first push goes to _held instead. `record` replaces the applied record (the release of a
+        held first push passes {}: nothing the earlier adoption made is removed)."""
         try:
             running, vlans = live or self._read_running()
         except (session.SessionError, OSError, asyncssh.Error) as exc:
@@ -575,7 +594,8 @@ class CiscoBackend:
             log.info("translator: cannot read the running config of %s (%s)", self.host, exc)
         if self.first.held:
             return self._held(desired, running, vlans)
-        record = self._applied()
+        if record is None:
+            record = self._applied()
         if running is None:
             if self.apply_enabled:
                 return None   # the push would need the same session; the next drift check or reapply tries again
@@ -599,27 +619,38 @@ class CiscoBackend:
     def _held(self, desired, running, vlans):
         """The first config after an adoption: applied only when every difference from the running config is
         harmless (cisco_seed.harmless); otherwise nothing is sent, and the switch's own settings for what differs
-        are written into the controller, whose next config then matches."""
+        are written into the controller, whose next config then matches. Returns lifecycle.HELD while held, so the
+        cfgversion is not reported as applied and the controller shows the device as Provisioning."""
         self._held_t = time.time()
         if running is None:
             return None
+        switch_vlans = drift.parse_vlans(vlans)
+        if 1 not in switch_vlans:
+            # Every Catalyst has VLAN 1: `show vlan brief` was cut short or not understood, and with no VLANs a
+            # trunk narrowing would read as harmless.
+            log.info("first push: `show vlan brief` on %s lists no VLAN 1; held, checked again in %d s", self.host,
+                     HELD_RECHECK)
+            return lifecycle.HELD
         found = drift.diff(desired, running, vlans)
-        bad = cisco_seed.blocking(found, drift.parse_vlans(vlans))
+        bad = cisco_seed.blocking(found, switch_vlans)
         if not bad:
             self.first.release()
-            self._held_seen = None
+            self._held_seen = self._seed_notes = None
             n = sum(map(len, found.values()))
             log.info("first push: the controller's config matches %s (harmless differences: %d); applying from now "
                      "on", self.host, n)
-            return self._reconcile(desired, (running, vlans))
+            # Pushed against the live config alone: the applied record from an earlier adoption would add removals
+            # (VLANs, port-channels and SPAN sessions it made) that the check above never saw.
+            return self._reconcile(desired, (running, vlans), record={})
         named = any(l.startswith("hostname ") for l in desired["global"])
         ports, device, notes = cisco_seed.plan(bad, running, self.ports, self.stp_mode, named)
         seen = sorted((k, tuple(v)) for k, v in bad.items())
-        if seen != self._held_seen:
-            self._held_seen = seen
-            log.info("first push: HOLDING the controller's config: it would change %s on %s, and a newly adopted "
-                     "device's config is only the controller's defaults. Nothing is sent.", ", ".join(sorted(bad)),
-                     self.host)
+        if seen != self._held_seen or self._held_t - self._held_logged >= HELD_RELOG:
+            again = seen == self._held_seen
+            self._held_seen, self._held_logged = seen, self._held_t
+            log.info("first push: %s the controller's config: it would change %s on %s, and a newly adopted "
+                     "device's config is only the controller's defaults. Nothing is sent.",
+                     "STILL HOLDING" if again else "HOLDING", ", ".join(sorted(bad)), self.host)
             for key, ds in sorted(bad.items()):
                 for d in ds:
                     log.info("first push: %s: %s", key, d)
@@ -633,12 +664,14 @@ class CiscoBackend:
                 done, seed_notes = self.seeder.seed(ports, device)
             except (controller_api.APIError, LookupError) as exc:
                 log.info("first push: seeding the controller failed (%s); tried again in %d s", exc, HELD_RECHECK)
-                return True
-            for n in seed_notes:
-                log.info("first push: %s", n)
+                return lifecycle.HELD
+            if seed_notes != self._seed_notes:   # the same notes every minute say nothing new
+                self._seed_notes = seed_notes
+                for n in seed_notes:
+                    log.info("first push: %s", n)
             if done:
                 log.info("first push: wrote the switch's settings into the controller: %s", "; ".join(done))
-        return True
+        return lifecycle.HELD
 
     def _write_record(self, record):
         with open(os.open(self.applied_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
@@ -651,7 +684,7 @@ class CiscoBackend:
         would release the hold before the new controller's own (default) config arrives."""
         self._cfg = None
         self.first.adopted()
-        self._held_seen, self._held_t = None, 0
+        self._held_seen, self._held_t, self._held_logged, self._seed_notes = None, 0, 0, None
         if self.seeder:
             self.seeder.written.clear()
 

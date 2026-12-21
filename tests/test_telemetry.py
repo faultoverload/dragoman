@@ -146,6 +146,23 @@ class BackendTest(unittest.TestCase):
         first = b.table()
         rc.fail.add(tel.IF_PATH)
         self.assertEqual(b.table(), first)
+        self.assertTrue(b.table_stale)   # rates.py repeats the last rates for now
+
+    def test_long_failed_reads_stop_repeating_the_rates(self):
+        # A refused TLS pin fails every read for good: the last traffic must not be reported for hours.
+        rc = rc_for()
+        b = self.backend(rc)
+        b.table()
+        rc.fail.add(tel.IF_PATH)
+        with mock.patch.object(cisco, "STALE_MAX", 600), mock.patch.object(cisco.time, "time", return_value=1000):
+            b.table()
+            self.assertTrue(b.table_stale)
+        with mock.patch.object(cisco.time, "time", return_value=1700):
+            b.table()
+            self.assertFalse(b.table_stale)
+        rc.fail.discard(tel.IF_PATH)
+        b.table()
+        self.assertEqual((b.table_stale, b._stale_since), (False, 0))
 
     def test_environment_fields_and_drops(self):
         env = self.backend(rc_for()).environment()

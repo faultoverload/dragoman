@@ -143,16 +143,23 @@ def port_state(lines):
 
 
 def device_state(top, stp_mode):
-    """{"name": hostname, "stp_priority": bridge priority} from the running config's top-level lines."""
+    """{"name": hostname, "stp_priority": bridge priority} from the running config's top-level lines. The priority
+    is None when VLANs run different ones: UniFi has one per device, and seeding any of them would have a later push
+    set it on every VLAN (and perhaps give up root where the switch is root)."""
     out = {"name": None, "stp_priority": 32768}
-    prio = r"spanning-tree mst 0 priority (\d+)" if stp_mode == "mst" else r"spanning-tree vlan \S+ priority (\d+)"
+    prio = r"spanning-tree mst 0 priority (\d+)" if stp_mode == "mst" else r"spanning-tree vlan (\S+) priority (\d+)"
+    found = set()
     for l in top:
         m = re.fullmatch(r"hostname (\S+)", l)
         if m:
             out["name"] = m.group(1)
         m = re.fullmatch(prio, l)
         if m:
-            out["stp_priority"] = int(m.group(1))
+            found.add(int(m.group(m.lastindex)))
+    if len(found) == 1:
+        out["stp_priority"] = found.pop()
+    elif found:
+        out["stp_priority"] = None
     return out
 
 
@@ -170,6 +177,7 @@ def plan(found, running_text, port_names, stp_mode, named=True):
             ports[idx] = state
             notes += [f"port {idx} ({name}): {x}" for x in n]
     live = device_state(top, stp_mode)
+    mixed = False
     for key, ds in found.items():
         if key in port_names:
             continue
@@ -177,10 +185,16 @@ def plan(found, running_text, port_names, stp_mode, named=True):
         for d in ds:
             if key == "global" and d.kind == "missing" and d.line.startswith("hostname ") and live["name"]:
                 device["name"] = live["name"]
-            elif key == "@stp" and d.kind == "value" and d.key.endswith(" priority"):
+            elif key == "@stp" and d.kind == "value" and d.key.endswith(" priority") and live["stp_priority"]:
                 device["stp_priority"] = live["stp_priority"]
+            elif key == "@stp" and d.kind == "value" and d.key.endswith(" priority"):
+                rest.append(d)
+                mixed = True
             else:
                 rest.append(d)
         if rest:
             notes.append(f"{key}: {'; '.join(rest)} (not seeded: a site setting or not translated back)")
+    if mixed:
+        notes.append("@stp: the switch runs different priorities per VLAN and UniFi has one per device, so none is "
+                     "seeded (set them alike on the switch, or set the priority in the controller)")
     return ports, device, notes

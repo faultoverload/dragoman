@@ -19,6 +19,7 @@ import cisco_drift as drift
 import cisco_seed
 import controller_api
 import fakeswitch
+import lifecycle
 import seed
 
 PORTS = cisco.expand_ports("Te2/0/1-12")
@@ -322,7 +323,7 @@ class BackendHoldTest(unittest.TestCase):
     def test_new_agent_holds_and_seeds_instead_of_pushing(self):
         b = self.backend()
         self.assertTrue(b.first.held)
-        self.assertTrue(b.apply(default_cfg()))
+        self.assertEqual(b.apply(default_cfg()), lifecycle.HELD)
         self.assertEqual(self.fake.typed, [])   # no session to the switch's CLI at all
         put = self.ctl.puts[0]
         self.assertEqual([o["port_idx"] for o in put["port_overrides"]], [2, 3, 4, 5, 6, 7])
@@ -345,6 +346,44 @@ class BackendHoldTest(unittest.TestCase):
         self.assertIn("errdisable recovery cause bpduguard", sent)   # port 2's BPDU guard recovery: harmless
         self.assertFalse([t for t in sent if t.startswith("interface")])
         self.assertTrue(os.path.exists(b.applied_file))
+
+    def test_held_config_is_not_reported_as_applied(self):
+        # While held the controller must show Provisioning: otherwise every change the operator makes is
+        # acknowledged and never reaches the switch, with nothing in the UI to say so.
+        b = self.backend()
+        state = {"cfgversion": "old"}
+        cfg = lifecycle.ConfigApply(state)
+        ok, error = lifecycle.apply_result(b.apply(default_cfg()))
+        cfg.done("new", ok, error, now=0)
+        self.assertEqual(cfg.report()["cfgversion"], "old")
+        self.assertIn("held", cfg.report()["commit_errors"])
+
+    def test_release_removes_nothing_the_earlier_adoption_made(self):
+        # Found in review: the release push was built with the earlier adoption's applied record, so it removed
+        # VLANs and SPAN sessions that record named and the new config lacks: lines the hold check never showed.
+        b = self.backend()
+        b._write_record({"global": ["lldp run", "vlan 50"],
+                         "monitor": ["monitor session 1 source interface TenGigabitEthernet2/0/8 both",
+                                     "monitor session 1 destination interface TenGigabitEthernet2/0/9"]})
+        b.first.adopted()
+        running = (RUNNING.replace(" switchport trunk allowed vlan 1\n", " switchport trunk allowed vlan 1,30\n")
+                   + "\nmonitor session 1 source interface Te2/0/8\nmonitor session 1 destination interface Te2/0/9\n")
+        vlans = VLANS + "50   VLAN0050                         active\n"
+        b._read_running = lambda: (running, vlans)
+        self.assertTrue(b.apply(SEEDED))
+        self.assertFalse(b.first.held)
+        sent = [t.strip() for t in self.fake.typed]
+        self.assertNotIn("no vlan 50", sent)
+        self.assertNotIn("no monitor session 1", sent)
+        self.assertNotIn("vlan 50", b._applied()["global"])   # from now on, VLAN 50 counts as made by hand
+
+    def test_vlan_list_without_vlan_1_holds(self):
+        b = self.backend()
+        b._read_running = lambda: (RUNNING.replace(" switchport trunk allowed vlan 1\n",
+                                                   " switchport trunk allowed vlan 1,30\n"), "")
+        self.assertEqual(b.apply(SEEDED), lifecycle.HELD)
+        self.assertTrue(b.first.held)
+        self.assertEqual(self.fake.typed, [])
 
     def test_adoption_holds_again(self):
         b = self.backend()
@@ -382,6 +421,19 @@ class BackendHoldTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FIRST_PUSH": "apply"}):
             b = cisco.CiscoBackend(self.dir.name)
             self.assertIn("FIRST_PUSH", b.adopt_guard("factory", "http://192.0.2.5:8080/inform"))
+
+
+class MixedPriorityTest(unittest.TestCase):
+    def test_different_priorities_per_vlan_are_not_seeded(self):
+        top = ["hostname sw", "spanning-tree vlan 1 priority 4096", "spanning-tree vlan 20 priority 61440"]
+        self.assertIsNone(cisco_seed.device_state(top, "rapid-pvst")["stp_priority"])
+        self.assertEqual(cisco_seed.device_state(top[:2], "rapid-pvst")["stp_priority"], 4096)
+        running = "\n".join(top) + "\n"
+        found = {"@stp": [drift.Diff("spanning-tree vlan 1 priority: 4096, want 32768", "value",
+                                       key="spanning-tree vlan 1 priority", have="4096", want="32768")]}
+        ports, device, notes = cisco_seed.plan(found, running, PORTS, "rapid-pvst")
+        self.assertNotIn("stp_priority", device)
+        self.assertTrue(any("per VLAN" in n for n in notes))
 
 
 class LiveBaseTest(unittest.TestCase):

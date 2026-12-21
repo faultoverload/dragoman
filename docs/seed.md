@@ -23,9 +23,21 @@ harmless (`cisco_seed.harmless`):
   trunk allows all VLANs by default.
 
 Anything else holds the config: nothing is sent, and the log says what the push would have changed, block by
-block (`first push: HOLDING ...`, once per distinct set of differences). While held, the drift check does not run
-either. Once a config passes, the hold ends for good (`first-push.json` in the state directory) and the harmless
-lines are pushed; from then on the controller's configs are applied as always.
+block (`first push: HOLDING ...`, once per distinct set of differences, and again as `STILL HOLDING` each hour).
+A held config is not reported as applied: the agent keeps the earlier cfgversion with `commit_errors` ("held: ..."),
+so the controller shows the device as Provisioning for as long as the hold lasts, and retries it with the usual
+pause (docs/protocol.md, "Lifecycle"). Some holds never end by themselves (a hostname the controller renders
+differently, different spanning-tree priorities per VLAN, a site-wide setting): Provisioning is where the operator
+sees them. While held, the drift check does not run either. A `show vlan brief` that lists no VLAN 1 (cut short, or
+output the parser does not know) holds the config too: with no VLANs every trunk narrowing would read as harmless.
+
+Once a config passes, the hold ends for good (`first-push.json` in the state directory) and the harmless lines are
+pushed; from then on the controller's configs are applied as always. That push is worked out from the running
+config alone, not from the applied record of an earlier adoption: the record names VLANs, port-channels and SPAN
+sessions the agent once made, and with it the release would remove those the new controller lacks, lines the hold
+check never showed (found in review: `no vlan 50` and `no monitor session 1` from a release that passed with no
+differences). After the release the record is the new config, so what the earlier adoption made counts as made by
+hand and stays.
 
 | Setting | Meaning |
 |---|---|
@@ -75,12 +87,13 @@ From the running config to the override (fields as a Network 10.6.109 controller
 | `switchport port-security` with fixed MACs | `port_security_enabled: true`, `port_security_mac_address` |
 | `speed`, `duplex` | `autoneg: false`, `speed`, `full_duplex` |
 | `hostname`, when the controller names no device (its config has no `resolv.host.1.name`) or another one | device `name` |
-| `spanning-tree vlan ... priority N` (MST: `mst 0 priority`) | device `stp_priority` |
+| `spanning-tree vlan ... priority N` (MST: `mst 0 priority`) | device `stp_priority`; not seeded when VLANs run different priorities (UniFi has one per device, and a later push would set it on every VLAN) |
 
 The controller rewrites what it stores: `customize` with `block_all` comes back as `native` (plus
 `voice_networkconf_id: ""`), Allow All on the default network as `all`. The seed writes those forms, and it never
 writes the same seed of a port twice in a row: a port that still differs after its seed differs in a way the
-controller cannot express, and writing it again would only make the controller send another config.
+controller cannot express, and writing it again would only make the controller send another config. The notes for
+what cannot be seeded are logged when they change, not on every once-a-minute check.
 
 Not seeded, so the push stays held until the operator decides (the notes say why, per port):
 

@@ -61,6 +61,7 @@ settings are environment variables:
 | `CISCO_UPLINK` | UniFi port number of the uplink (default: the up port with the most learned MACs). DHCP snooping needs it and trusts only this port (or, for an aggregated uplink, its port-channel and members); unset or outside `CISCO_PORTS`, snooping is kept off. Never power-cycled |
 | `CISCO_APPLY` | `1` applies translated config, `0` only logs the commands it would send |
 | `CISCO_SAVE` | `1` runs `write memory` after every push that IOS took without an error (default `0`: running config only) |
+| `CISCO_STALE_MAX` | seconds of failed RESTCONF reads (default `600`) after which the last port table's byte rates stop repeating and read as idle, with a warning in the log; port states and clients stay as last read (`docs/cisco.md`, "Identity pinning") |
 | `CISCO_VERIFY_MIN` | minutes between drift checks of the running config (default `10`, `0` turns them off) |
 | `CISCO_STP_MODE` | `rapid-pvst` (default) or `mst`: MST runs one tree with UniFi's RSTP switches (`docs/cisco.md`) |
 | `CISCO_ALLOW_RELOAD` | `1` lets the controller's Restart reload the switch (default: logged only) |

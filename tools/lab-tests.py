@@ -2,7 +2,8 @@
 """Tests against a lab controller and the simulated switch (docs/testing.md).
 
 Environment: LAB_URL (the lab controller, https://host:8443), U and P (its admin login), LAB_SSH (user@host of the
-Docker host running the stack; sudo without a password there), and optionally STACK_DIR, STATE_DIR, FAKE_CONTAINER.
+Docker host running the stack; sudo without a password there), STACK_DIR (the stack's compose directory on that
+host), STATE_DIR (the simulated switch's state directory there) and FAKE_CONTAINER (its container name).
     python3 -I tools/lab-tests.py models|actions|actions2|resilience [outdir]
     python3 -I tools/lab-tests.py adopt <model>
 
@@ -32,9 +33,9 @@ from redact import redact_text  # noqa: E402
 BASE = os.environ["LAB_URL"].rstrip("/")
 VM = os.environ["LAB_SSH"]
 MAC = os.environ.get("FAKE_MAC", "02:4e:49:43:00:01")   # the simulated switch
-STACK = os.environ.get("STACK_DIR", "/srv/compose/unifi-lab")
-STATE = os.environ.get("STATE_DIR", "/srv/unifi-lab/fakeswitch")
-FAKE_CONTAINER = os.environ.get("FAKE_CONTAINER", "unifi-lab-fakeswitch")
+STACK = os.environ["STACK_DIR"]
+STATE = os.environ["STATE_DIR"]
+FAKE_CONTAINER = os.environ["FAKE_CONTAINER"]
 
 COPPER_25G = {"FAKE_COPPER_MEDIA": "2P5GE", "FAKE_COPPER_CAPS": "1048687", "FAKE_COPPER_SPEED": "2500"}
 MODELS = {
