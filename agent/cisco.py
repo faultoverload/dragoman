@@ -156,8 +156,8 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None):
     g = ["lldp run"]   # UniFi draws its topology from LLDP; IOS-XE has it off by default
     if softmax:   # qos_softmax(): None leaves the switch's buffer setting alone
         g.append(f"qos queue-softmax-multiplier {softmax}")
-    elif softmax == 0:
-        g.append("no qos queue-softmax-multiplier")
+    elif softmax == 0:   # IOS refuses the bare "no" form (Incomplete command); 100 is its default and not shown
+        g.append("qos queue-softmax-multiplier 100")
     for d in sorted(cfg["vlans"].values(), key=lambda d: int(d["id"])):
         if int(d["id"]) != 1:
             g += [f"vlan {d['id']}"]

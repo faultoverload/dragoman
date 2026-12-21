@@ -505,7 +505,8 @@ With a 10G uplink feeding 1G access ports, the 3850's default per-port buffer sh
 even at low average load: one access port measured 228 output drops per second at about 16 Mbit/s and 2,300
 packets/s (about 10% of the packets). `qos queue-softmax-multiplier 1200` (global; lets a port borrow more of the
 shared buffer) took it to 0 per second at the same load, with no interruption. The agent manages it with
-`CISCO_QOS_SOFTMAX`: a multiplier (100-1200) sets the line, `default` removes it (IOS's default is 100), unset leaves
+`CISCO_QOS_SOFTMAX`: a multiplier (100-1200) sets the line, `default` sets IOS's default 100 (IOS refuses a bare `no qos queue-softmax-multiplier`, and leaves 100 out of the
+running config), unset leaves
 the switch's own setting alone. Drift checks it against IOS's default, and a first push held after an adoption treats
 a difference in it as harmless: it is the operator's buffer policy, not a controller setting. The base config
 (`cisco/base-config.txt`) sets 1200 for a new switch.

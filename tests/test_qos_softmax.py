@@ -30,7 +30,7 @@ class QosSoftmaxTest(unittest.TestCase):
         g = lambda sm: cisco.render(CFG, PORTS_24, softmax=sm)[0]["global"]
         self.assertFalse(any("softmax" in l for l in g(None)))
         self.assertIn("qos queue-softmax-multiplier 1200", g(1200))
-        self.assertIn("no qos queue-softmax-multiplier", g(0))
+        self.assertIn("qos queue-softmax-multiplier 100", g(0))
 
     def test_change_sends_only_the_line(self):
         old = cisco.render(CFG, PORTS_24, softmax=None)[0]
@@ -44,7 +44,7 @@ class QosSoftmaxTest(unittest.TestCase):
         # compare(wanted lines, the switch's lines)
         found = drift.compare(["lldp run", "qos queue-softmax-multiplier 1200"], ["lldp run"])
         self.assertTrue(any(d.key == "qos queue-softmax-multiplier" for d in found))
-        self.assertFalse(drift.compare(["lldp run", "no qos queue-softmax-multiplier"], ["lldp run"]))
+        self.assertFalse(drift.compare(["lldp run", "qos queue-softmax-multiplier 100"], ["lldp run"]))
         self.assertFalse(drift.compare(["qos queue-softmax-multiplier 1200"], ["qos queue-softmax-multiplier 1200"]))
 
     def test_hold_treats_it_as_harmless(self):
