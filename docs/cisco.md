@@ -106,6 +106,18 @@ one of their ports. Logged, not translated yet: DHCP guard server addresses (IOS
 snooping with the uplink trusted is the nearest match), MAC ACL rules and QoS profiles (neither is claimed; below)
 and the IGMP settings listed under Multicast.
 
+### Withheld features
+
+`FAKE_FEATURES_OFF` takes features the operator does not want the agent to manage on this switch, e.g. 802.1X on a
+switch whose ports must never close, or loop protection where IOS's own keepalive should stay as it is. The agent
+does not claim them, so the controller does not offer them for this device and sends nothing for them, and
+`render()` skips their translators: nothing is written for them and nothing removed, including lines typed by hand
+and objects the agent made while it still claimed them. The Catalyst can withhold `lldp-med` (with the voice VLAN,
+which the controller sends even without that claim), `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing`
+and `acl-ip`. The older features cannot be withheld: their translators write the IOS default when the controller
+sends nothing (a port with no storm control gets none), so withholding them would not leave the switch alone. The
+settings check refuses any other name before the agent starts.
+
 Not saved by default: saving is the operator's decision. With `CISCO_SAVE=1` the agent runs `write memory` after
 every push IOS took without an error, never after a partial one. Unsaved, a reboot returns the switch to its
 startup config; the agent notices and pushes everything again (Drift, below).

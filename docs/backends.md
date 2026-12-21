@@ -19,7 +19,9 @@ loop. Three methods are abstract:
 | `apply(system_cfg)` | each new config, and the saved one at start | `True` when the switch took it; `False` for refused lines, `None` for a push that broke off, `lifecycle.HELD` for a held first push. Only after `True` is the cfgversion reported |
 
 Everything else has a default that claims nothing and does nothing, and logs that it did nothing: `features` and
-`limits` (the claims; `capabilities()` computes the inform's bits from them alone), `system()`, `lldp()`,
+`limits` (the claims; `capabilities()` computes the inform's bits from them alone), `optional` and `withhold()`
+(what `FAKE_FEATURES_OFF` may take away: list a feature in `optional` only if the backend leaves the switch alone
+when its keys do not arrive), `system()`, `lldp()`,
 `environment()`, `adopted()`, `adopt_guard(login, url)`, `reboot(reply)`, `shell`, `table_stale`, the command hooks
 `command()` dispatches to (`locate`, `power_cycle`, `port_recovery`, `clear_counters`, `block_client`),
 `blocked_sta()`, and the PoE hooks (`poe_ports`, `poe_budget`, `poe_status`, `set_poe_mode`, `apply_poe`).

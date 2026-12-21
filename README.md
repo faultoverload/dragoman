@@ -5,7 +5,12 @@ Run a non-Ubiquiti switch from a UniFi Network controller, as if it were a UniFi
 An agent speaks UniFi's device protocol to the controller (inform, adoption, configuration) and drives the real
 switch behind it: it reports the switch's ports, counters, MAC table and LLDP neighbours, and turns the
 controller's configuration into the switch's own commands. The controller adopts it, shows it in its device list
-and topology, and pushes VLAN, port and spanning-tree changes to it like to any of its own switches.
+and topology, and configures it like any of its own switches: VLANs, port names, disable and speed, spanning tree
+(RSTP or MST), link aggregation, mirroring, storm control, isolation, port security, DHCP snooping, IGMP snooping
+with querier and router ports, blocked clients, voice VLAN and LLDP-MED, egress rate limits, loop protection,
+802.1X with RADIUS, routing between VLANs with static routes and DHCP, and switch ACL rules. A backend claims only
+what it really does on its hardware (`agent/capabilities.py`), so the controller offers nothing that would silently
+do nothing; an operator can withhold more (`FAKE_FEATURES_OFF`).
 
 Status: working against a UniFi Network 10.6 lab controller and a UDM Pro on Network 11.2, with two Cisco
 Catalyst 3850s behind it (a 3850-24T posing as a USW Pro 24, a 3850-12XS as a USW Pro Aggregation), including

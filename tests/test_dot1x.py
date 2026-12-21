@@ -229,7 +229,8 @@ class DriftTest(unittest.TestCase):
         desired, _ = render(OFF)
         running = "interface TenGigabitEthernet2/0/7\n authentication port-control auto\n authentication open\n" \
                   " dot1x pae authenticator\n"
-        found = drift.diff({"TenGigabitEthernet2/0/7": desired["TenGigabitEthernet2/0/7"]}, running, "")
+        found = drift.diff({"TenGigabitEthernet2/0/7": desired["TenGigabitEthernet2/0/7"], "@dot1x": desired["@dot1x"]},
+                           running, "")
         self.assertIn("unwanted: authentication open", found["TenGigabitEthernet2/0/7"])
         self.assertIn("unwanted: dot1x pae", found["TenGigabitEthernet2/0/7"])
 

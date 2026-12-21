@@ -405,6 +405,7 @@ implements `tick()`, `table()` and `apply(system_cfg)`, and overrides what its h
 | `apply(system_cfg)` | configure the switch; True, False (refused lines) or None (broke off); the cfgversion is reported only after True. A PoE backend applies the `poe` lines with `apply_poe()` |
 | `adopted()`, `adopt_guard(login, url)`, `reboot(reply)`, `shell` | a new adoption; refusing one; the controller's Restart (None: nothing to restart, the agent restarts its uptime); the SSH console |
 | `features`, `limits`, `capabilities()` | the claims: the inform's capability fields are computed from these alone |
+| `optional`, `withhold(names)` | the features an operator may withhold (`FAKE_FEATURES_OFF`; None: any) and withholding them: not claimed, and the backend leaves the switch's own setting for them alone |
 | `command(reply)` | a controller `cmd`, dispatched to `locate(on)`, `power_cycle(port)`, `port_recovery(port)`, `clear_counters(port or None)`, `block_client(mac, on)`; the rest is logged as not supported |
 | `blocked_sta(text, apply)` | the controller's blocked clients from every setparam ("Blocked clients"); the default ignores them |
 | `poe_ports()`, `poe_budget()`, `poe_status()`, `set_poe_mode(port, mode)` | which ports have PoE and their `poe_caps`, the budget in watts, per-port readings (mode, power on, class, W, V, mA), and setting a mode (`auto`, `off`, `pasv24`, `passthrough`) |

@@ -129,6 +129,7 @@ class Backend(abc.ABC):
     which the SSH server calls from its own thread."""
 
     features = frozenset()     # capabilities.FEATURES names this backend honours
+    optional = None            # features an operator may withhold (FAKE_FEATURES_OFF); None: any of them
     limits = {}                # switch_caps counts; 0 or absent leaves a count out
     table_stale = False        # True while table() repeats an old reading (rates then repeat instead of reading 0)
     shell = None               # an async callable(process) giving an SSH login the switch's CLI, or None
@@ -177,6 +178,18 @@ class Backend(abc.ABC):
         """The controller's Restart. True when the switch is restarting, False when the backend refused, None when
         there is nothing to restart (the agent then only restarts its reported uptime)."""
         return None
+
+    def withhold(self, names):
+        """Stop claiming these features (FAKE_FEATURES_OFF): the controller then sends nothing for them, and a
+        backend leaves the switch's own setting for them alone. Raises ValueError for a feature the backend does
+        not claim or cannot leave alone (`optional`)."""
+        names = set(names)
+        allowed = self.features if self.optional is None else self.features & self.optional
+        bad = sorted(names - allowed)
+        if bad:
+            raise ValueError(f"FAKE_FEATURES_OFF: {', '.join(bad)} cannot be withheld by this backend; it can withhold "
+                             f"{', '.join(sorted(allowed)) or 'nothing'}")
+        self.features = frozenset(self.features - names)
 
     # --- controller commands -----------------------------------------------------------------------------------
     def capabilities(self):

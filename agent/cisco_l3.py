@@ -24,7 +24,8 @@ import re
 POOL = "UNIFI-{vid}"
 ISOLATE = "UNIFI-ISOLATE-{vid}"
 SVI_RE = re.compile(r"Vlan(\d+)$")
-SET_LINE_RE = re.compile(r"ip helper-address \S+|ip access-group \S+ (?:in|out)")
+# Only the agent's own access lists (UNIFI-ACL, UNIFI-ISOLATE-<vlan>): an operator's access group on a port stays.
+SET_LINE_RE = re.compile(r"ip helper-address \S+|ip access-group UNIFI-\S+ (?:in|out)")
 
 
 def parse(kv):

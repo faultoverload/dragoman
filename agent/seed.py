@@ -65,8 +65,10 @@ class FirstPush:
         return self._held and self.policy == "hold"
 
     def _save(self):
-        with open(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+        tmp = self.path + ".tmp"   # a stop mid-write keeps the previous state
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
             json.dump({"held": self._held}, fh)
+        os.replace(tmp, self.path)
 
     def adopted(self):
         # Under FIRST_PUSH=apply nothing is held, and nothing is marked: switching to hold later must not hold an

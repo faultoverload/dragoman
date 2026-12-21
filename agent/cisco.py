@@ -157,8 +157,13 @@ def qos_softmax(value=None):
     return n
 
 
+# The parsed port keys of each optional edge-port feature (cisco_edgeport.py), dropped when it is withheld.
+WITHHELD_PORT_KEYS = {"lldp-med": ("lldpmed.opmode", "lldpmed.topology_notify", "voice"),
+                      "loop-protection": ("keepalive",), "egress-rate-limit": ("egress_rate_limit_kbps",)}
+
+
 def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, blocked=None, own_macs=frozenset(),
-           radius=(None, None)):
+           radius=(None, None), features=None):
     """Desired IOS config as blocks: "global" (sent line by line), "@stp", "@egress" and "@dot1x" (global blocks
     sent whole when they change), one block per mapped interface, a "Port-channelN" block per aggregation, "late"
     (global lines sent after the interfaces), "monitor" (SPAN lines) and the set blocks "mrouter" and "blocked"
@@ -166,9 +171,18 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
     index of the uplink port (CISCO_UPLINK), which DHCP snooping trusts and 802.1X never closes. `blocked` is the
     controller's blocked clients (None: not known yet, the switch's drop entries are left alone) and `own_macs` the
     switch's own addresses in IOS's dotted form, which are never dropped. `radius` is (CISCO_RADIUS_VRF,
-    CISCO_RADIUS_SOURCE). Returns (blocks, notes); commands() turns two of these into the IOS commands between
-    them."""
+    CISCO_RADIUS_SOURCE). `features` is what the backend claims (None: all): the translator of an optional feature
+    the operator withholds is skipped, and its blocks left out, so nothing is written or removed for it. Returns
+    (blocks, notes); commands() turns two of these into the IOS commands between them."""
     out, notes = {}, []
+    claimed = (lambda name: True) if features is None else features.__contains__
+    # Port keys of the withheld edge-port features (the controller sends the voice line even without the LLDP-MED
+    # claim, so it is dropped here, not left to the controller).
+    drop = {k for f, keys in WITHHELD_PORT_KEYS.items() if not claimed(f) for k in keys}
+    if drop:
+        cfg = dict(cfg, ports={i: {k: v for k, v in p.items() if k not in drop} for i, p in cfg["ports"].items()})
+    if not claimed("dot1x"):
+        cfg = dict(cfg, dot1x=None)
     member_of, masters, span, lag_notes = lagmirror.plan(cfg["ports"], port_names)
     notes += lag_notes
     g = ["lldp run"]   # UniFi draws its topology from LLDP; IOS-XE has it off by default
@@ -176,12 +190,13 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
         g.append(f"qos queue-softmax-multiplier {softmax}")
     elif softmax == 0:   # IOS refuses the bare "no" form (Incomplete command); 100 is its default and not shown
         g.append("qos queue-softmax-multiplier 100")
-    svis, l3_blocks, l3_vlans, l3_notes = cisco_l3.render(cfg["l3"], description)
+    svis, l3_blocks, l3_vlans, l3_notes = (cisco_l3.render(cfg["l3"], description) if claimed("l3-routing")
+                                           else ({}, {}, set(), []))
     notes += l3_notes
     for vid in sorted({int(d["id"]) for d in cfg["vlans"].values()} | l3_vlans):
         if vid != 1:
             g += [f"vlan {vid}"]   # a routed network's VLAN, even if no port carries it
-    acl_block, acl_notes = cisco_acl.render(cfg["acl"])
+    acl_block, acl_notes = cisco_acl.render(cfg["acl"]) if claimed("acl-ip") else (None, [])
     notes += acl_notes
     if cfg["qos"]:
         notes.append(f"QoS profiles {', '.join(cfg['qos'])} not translated (docs/cisco.md, \"QoS\")")
@@ -205,7 +220,8 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
         out["blocked"] = multicast.blocked_lines(blocked, vids, own_macs, notes)
     guarded = any(cisco_stp.bpdu_guard(cfg["ports"].get(i, {})) for i in range(1, len(port_names) + 1))
     out["@stp"] = cisco_stp.global_block(cfg, stp_mode, guarded, notes)
-    out["@egress"] = edgeport.egress_block(cfg, len(port_names))   # policy-maps before the ports that use them
+    if claimed("egress-rate-limit"):
+        out["@egress"] = edgeport.egress_block(cfg, len(port_names))   # policy-maps before the ports that use them
     auth = dot1x.checked(cfg.get("dot1x"), {int(d["id"]) for d in cfg["vlans"].values()}, notes)
     mab = False
     for idx, ifname in enumerate(port_names, start=1):
@@ -226,7 +242,7 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
             lines += edgeport.voice_lines(native, voice)
             lines += cisco_stp.port_lines(master, False)
         else:
-            lines += vlan_lines(native, tagged) + ["no switchport voice vlan"]
+            lines += vlan_lines(native, tagged) + (["no switchport voice vlan"] if claimed("lldp-med") else [])
             lines += cisco_stp.port_lines(master, bool(tagged))
         lines += cisco_site.port_lines(p) + site_if.get(ifname, [])
         if ifname.startswith("GigabitEthernet"):
@@ -260,10 +276,12 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
         block = lagmirror.channel_block(lag)
         out[block] = (vlan_lines(native, tagged) + cisco_stp.port_lines(cfg["ports"].get(master, {}), bool(tagged))
                       if native is not None else []) + site_if.get(block, []) + cisco_acl.port_lines(acl_block)
-    out["@dot1x"] = dot1x.global_block(auth, notes, *radius, mab=mab)
+    if claimed("dot1x"):
+        out["@dot1x"] = dot1x.global_block(auth, notes, *radius, mab=mab)
     out.update(svis)
     out.update(l3_blocks)
-    out["acl"] = acl_block
+    if acl_block is not None:
+        out["acl"] = acl_block
     out["late"] = late   # DHCP snooping starts only once its trusted port is set
     out["monitor"] = [l for session in sorted(span) for l in span[session]]
     return out, notes
@@ -286,14 +304,18 @@ def commands(desired, applied):
     cmds = []
     set_off, set_on = drift.set_changes(desired, applied)
     cmds += set_off
-    obj = {key: cisco_objects.changes(desired.get(key, []), applied.get(key, [])) for key in cisco_objects.KEYS}
+    # A key render() left out (its feature withheld) changes nothing, whatever the record holds.
+    obj = {key: cisco_objects.changes(desired[key], applied.get(key, [])) if key in desired else ([], [])
+           for key in cisco_objects.KEYS}
     early = obj["acl"][0] + obj["isolation"][0]
     removals = obj["routing"][1] + obj["dhcp-pools"][1]
     objects_late = (obj["routing"][0] + obj["dhcp-pools"][0] + [l for l in removals if l != "no ip routing"]
-                    + cisco_l3.removed_svis(desired, applied) + [l for l in removals if l == "no ip routing"]
+                    + (cisco_l3.removed_svis(desired, applied) if "routing" in desired else [])
+                    + [l for l in removals if l == "no ip routing"]
                     + obj["acl"][1] + obj["isolation"][1])
     for ifname, lines in desired.items():
-        gone = (policy.undo(applied.get(ifname), lines, drift.canonical) + dot1x.undo(applied.get(ifname), lines)
+        gone = (policy.undo(applied.get(ifname), lines, drift.canonical)
+                + (dot1x.undo(applied.get(ifname), lines) if dot1x.BLOCK in desired else [])
                 + cisco_l3.undo(applied.get(ifname), lines)
                 if drift.is_interface(ifname) else [])
         if gone:
@@ -390,6 +412,9 @@ class CiscoBackend(Backend):
         "isolation", "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "igmp-snooping-advanced",
         "vlan-access", "vlan-tagging", "overheating", "lldp-med", "egress-rate-limit", "loop-protection", "dot1x",
         "l3-routing", "acl-ip"})
+    # Features an operator may withhold (FAKE_FEATURES_OFF): render() then skips their translators, so the switch's
+    # own setting for them is left alone (docs/cisco.md, "Withheld features").
+    optional = frozenset({"lldp-med", "egress-rate-limit", "loop-protection", "dot1x", "l3-routing", "acl-ip"})
 
     def __init__(self, state_dir, mac=None):
         self.host = os.environ["CISCO_HOST"]
@@ -687,7 +712,7 @@ class CiscoBackend(Backend):
                          "are on the switch until they can")
                 blocked, own = None, frozenset()
         return render(parse_cfg(system_cfg), self.ports, self.stp_mode, self.uplink, self.softmax, blocked, own,
-                      self.radius)
+                      self.radius, self.features)
 
     def _own_macs(self):
         """The MAC addresses of the switch's own interfaces (ports, VLAN interfaces, management), as IOS writes them;
@@ -824,8 +849,10 @@ class CiscoBackend(Backend):
         return lifecycle.HELD
 
     def _write_record(self, record):
-        with open(os.open(self.applied_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+        tmp = self.applied_file + ".tmp"   # a stop mid-write keeps the previous record
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
             json.dump(record, fh, indent=1)
+        os.replace(tmp, self.applied_file)
         self._lags = lagmirror.members_from_record(record, self.ports)
 
     def adopted(self):

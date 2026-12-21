@@ -517,6 +517,10 @@ def main():
         ports = CiscoBackend(STATE_DIR, mac=MAC)
     else:
         ports = Ports()
+    off = [f for f in os.environ.get("FAKE_FEATURES_OFF", "").split(",") if f]
+    if off:
+        ports.withhold(off)   # settings.py checked the names against what this backend can withhold
+        log.info("not claimed (FAKE_FEATURES_OFF): %s", ", ".join(sorted(off)))
     lock = threading.Lock()
     adopt_now = threading.Event()
 

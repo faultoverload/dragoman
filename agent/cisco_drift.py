@@ -227,12 +227,14 @@ def compare(want_lines, have_lines):
     return out
 
 
-def leftovers(want_lines, have_lines):
+def leftovers(want_lines, have_lines, with_dot1x=True):
     """Port-policy lines the switch has that the agent would not write (storm control, isolation, port security
-    left over from an earlier config or typed by hand), 802.1X lines likewise, and layer 3 lines on an SVI, as the
-    commands that remove them. render() writes only the "on" form of these, so compare() alone never sees them."""
+    left over from an earlier config or typed by hand), 802.1X lines likewise (unless 802.1X is withheld), and the
+    agent's access groups and relay servers, as the commands that remove them. render() writes only the "on" form
+    of these, so compare() alone never sees them."""
     have, want = [l.strip() for l in have_lines], [l.strip() for l in want_lines]
-    return policy.undo(have, want, canonical) + dot1x.undo(have, want) + cisco_l3.undo(have_lines, want_lines)
+    return (policy.undo(have, want, canonical) + (dot1x.undo(have, want) if with_dot1x else [])
+            + cisco_l3.undo(have_lines, want_lines))
 
 
 def parse_running(text):
@@ -270,7 +272,7 @@ def diff(desired, running_text, vlan_text):
         if is_interface(key):
             have = sections.get(f"interface {key}", [])
             d = compare(lines, have) + [Diff(f"unwanted: {c[3:]}", "unwanted", line=c[3:])
-                                        for c in leftovers(lines, have)]
+                                        for c in leftovers(lines, have, dot1x.BLOCK in desired)]
             if not any(l.startswith("channel-group ") for l in lines):
                 # A port the controller does not aggregate: the block goes again, led by `no channel-group`
                 # (lagmirror.leaving_lines), before a channel that goes is removed. Removing the channel first
@@ -396,7 +398,8 @@ def live_base(desired, running_text, vlan_text, record, found=None):
         if is_interface(block) and block not in desired and f"interface {block}" in sections:
             base[block] = list(sections[f"interface {block}"])   # a port-channel or SVI the agent made: removed
     for key in cisco_objects.KEYS:   # the objects of these keys that the agent made are removed when unwanted
-        base[key] = cisco_objects.live(desired.get(key, []), record.get(key, []), sections)
+        if key in desired:            # (a key render() left out is a withheld feature: left alone)
+            base[key] = cisco_objects.live(desired[key], record.get(key, []), sections)
     base["monitor"] = _live_sessions(desired.get("monitor", []), record.get("monitor", []), top)
     for key in SET_BLOCKS:
         if key in desired:
@@ -459,8 +462,10 @@ class BootWatch:
         rebooted = self.boot is not None and boot > self.boot + BOOT_TOLERANCE
         if self.boot is None or abs(boot - self.boot) > BOOT_TOLERANCE:
             self.boot = boot
-            with open(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+            tmp = self.path + ".tmp"   # a stop mid-write keeps the previous boot time
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
                 json.dump({"boot": int(boot)}, fh)
+            os.replace(tmp, self.path)
         return rebooted
 
 

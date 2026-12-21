@@ -141,6 +141,11 @@ SPEC = [
             "The port of the agent's SSH server, which a controller's SSH adoption reaches on port 22 of "
             "`FAKE_IP`. Below 1024 the container needs `net.ipv4.ip_unprivileged_port_start=0`."),
     # Lifecycle
+    Setting("FAKE_FEATURES_OFF", None, "all", features,
+            "Features the backend honours but must not claim, a comma list of `capabilities.FEATURES` names: the "
+            "controller then offers and sends nothing for them, and the switch's own setting is left alone. The "
+            "Catalyst can withhold `lldp-med`, `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing` and "
+            "`acl-ip` (`docs/cisco.md`, \"Withheld features\").", empty_ok=True),
     Setting("FIRST_PUSH", "hold", "cisco", choice("hold", "apply"),
             "`hold`: the controller's first config after an adoption is applied only once it matches the switch; "
             "`apply`: as it comes (`docs/seed.md`)."),
@@ -296,6 +301,11 @@ def validate(env):
             except ValueError as exc:
                 errors.append(f"CISCO_QOS_SOFTMAX={env['CISCO_QOS_SOFTMAX']!r}: "
                               + (str(exc) if "IOS" in str(exc) else "must be 100-1200 or default"))
+        off = {f for f in env.get("FAKE_FEATURES_OFF", "").split(",") if f}
+        if off - cisco.CiscoBackend.optional:
+            errors.append(f"FAKE_FEATURES_OFF: the Catalyst backend cannot withhold "
+                          f"{', '.join(sorted(off - cisco.CiscoBackend.optional))}; it can withhold "
+                          f"{', '.join(sorted(cisco.CiscoBackend.optional))}")
         import cisco_dot1x
         try:
             cisco_dot1x.settings(env.get("CISCO_RADIUS_VRF", ""), env.get("CISCO_RADIUS_SOURCE", ""))
