@@ -41,14 +41,18 @@ What the controller uses from them, as far as tested:
 ## Adoption
 
 1. An unadopted device informs with the default key `ba86f2bbe107c7c57eb5f2690775c712`; the controller answers
-   HTTP 404 and lists it as pending (state 2).
+   HTTP 404 and lists it as pending (`state` 2 in its device API).
 2. On Adopt, the controller logs in over SSH with `ubnt` / `ubnt` and runs
    `/usr/bin/syswrapper.sh set-adopt <inform-url> <authkey>`. Its SSH client offers no ed25519 host keys (the
    agent's server has RSA and ECDSA keys) and needs older key exchanges. If this step fails the device is marked
    ADOPT_FAILED and its default-key informs are rejected until the device is deleted in the controller, which then
    answers the next inform with `setdefault`.
-3. The next inform, under the new key, gets `setparam` with `mgmt_cfg` (authkey, cfgversion, inform URL) and
-   `system_cfg`. The device reports the cfgversion it has applied; from then on it is Connected (state 1).
+3. The next inform, under the new key, gets `setparam` with `mgmt_cfg` (cfgversion, STUN and management URLs) and
+   `system_cfg`. The device reports the cfgversion it has applied; from then on it is Connected (`state` 1 in the
+   device API). In the agents' message logs the first `setparam` from the lab's 10.6.109 carried no `authkey` in
+   `mgmt_cfg` (the key came only over SSH), the UDM's 11.2.51 sent one with `authkey` and no `system_cfg`, and
+   neither carried an inform URL. `tests/fixtures/replay/` holds the lab's adoption, a config change and a
+   forget, scrubbed (docs/testing.md).
 
 The controller accepted locally administered MACs (`02:…`) in these tests; Protect has started refusing
 non-Ubiquiti MACs, so use a Ubiquiti OUI.

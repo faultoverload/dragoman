@@ -2,8 +2,9 @@
 """The agent: a UniFi switch as far as the controller can tell (README.md).
 
 It speaks the inform protocol (inform.py) like a real switch: it reports in with the default key until the
-controller adopts it, takes the authkey and config the controller sends (setparam), then keeps reporting with
-made-up but plausible port counters. Nothing here touches real hardware.
+controller adopts it, takes the authkey and config the controller sends (setparam), then keeps reporting what its
+backend reads: made-up but plausible port counters from the simulated switch here, a real switch's from
+cisco.py (FAKE_BACKEND=cisco). This module itself touches no hardware.
 
 The payload copies the fields a real USW-Pro-24-PoE sends (captured from a live switch and decoded with
 tools/decode-pcap.py); every identifying value is invented. State (key, cfgversion, the controller's
