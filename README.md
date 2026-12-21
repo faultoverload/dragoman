@@ -37,10 +37,11 @@ API key that can change anything on the controller. Run it on a host only you ca
 ## How it was written
 
 The code, tests and docs were written by Claude, Anthropic's model, working in Claude Code. The maintainer chose
-what to build, reviewed the work and ran it on real equipment. Commits are authored by the maintainer with Claude
-as co-author. What the docs call proven was run against a Catalyst 3850 and a real controller, with the IOS
-version and controller version given. What could not be tested (802.1X with a real supplicant, LACP with a
-partner, optics with DOM) is marked as not proven. Treat it as you would any code from a stranger: read what it will send before you let it send it.
+what to build, reviewed the work and ran it on real equipment. Commits are authored by the maintainer with Claude as
+co-author. What the docs call proven was run against a Catalyst 3850 and a real controller, with the IOS version and
+controller version given. What could not be tested (802.1X with a real supplicant, LACP with a partner, optics with
+DOM) is marked as not proven. Treat it as you would any code from a stranger: read what it will send before you let
+it send it.
 
 ## How it works
 
@@ -75,7 +76,7 @@ partner, optics with DOM) is marked as not proven. Treat it as you would any cod
 ## Running the agent
 
 One container per switch, next to (or with a route to) the controller, from the image in `agent/`
-(`docker build -t dragoman agent/`, or the one CI publishes for a version tag). All settings are
+(`ghcr.io/wmcparla/dragoman:<version>` for a release, or `docker build -t dragoman agent/`). All settings are
 environment variables; `docs/deploy.md` has the table of every one, a compose example (`examples/`), the networking
 (informs, the published adoption SSH port, `DEVICE_IP`), secrets and the health check. The agent checks every setting
 before it starts and exits with code 78, one line per problem, on a wrong one. Manage a Catalyst through its

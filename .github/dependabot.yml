@@ -1,0 +1,12 @@
+# Weekly update pull requests for the pinned actions in ci.yml and the agent image's pinned base. The agent's
+# Python packages are pinned with hashes in agent/requirements.txt and updated by hand (its header says how).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /agent
+    schedule:
+      interval: weekly
