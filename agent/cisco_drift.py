@@ -45,6 +45,7 @@ FAMILIES = [
     (r"spanning-tree mode", r"\S+", None),
     (r"spanning-tree vlan \S+ priority", r"\d+", "32768"),
     (r"channel-group", r".+", None),
+    (r"system mtu", r"\d+", "1500"),
 ]
 _FAM = [(re.compile(rf"(?P<key>{k})(?: (?P<val>{v}))?"), d) for k, v, d in FAMILIES]
 

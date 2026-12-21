@@ -33,9 +33,16 @@ blocks that went through are recorded. `CISCO_APPLY=0` logs the commands instead
 | Storm control, isolation, port security | see Port policy |
 | Aggregation (`opmode=aggregate`, `lag=<id>`) | `interface Port-channel<id>` carrying the master's VLAN and spanning-tree lines; each member gets the same VLAN lines plus `channel-group <id> mode active` (below) |
 | Mirror (`opmode=mirror`, `mirror_port=<src>` on the destination) | `monitor session <dst port number> source interface <src> both` and `destination interface <dst>` |
+| Port disabled (`switch.port.N.status=disabled`) | `shutdown`; every other port gets `no shutdown` |
+| Jumbo frames | `system mtu 9198`, off: `system mtu 1500` |
+| DHCP snooping | `ip dhcp snooping vlan <carried VLANs>`, `no ip dhcp snooping information option`, `ip dhcp snooping`, `ip dhcp snooping trust` on the uplink; off: `no ip dhcp snooping`, `no ip dhcp snooping vlan 1-4094` |
+| IGMP snooping per VLAN | `ip igmp snooping vlan N` / `no ip igmp snooping vlan N`, `... immediate-leave`, `... querier address <ip>` |
 | (always) | `lldp run`; `switchport nonegotiate` on every port (no DTP toward UniFi switches) |
 
-Logged, not translated yet: locate and power-cycle.
+Logged, not translated yet: locate and power-cycle, DHCP guard server addresses (IOS trusts ports, not servers;
+snooping with the uplink trusted is the nearest match), 802.1X (needs a RADIUS server, a key the agent would have
+to print to log, and per-port modes that can lock clients out), and IGMP report suppression / unknown-multicast
+flooding.
 
 Not saved by default: saving is the operator's decision. With `CISCO_SAVE=1` the agent runs `write memory` after
 every push IOS took without an error, never after a partial one. Unsaved, a reboot returns the switch to its
@@ -70,6 +77,23 @@ Reporting: the port table is read back from the last applied config, no extra st
 These are the fields the controller's own web code reads (`aggregated_by`, `aggregate_num_ports`, `lag_idx`); they
 were found there, not captured from a real switch, and the simulated switch reports them too (not yet seen on a
 running controller). Link state is still each port's own.
+
+## Port disable and site settings
+
+`agent/cisco_site.py` holds the port-disable and site-setting translation. Each setting renders in both its on and
+off form, so a change back needs no bookkeeping. DHCP snooping needs `CISCO_UPLINK`: without a trusted port it
+would drop every DHCP offer, so the agent logs a note and leaves it alone. Its enable lines are sent after the
+interface blocks, so the uplink is trusted before snooping starts. UniFi sends `dhcp_snoop` enabled by default, and
+every port but the uplink gets `no ip dhcp snooping trust`, so a trust made by hand is undone: on a switch with a
+DHCP server behind any other port, turn DHCP snooping off in UniFi before turning applying on. The IGMP keys were not observed in the lab controller (docs/protocol.md), so that path
+is tested against a production capture only.
+
+Proven on the 3850-12XS (IOS-XE 16.12.07), each command and its undo: `shutdown` / `no shutdown` (status
+`disabled`, then `notconnect`), `system mtu 9198` / `1500` (`show system mtu` follows at once, no reload),
+`ip dhcp snooping` with a VLAN list that includes VLANs the switch does not have, `no ip dhcp snooping information
+option`, `ip dhcp snooping trust`, `no ip dhcp snooping vlan 1-4094`, `ip igmp snooping vlan N immediate-leave`,
+`ip igmp snooping vlan N querier address <ip>`. `ip igmp snooping vlan N querier` without an address is accepted
+but does not appear in the running config, so it is not sent.
 
 
 On a switch whose uplink is a UniFi switch, turn off `lldp transmit` and `cdp enable` on the uplink: otherwise the

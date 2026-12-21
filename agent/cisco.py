@@ -29,6 +29,7 @@ import cisco_session as session
 import cisco_stp
 import cisco_portpolicy as policy
 import cisco_lagmirror as lagmirror
+import cisco_site
 
 log = logging.getLogger("fakeswitch.cisco")
 
@@ -75,9 +76,9 @@ def parse_cfg(text):
         m = re.fullmatch(r"switch\.vlan\.(\d+)\.port\.(\d+)\.mode", k)
         if m:
             ports.setdefault(int(m.group(2)), {}).setdefault("vlan_modes", {})[int(m.group(1))] = v
-    return {"vlans": vlans, "ports": ports, "stp_status": kv.get("switch.stp.status"),
-            "stp_version": kv.get("switch.stp.version"), "stp_priority": kv.get("switch.stp.priority"),
-            "hostname": kv.get("resolv.host.1.name")}
+    return {"vlans": vlans, "ports": ports, "site": cisco_site.parse(kv, vlans),
+            "stp_status": kv.get("switch.stp.status"), "stp_version": kv.get("switch.stp.version"),
+            "stp_priority": kv.get("switch.stp.priority"), "hostname": kv.get("resolv.host.1.name")}
 
 
 def port_vlans(cfg, idx):
@@ -108,10 +109,12 @@ def vlan_lines(native, tagged):
             f"switchport trunk native vlan {native}", f"switchport trunk allowed vlan {allowed}"]
 
 
-def render(cfg, port_names, stp_mode="rapid-pvst"):
+def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None):
     """Desired IOS config as blocks: "global" (sent line by line), "@stp" (a global block sent whole when it
-    changes), one block per mapped interface, a "Port-channelN" block per aggregation, and "monitor" (SPAN lines).
-    Returns (blocks, notes); commands() turns two of these into the IOS commands between them."""
+    changes), one block per mapped interface, a "Port-channelN" block per aggregation, "late" (global lines sent
+    after the interfaces) and "monitor" (SPAN lines). `uplink` is the UniFi index of the uplink port
+    (CISCO_UPLINK), which DHCP snooping trusts. Returns (blocks, notes); commands() turns two of these into the IOS
+    commands between them."""
     out, notes = {}, []
     member_of, masters, span, lag_notes = lagmirror.plan(cfg["ports"], port_names)
     notes += lag_notes
@@ -120,6 +123,9 @@ def render(cfg, port_names, stp_mode="rapid-pvst"):
         if int(d["id"]) != 1:
             g += [f"vlan {d['id']}"]
     g += policy.global_lines(cfg)
+    site_g, late, site_if, site_notes = cisco_site.site_lines(cfg, dict(enumerate(port_names, start=1)), uplink)
+    g += site_g
+    notes += site_notes
     out["global"] = g
     guarded = any(cisco_stp.bpdu_guard(cfg["ports"].get(i, {})) for i in range(1, len(port_names) + 1))
     out["@stp"] = cisco_stp.global_block(cfg, stp_mode, guarded, notes)
@@ -138,6 +144,7 @@ def render(cfg, port_names, stp_mode="rapid-pvst"):
         else:
             lines += vlan_lines(native, tagged)
         lines += cisco_stp.port_lines(master, None if native is None else bool(tagged))
+        lines += cisco_site.port_lines(p) + site_if.get(ifname, [])
         if ifname.startswith("GigabitEthernet"):
             if p.get("autoneg") == "disabled" and p.get("speed"):
                 if p["speed"] in ("10", "100", "1000"):
@@ -160,6 +167,7 @@ def render(cfg, port_names, stp_mode="rapid-pvst"):
         native, tagged = port_vlans(cfg, master)
         out[lagmirror.channel_block(lag)] = vlan_lines(native, tagged) + cisco_stp.port_lines(
             cfg["ports"].get(master, {}), bool(tagged)) if native is not None else []
+    out["late"] = late   # DHCP snooping starts only once its trusted port is set
     out["monitor"] = [l for session in sorted(span) for l in span[session]]
     return out, notes
 
@@ -170,7 +178,8 @@ def commands(desired, applied):
       * policy lines that went away are removed first, while the VLANs they name still exist on the port;
       * global lines, then "@" blocks (sent whole: the MST region is a sub-mode);
       * a changed SPAN session is removed before it is rebuilt (a second `source` line adds, not replaces);
-      * a port-channel is built before its members join, and members leave before the channel goes."""
+      * a port-channel is built before its members join, and members leave before the channel goes;
+      * "late" global lines follow the interfaces (DHCP snooping needs its trusted port first)."""
     cmds = []
     for ifname, lines in desired.items():
         gone = policy.undo(applied.get(ifname), lines) if drift.is_interface(ifname) else []
@@ -193,6 +202,7 @@ def commands(desired, applied):
             lines = lagmirror.leaving_lines(applied.get(ifname), lines)
             cmds += [f"interface {ifname}"] + [f" {l}" for l in lines] + [" exit"]
     cmds += lagmirror.removed_channels(desired, applied)
+    cmds += [l for l in desired.get("late", []) if l not in applied.get("late", [])]
     return cmds + span_on
 
 
@@ -221,6 +231,7 @@ class CiscoBackend:
         self.password = os.environ["CISCO_PW"]
         self.ports = expand_ports(os.environ["CISCO_PORTS"])
         self.apply_enabled = os.environ.get("CISCO_APPLY", "0") == "1"
+        self.uplink = int(os.environ.get("CISCO_UPLINK", "0") or 0) or None   # UniFi port number, or None
         self.save = os.environ.get("CISCO_SAVE", "0") == "1"
         self.ssh_timeout = 15   # seconds to wait for any answer from the switch's CLI
         self.boot = drift.BootWatch(state_dir)
@@ -289,7 +300,7 @@ class CiscoBackend:
             })
         # The uplink (the port toward the gateway, whose speed UniFi shows for the device): CISCO_UPLINK names the
         # UniFi port; otherwise the up port that has learned the most MAC addresses, i.e. the one facing the network.
-        fixed = int(os.environ.get("CISCO_UPLINK", "0") or 0)
+        fixed = self.uplink or 0
         live = [r for r in rows if r["up"]]
         up = next((r for r in rows if r["port_idx"] == fixed), None) if fixed else \
             max(live, key=lambda r: r["mac_table_count"], default=None)
@@ -397,7 +408,7 @@ class CiscoBackend:
             return {}
 
     def _render(self, system_cfg):
-        return render(parse_cfg(system_cfg), self.ports, self.stp_mode)
+        return render(parse_cfg(system_cfg), self.ports, self.stp_mode, self.uplink)
 
     def apply(self, system_cfg):
         """Push what changed since the last apply. Returns what _send returns, or True when nothing was sent."""
