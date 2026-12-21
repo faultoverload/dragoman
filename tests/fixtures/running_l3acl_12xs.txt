@@ -1,0 +1,69 @@
+! The layer 3 and ACL parts of `show running-config` on a 3850-12XS (IOS-XE 16.12.07) after the agent pushed the
+! render of system_cfg_l3_relay_acl_qos.txt for the cages Te2/1/1-2, as IOS printed them (padding, port names,
+! trailing spaces kept); the DHCP pool and excluded addresses from the render of system_cfg_l3_dhcp_server.txt.
+Building configuration...
+
+Current configuration : 9999 bytes
+!
+hostname lab-switch
+!
+ip routing
+!
+ip dhcp excluded-address 198.18.13.1 198.18.13.99
+ip dhcp excluded-address 198.18.13.200 198.18.13.254
+!
+ip dhcp pool UNIFI-3913
+ network 198.18.13.0 255.255.255.0
+ default-router 198.18.13.1 
+ dns-server 198.18.13.53 
+ lease 0 1
+!
+interface TenGigabitEthernet2/1/1
+ switchport trunk allowed vlan 1,30,3913,4040
+ switchport mode trunk
+ switchport nonegotiate
+ ip access-group UNIFI-ACL in
+!
+interface TenGigabitEthernet2/1/2
+ switchport trunk allowed vlan 1,30,3913,4040
+ switchport mode trunk
+ switchport nonegotiate
+ ip access-group UNIFI-ACL in
+!
+interface Vlan1
+ ip address 192.0.2.12 255.255.255.0
+!
+interface Vlan3913
+ description l3acl-test
+ ip address 198.18.13.1 255.255.255.0
+ ip helper-address 198.18.99.2
+ ip helper-address 198.18.99.3
+ ip access-group UNIFI-ISOLATE-3913 in
+ ip access-group UNIFI-ISOLATE-3913 out
+!
+interface Vlan4040
+ description Inter-VLAN routing
+ ip address 198.18.253.2 255.255.255.0
+!
+ip route 0.0.0.0 0.0.0.0 198.18.253.1
+ip route 192.0.2.0 255.255.255.0 Vlan3913
+ip route 198.51.100.0 255.255.255.0 198.18.13.10
+ip route 203.0.113.128 255.255.255.128 Null0
+!
+ip access-list extended UNIFI-ACL
+ 10 deny   tcp 203.0.113.0 0.0.0.255 198.51.100.0 0.0.0.255 eq 443
+ 20 permit ip 198.18.13.0 0.0.0.255 any
+ 30 deny   udp any 198.51.100.0 0.0.0.127
+ 40 deny   tcp host 192.0.2.10 eq 5353 host 198.51.100.7 eq domain
+ 50 deny   udp host 192.0.2.10 eq 5353 host 198.51.100.7 eq domain
+ 60 deny   tcp host 192.0.2.10 eq 5353 host 198.51.100.7 eq 853
+ 70 deny   udp host 192.0.2.10 eq 5353 host 198.51.100.7 eq 853
+ 80 deny   tcp host 192.0.2.11 eq 5353 host 198.51.100.7 eq domain
+ 90 deny   udp host 192.0.2.11 eq 5353 host 198.51.100.7 eq domain
+ 100 deny   tcp host 192.0.2.11 eq 5353 host 198.51.100.7 eq 853
+ 110 deny   udp host 192.0.2.11 eq 5353 host 198.51.100.7 eq 853
+ 120 permit ip any any
+ip access-list extended UNIFI-ISOLATE-3913
+ 10 permit ip any any
+!
+end

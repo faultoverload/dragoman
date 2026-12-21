@@ -44,9 +44,9 @@ Still not read, so still made up: `autoneg` (the oper
 is not trusted). `dot1x_mode` and `dot1x_status` come from the controller's config and `show authentication
 sessions` (802.1X, below). `satisfaction` is computed from the counters, `anomalies` and `error_disabled` come from
 the CLI (Alerts and aggregation state, below), and the capability masks from what the translator honours
-(`docs/protocol.md`, "Capabilities": the Catalyst claims `fw_caps` 1025, `feature_caps` 68690942, `stp_caps` 3,
-`storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 for its sensor-backed `overheating`, and channels up to half
-its mapped ports).
+(`docs/protocol.md`, "Capabilities": the Catalyst claims `fw_caps` 1025, `feature_caps` 68690943, `stp_caps` 3,
+`storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 for its sensor-backed `overheating`, channels up to half
+its mapped ports, 64 routed networks, 256 routes and 64 IPv4 ACL rules).
 
 Found while checking counters, not fixed here: on IOS-XE 16.12 the oper model's `in-unicast-pkts` is the total of
 packets received (it equals the CLI's "packets input"), and `in-broadcast-pkts` includes the multicasts (CLI:
@@ -97,11 +97,14 @@ agent pushes it again after 30 s, then 60, 120, ... up to 10 minutes (`docs/prot
 | Blocked clients (`blocked_sta`, `block-sta` / `unblock-sta`) | `mac address-table static <mac> vlan N drop` in every VLAN of the config (below) |
 | Voice VLAN, LLDP-MED, egress rate limit, loop protection | `switchport voice vlan`, `lldp med-tlv-select`, a shaping policy per port, `keepalive` (see Edge ports) |
 | 802.1X and its RADIUS servers | `radius server unifi-N`, `aaa group server radius unifi`, `aaa authentication dot1x default group unifi`, `dot1x system-auth-control`, per port `authentication ...`, `mab`, `dot1x pae authenticator` (see 802.1X) |
+| Networks routed on the switch, switch static routes, DHCP server and relay, Isolate Network | `ip routing`, an SVI per network, `ip route`, `ip dhcp pool`, `ip helper-address`, an isolation access list (Layer 3, below) |
+| Switch ACL rules (IPv4) | the access list `UNIFI-ACL` on every mapped port and port-channel, inbound (Switch ACL rules, below) |
 | (always) | `lldp run`; `switchport nonegotiate` on every port (no DTP toward UniFi switches) |
 
 PoE lines (`poe=…`) are ignored: the tested Catalysts have none, so a PoE-powered UniFi switch cannot sit behind
 one of their ports. Logged, not translated yet: DHCP guard server addresses (IOS trusts ports, not servers;
-snooping with the uplink trusted is the nearest match) and the IGMP settings listed under Multicast.
+snooping with the uplink trusted is the nearest match), MAC ACL rules and QoS profiles (neither is claimed; below)
+and the IGMP settings listed under Multicast.
 
 Not saved by default: saving is the operator's decision. With `CISCO_SAVE=1` the agent runs `write memory` after
 every push IOS took without an error, never after a partial one. Unsaved, a reboot returns the switch to its
@@ -483,6 +486,104 @@ VLAN, ports in mac_based and force_unauthorized), with `CISCO_RADIUS_VRF=Mgmt-vr
 Not proven: a supplicant or a MAB host on a port, the Fallback VLAN and a RADIUS-assigned VLAN at work, 802.1X on a
 trunk with traffic. The 12XS has no link to test them on.
 
+## Layer 3
+
+`agent/cisco_l3.py`, the keys in `docs/protocol.md` ("Layer 3, ACL rules and QoS"). The agent claims L3 routing, so
+the controller offers the Catalyst as a network's router (Inter-VLAN routing on the switch) and as the device of a
+switch static route. Nothing is rendered while `switch.routing_enabled` is false.
+
+| UniFi | IOS |
+|---|---|
+| `switch.routing_enabled=true` | `ip routing` |
+| each `switch.routing_interface.N` (the routed networks and the controller's transit, VLAN 4040) | `vlan <id>` (even if no port carries it), `interface Vlan<id>` with `description <name>`, `ip address <ip> <mask>`, `no shutdown` |
+| `opmode=dhcp_relay`, `dhcp_relay.K.ip` | `ip helper-address <ip>` per server on the SVI |
+| `opmode=dhcp_server`, `dhcp_server.*` | `ip dhcp pool UNIFI-<vlan>` with `network`, `default-router`, `dns-server`, `lease <d> <h> [<m>]`; `ip dhcp excluded-address` for the rest of the subnet (IOS leases from all of it otherwise) and for the SVI's own address if it lies in the range |
+| `purpose=guest` (Isolate Network) | `ip access-list extended UNIFI-ISOLATE-<vlan>`: `deny` to and from each other network routed on the switch, then `permit ip any any`; applied `in` and `out` on the network's SVI |
+| `route.K` with `gateway=<ip>` / `gateway=Null0` / `interface=<id>` | `ip route <prefix> <mask> <ip>` / `... Null0` / `... Vlan<id of that network>`; the transit's route 1 is the switch's default route |
+
+Decisions:
+- **Only what the agent made is removed.** `ip routing`, routes, excluded addresses, pools, SVIs and access lists
+  that the applied record holds and the controller no longer wants are removed (`no ...`); the same lines made by
+  hand are not. The order: access lists exist before an interface names them; routes and pools follow the SVIs;
+  removed routes go before their SVI, `no ip routing` after the last SVI, a removed access list after the
+  interfaces stopped naming it (`cisco_objects.py`, `commands()`).
+- **VLAN 1 is never routed by the agent**: its SVI is the Catalyst's own in-band address in the base config, and
+  UniFi keeps its default network on the gateway. VLANs 1002-1005 are IOS's.
+- **The default route** via the transit goes into the global table. The agent's own management is in Mgmt-vrf on
+  Gi0/0 and is not affected. IOS installs the route only while `Vlan4040` is up, i.e. while a port carrying VLAN
+  4040 has a link: until the operator allows VLAN 4040 on the uplink (UniFi leaves that to them), the switch routes
+  between its networks and has no way out, as a real UniFi switch in that state.
+- **Isolate Network** keeps the network from the other networks this switch routes, both ways (the outbound list
+  catches traffic routed into the network). The transit is left open: the gateway is the network's way out and,
+  for networks the gateway routes, decides itself (disunified's reading, NOTICE). DHCP relay answers come from the
+  switch itself and are not filtered by the outbound list.
+- **Not done:** route distances (the controller does not push them), OSPF, BGP, routed ports and VRRP (not claimed:
+  OSPF and BGP need their own bits and a routing daemon config the agent would have to translate, routed ports
+  `no switchport` on a mapped port, VRRP a second switch), `switch.netconf.public.*` (unused).
+
+IOS behaviour this relies on, proven on the 3850-12XS (16.12.07), each with its removal: `ip routing`; an SVI with
+`ip address`, two `ip helper-address`, a description, `ip access-group <name> in` and `out` (a new SVI is up without
+`no shutdown`; IOS shows neither); `ip route` via a next hop, to `Null0` and out of `Vlan<id>` (shown as typed; the
+next-hop route is installed only once the next hop is reachable); `ip dhcp excluded-address` (shown as typed) and
+`ip dhcp pool` (`default-router` and `dns-server` shown with a trailing space, `lease 0 1 0` as `lease 0 1`);
+`no ip helper-address <ip>` removes that one server; `no interface Vlan<id>`, `no ip dhcp pool`, `no ip routing`.
+The agent's own render and push, through the controller's three captured configs on two spare interfaces of the 12XS
+(`Te2/1/1-2`, no module fitted, not in `CISCO_PORTS`): routed network with DHCP server, then relay with isolation
+and ACL rules, an ACL change, a reorder, hand changes found by the drift check and put back, and the removal of all
+of it; after each step the drift check found nothing, and nothing was left behind.
+
+## Switch ACL rules
+
+`agent/cisco_acl.py`. A UniFi switch applies its ACL rules to every port, inbound. The IPv4 rules become one extended
+access list, `UNIFI-ACL`, in the controller's order, ending in `permit ip any any` (UniFi's rules allow what they do
+not match; an IOS list denies it), applied as a port ACL (`ip access-group UNIFI-ACL in`) on every mapped port and
+port-channel (and its members, which IOS accepts). Routed traffic is filtered as it enters the switch on a port.
+
+| `switch.acl.ip.N` | ACL entry |
+|---|---|
+| `action=permit` / `deny` | `permit` / `deny` |
+| `type=ip` / `tcp` / `udp` | `ip` / `tcp` / `udp` |
+| `src.ip` / `dst.ip`: `any`, an address /32, a CIDR | `any`, `host <ip>`, `<network> <wildcard>` (host bits dropped: a network side arrives as its gateway's address) |
+| `.port=<n>`; `.port_range=a-b` (`1-65535` = any) | `eq <n>`; `range a b`; nothing |
+
+- **IOS drops an entry equal to one the list holds, without a word** (16.12; seen when a first version rewrote a
+  changed list by sequence number: every entry that moved up was lost, and the push reported no error). So the
+  list is written without sequence numbers, compared by the order of its entries, and changed in place: renumbered
+  with spacing 1000 (`ip access-list resequence UNIFI-ACL 1000 1000`), the longest run of entries old and new share
+  stays, each new entry goes in right after the kept entry before it (so it applies before the entry it replaces is
+  deleted), the rest is deleted, and the list is renumbered 10, 20, ... An entry that only moves is deleted before it
+  is written again, the one moment an entry is missing. The list is never deleted while it applies, which would let
+  everything through. A rule that repeats an earlier one is written once.
+- IOS shows well-known ports by name (`eq domain`, `eq www`) and pads `deny`; the drift check compares numbers
+  (`cisco_objects.PORT_NAMES`, read from the 12XS for every named port).
+- **Limits.** The agent claims 64 rules (`max_custom_ip_acls`), the number the UI lets a user assign. The controller
+  expands a rule into one entry per protocol, address and port, so more than 512 entries (or a rule that cannot be
+  translated) are logged on every config and **no** list is applied: a list cut short would let through what a
+  later deny should stop. A 3850 has 3072 security ACEs (`show sdm prefer`, advanced template).
+- **MAC rules are not claimed** (`max_custom_mac_acls` is not sent, so the UI greys the switch out for them): a
+  3850 matches a MAC access list against non-IP frames only, so a rule that blocks a device would let its IP traffic
+  through. A MAC rule that arrives anyway is logged.
+- Proven on the 12XS: the list, its entries in every form above, `resequence`, `no <seq>`, the port ACL on an
+  interface, a port-channel and a channel member, and the drift check against what IOS shows. No traffic was run
+  through it (the 12XS has no links).
+
+## QoS
+
+UniFi's QoS profiles (the port editor's Pro AV QoS, `docs/protocol.md`) are not claimed, so the controller does not
+offer them for the Catalyst. A profile is a list of policies, each matching DSCP, CoS or IP precedence (with
+protocol and ports) and choosing an egress queue, optionally remarking too; every policy must name a queue, and the
+presets only choose queues. On a 3850 that needs two things IOS cannot do the way UniFi means it:
+- **Remark and queue in one class**: a 3850 policy-map class keeps one `set` action. Typed `set dscp 46` then `set
+  qos-group 6` (the qos-group an egress policy would queue by), IOS kept the first and dropped the second without
+  a word; `set qos-group 5` then `set cos 4` the same (16.12).
+- **Queues**: a 3850 without an egress queuing policy puts all data traffic in one queue. Honouring UniFi's eight
+  queues means an egress policy on every port, which changes how the 3850 shares its port buffers (Buffers on a 3850
+  with a 10G uplink, below), a site-wide change UniFi has no setting for.
+So the agent leaves QoS to the switch: a 3850 trusts DSCP and CoS by default, and `CISCO_QOS_SOFTMAX` sets the buffer
+policy. QoS lines that arrive anyway are logged. Proven on the 12XS: class maps matching an access list (protocol,
+port and DSCP), CoS and precedence, a policy-map with `set dscp`, `set cos` and `set precedence`, attached as
+`service-policy input`, and removed again.
+
 ## Spanning tree
 
 `agent/cisco_stp.py`. The global lines are one block (`@stp` in the applied record), sent whole when any of them
@@ -702,7 +803,8 @@ before authentication: "Host key is not trusted"); `CISCO_REPIN=1` re-pinned bot
   mode`. It rewrites some lines the agent types: a SPAN line gets the short interface name and loses the default
   `both`, a storm-control percentage reads `10.00`, a round pps rate is shortened (`pps 2000` reads `pps 2k`, `1500`
 `1.5k`, `1200000` `1.2m`, while `1250` stays; the agent compares the numbers), and a secure MAC reads `0200.0000.0007` without `vlan N` for
-  the port's native VLAN.
+  the port's native VLAN. In an access list it shows well-known ports by name and pads `deny`, in a DHCP pool it
+  adds trailing spaces and drops zero lease minutes (Layer 3 and Switch ACL rules, above).
   In VTP server mode (the default) VLANs are not in the running config at all, so VLANs are checked against
   `show vlan brief`. Lines are compared per setting (one value per family, such as the mode or the native VLAN),
   so order and IOS's own spelling do not matter. A line the agent never writes (`no cdp enable` on an uplink) is

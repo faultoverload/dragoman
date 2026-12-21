@@ -24,6 +24,8 @@ import time
 
 import cisco_multicast as multicast
 import cisco_dot1x as dot1x
+import cisco_l3
+import cisco_objects
 import cisco_portpolicy as policy
 from cisco_session import vlan_ids, vlan_ranges
 
@@ -227,10 +229,10 @@ def compare(want_lines, have_lines):
 
 def leftovers(want_lines, have_lines):
     """Port-policy lines the switch has that the agent would not write (storm control, isolation, port security
-    left over from an earlier config or typed by hand), and 802.1X lines likewise, as the commands that remove
-    them. render() writes only the "on" form of these, so compare() alone never sees them."""
+    left over from an earlier config or typed by hand), 802.1X lines likewise, and layer 3 lines on an SVI, as the
+    commands that remove them. render() writes only the "on" form of these, so compare() alone never sees them."""
     have, want = [l.strip() for l in have_lines], [l.strip() for l in want_lines]
-    return policy.undo(have, want, canonical) + dot1x.undo(have, want)
+    return policy.undo(have, want, canonical) + dot1x.undo(have, want) + cisco_l3.undo(have_lines, want_lines)
 
 
 def parse_running(text):
@@ -280,6 +282,8 @@ def diff(desired, running_text, vlan_text):
             have = set_lines(key, desired, top)
             d = [Diff(f"missing: {l}", "missing", line=l) for l in lines if l not in have]
             d += [Diff(f"unwanted: {l}", "unwanted", line=l) for l in have if l not in lines]
+        elif key in cisco_objects.KEYS:
+            d = cisco_objects.diff(lines, sections)
         else:
             d = _diff_top(lines, top, sections, vlans)
             if key == dot1x.BLOCK:   # the agent's own servers and group that the controller no longer names
@@ -357,6 +361,8 @@ def repair_base(desired, drift, sections=None):
             base[k] = set_lines(k, desired, list(sections))   # top-level lines are the sections' keys
         elif k == dot1x.BLOCK and sections is not None:
             base[k] = dot1x.live_lines(sections)   # so block_commands() removes what is no longer wanted
+        elif k in cisco_objects.KEYS and sections is not None:
+            base[k] = cisco_objects.live(desired[k], [], sections)   # what the switch runs of it, made right
     if "global" in drift:
         gone = {d.split(": ", 1)[1] for d in drift["global"] if d.startswith("missing: ")}
         if gone and len(gone) == len(drift["global"]):
@@ -388,7 +394,9 @@ def live_base(desired, running_text, vlan_text, record, found=None):
         base["global"] = list(base.get("global", [])) + ours
     for block in record:
         if is_interface(block) and block not in desired and f"interface {block}" in sections:
-            base[block] = list(sections[f"interface {block}"])   # a port-channel the agent made: removed
+            base[block] = list(sections[f"interface {block}"])   # a port-channel or SVI the agent made: removed
+    for key in cisco_objects.KEYS:   # the objects of these keys that the agent made are removed when unwanted
+        base[key] = cisco_objects.live(desired.get(key, []), record.get(key, []), sections)
     base["monitor"] = _live_sessions(desired.get("monitor", []), record.get("monitor", []), top)
     for key in SET_BLOCKS:
         if key in desired:

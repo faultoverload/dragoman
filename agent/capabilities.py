@@ -4,8 +4,9 @@ The controller stores the device's own fw_caps, hw_caps and switch_caps and offe
 claims it; a claim the backend cannot honour shows a control that silently does nothing. Every bit here is claimed
 only for a feature in the backend's `features` set (see FEATURES), and a bit with no feature behind it is never
 sent. Never claimed: fw_caps UTERM (the UI's debug console is a WebRTC session the controller asks the device to
-build, cmd build-ssh-session, not the device's SSH server), firmware updates (nothing is installed), SNMP,
-L3 routing.
+build, cmd build-ssh-session, not the device's SSH server), firmware updates (nothing is installed), SNMP. Some
+claims are counts, not bits (switch ACL rules, layer 3 interfaces and routes): LIMITS names the feature each count
+belongs to, and a count is sent only while its feature is claimed.
 
 Bit names and values are from unifi-emu's catalog/capability_bits.json (MIT; NOTICE), which reads them
 out of the Network application (10.4.57 and 10.6.106). Only the families a switch uses are carried over.
@@ -39,6 +40,7 @@ SW_LACP = 8192
 SW_FORWARD_ERROR_CORRECTION = 65536
 SW_JUMBO = 524288
 SW_KEEPALIVE_LOOP_PROTECTION = 1048576
+SW_PROAV_QOS = 8388608         # the port editor's QoS profiles (Pro AV)
 SW_IGMP_SNOOPING_ADVANCED = 67108864
 
 # switch_caps.feature_caps2
@@ -98,6 +100,30 @@ FEATURES = {
     "lldp-med": ("feature_caps", SW_LLDP_MED),               # switch.port.N.lldpmed.*, and the Voice VLAN with it
     "egress-rate-limit": ("feature_caps", SW_EGRESS_RATE_LIMIT),   # switch.port.N.egress_rate_limit_kbps
     "loop-protection": ("feature_caps", SW_KEEPALIVE_LOOP_PROTECTION),   # switch.port.N.keepalive; Re-enable
+    # Layer 3: networks routed on the switch and its static routes (switch.routing_interface.N.*), with the counts
+    # max_l3_intf and max_static_routes (a real USW Pro Aggregation claims 64 and 256 beside this bit).
+    "l3-routing": ("feature_caps", SW_L3_ROUTING),
+    # Switch ACL rules (Policy Table, switch.acl.ip.N.* / switch.acl.mac.N.*) have no bit: the counts
+    # max_custom_ip_acls and max_custom_mac_acls are the claim, and a count of 0 keeps that kind of rule away.
+    "acl-ip": (None, 0),
+    "acl-mac": (None, 0),
+    # The port editor's QoS profiles (per-port DSCP/CoS matching, remarking and queues), with the counts
+    # max_qos_profiles and max_class_maps. The Catalyst cannot honour them (docs/cisco.md, "QoS"); the simulated
+    # switch can claim them for captures.
+    "qos-profile": ("feature_caps", SW_PROAV_QOS),
+}
+
+# Counts in switch_caps and the feature each belongs to: sent only while it is claimed and above 0.
+LIMITS = {
+    "max_aggregate_sessions": "lacp",
+    "max_mirror_sessions": None,
+    "max_vlan_count": None,
+    "max_l3_intf": "l3-routing",
+    "max_static_routes": "l3-routing",
+    "max_custom_ip_acls": "acl-ip",
+    "max_custom_mac_acls": "acl-mac",
+    "max_qos_profiles": "qos-profile",
+    "max_class_maps": "qos-profile",
 }
 
 SWITCH_FIELDS = ("feature_caps", "feature_caps2", "stp_caps", "storm_control_caps", "vlan_caps", "igmp_snoop_caps")
@@ -108,23 +134,25 @@ def bits(features):
     unknown = set(features) - set(FEATURES)
     if unknown:
         raise ValueError(f"unknown features {sorted(unknown)}")
-    out = dict.fromkeys(set(f for f, _ in FEATURES.values()) | set(SWITCH_FIELDS), 0)
+    out = dict.fromkeys(set(f for f, _ in FEATURES.values() if f) | set(SWITCH_FIELDS), 0)
     for name in features:
         field, value = FEATURES[name]
-        out[field] |= value
+        if field:
+            out[field] |= value
     return out
 
 
-def inform_fields(features, max_aggregate_sessions=0, max_mirror_sessions=0, max_vlan_count=0):
-    """The inform's top-level capability fields for a backend with these features and limits. A limit of 0 leaves
-    its key out of switch_caps."""
+def inform_fields(features, **limits):
+    """The inform's top-level capability fields for a backend with these features and limits (LIMITS names the
+    keys). A limit of 0, or one whose feature is not claimed, leaves its key out of switch_caps."""
     b = bits(features)
-    if "lacp" not in features:
-        max_aggregate_sessions = 0
+    unknown = set(limits) - set(LIMITS)
+    if unknown:
+        raise ValueError(f"unknown limits {sorted(unknown)}")
     switch = {k: b[k] for k in SWITCH_FIELDS}
-    for key, value in (("max_aggregate_sessions", max_aggregate_sessions), ("max_mirror_sessions", max_mirror_sessions),
-                       ("max_vlan_count", max_vlan_count)):
-        if value:
+    for key, feature in LIMITS.items():
+        value = limits.get(key, 0)
+        if value and (feature is None or feature in features):
             switch[key] = value
     return {"fw_caps": b["fw_caps"], "fw2_caps": 0, "fw3_caps": 0, "hw_caps": 0, "sys_error_caps": b["sys_error_caps"],
             "switch_caps": switch}

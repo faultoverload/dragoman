@@ -42,6 +42,14 @@ keys and igmp_mroute_port, the reading of forward_unknown_multicast, and the que
 membership interval (docs/drivers/sonic.md 8.10). Each checked against a Network 10.6 controller and the IOS side
 on a Catalyst 3850 before use (docs/protocol.md, docs/cisco.md).
 
+Taken for layer 3 and the switch ACL rules (no code): the system_cfg keys switch.routing_interface.*,
+switch.acl.ip.* and switch.acl.mac.* and their meanings, and the claims that make the controller send them
+(feature_caps L3_ROUTING with max_l3_intf and max_static_routes; max_custom_ip_acls and max_custom_mac_acls, which
+have no feature bit) (docs/feature-map.md, docs/drivers/sonic.md 11.7 and 11.13); the reading of a UniFi switch's
+ACL binding (every port, inbound) with an allow-all end; and the rule set for an isolated routed network (the
+switch's other routed networks denied, the transit left open). Used in agent/cisco_l3.py, agent/cisco_acl.py and
+agent/capabilities.py; every key captured again from a Network 10.6 controller before use (docs/protocol.md).
+
 unifi-emu (https://github.com/oddparts/unifi-emu)
 -------------------------------------------------
 Copyright (c) 2026 James Braid, MIT License (text below).
