@@ -33,8 +33,9 @@ API key that can change anything on the controller. Run it on a host only you ca
 
 ## How it was written
 
-The code, tests and docs were written by Claude, Anthropic's model, working in Claude Code. A person chose what to
-build, reviewed the work and ran it on real equipment; every commit is authored as Claude. What the docs call
+The code, tests and docs were written by Claude, Anthropic's model, working in Claude Code. The maintainer chose
+what to build, reviewed the work and ran it on real equipment. Commits are authored by the maintainer with Claude
+as co-author. What the docs call
 proven was run against a Catalyst 3850 and a real controller, with the IOS version and controller version given.
 What could not be tested (802.1X with a real supplicant, LACP with a partner, optics with DOM) is marked as not
 proven. Treat it as you would any code from a stranger: read what it will send before you let it send it.
