@@ -21,6 +21,7 @@ import cisco_cmd
 import devauth
 import fakeswitch
 import oneoff
+import pin
 import sshd
 
 SITE_USER, SITE_PW = "siteadmin", "correct horse"
@@ -147,6 +148,7 @@ class FakeBackend:
         self.rc = mock.Mock()
         self.uplink = None
         self.applied = []
+        self.pins = pin.Pins(state_dir, repin=False)
 
     def apply(self, text):
         self.applied.append(text)

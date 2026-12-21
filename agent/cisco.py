@@ -1,14 +1,15 @@
 """Cisco backend for the agent: a real Catalyst behind the UniFi controller (docs/cisco.md).
 
 The agent keeps speaking UniFi's inform protocol; this backend supplies the truth behind it:
-  * read: port state and counters (ietf-interfaces), MAC table, uptime and CPU over RESTCONF;
+  * read: port state, counters, MAC table, LLDP, uptime, CPU, temperature and modules over RESTCONF, spanning-tree
+    state over SSH (cisco_telemetry.py, cisco_stp.py);
   * write: UniFi's system_cfg translated to IOS-XE commands and sent over SSH, running config only unless
     CISCO_SAVE=1 (saving is the operator's choice); a reboot or a hand change is found and put back
     (cisco_drift.py).
 
 The Catalyst's own management port is never in the port map, so a translation cannot cut off its management.
 Settings the translator does not handle yet are logged, not guessed. With CISCO_APPLY=0 it only logs the
-commands it would send.
+commands it would send. The switch's TLS certificate and SSH host key are pinned on first use (pin.py).
 """
 
 import asyncio
@@ -17,7 +18,6 @@ import json
 import logging
 import os
 import re
-import ssl
 import time
 import urllib.parse
 import urllib.request
@@ -32,6 +32,7 @@ import cisco_lagmirror as lagmirror
 import cisco_site
 import cisco_telemetry
 import cisco_cmd
+import pin
 
 log = logging.getLogger("fakeswitch.cisco")
 
@@ -240,15 +241,16 @@ def split_late(cmds, late):
 
 
 class Restconf:
-    def __init__(self, host, user, password):
+    def __init__(self, host, user, password, pins):
         self.base = f"https://{host}/restconf/data/"
         self.auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
-        self.ctx = ssl._create_unverified_context()   # the lab Catalysts' self-signed certificates
+        # A self-signed certificate, pinned on first use (pin.py): checked before the password is sent.
+        self.opener = urllib.request.build_opener(pins.https_handler())
 
     def get(self, path):
         req = urllib.request.Request(self.base + path, headers={
             "Authorization": self.auth, "Accept": "application/yang-data+json"})
-        with urllib.request.urlopen(req, timeout=20, context=self.ctx) as r:
+        with self.opener.open(req, timeout=20) as r:
             body = r.read()
         # A model with nothing to report (no transceivers fitted) answers 204 with an empty body.
         return json.loads(body) if body.strip() else {}
@@ -283,7 +285,8 @@ class CiscoBackend:
         self._verify_t, self._clean, self._reapply, self._cfg = 0, None, False, None
         self.stp_mode = cisco_stp.valid_mode(cisco_stp.MODE)
         self._stp, self._stp_t = {}, 0
-        self.rc = Restconf(self.host, self.user, self.password)
+        self.pins = pin.Pins(state_dir)   # the switch's TLS certificate and SSH host key, trusted on first use
+        self.rc = Restconf(self.host, self.user, self.password, self.pins)
         self.applied_file = os.path.join(state_dir, "cisco-applied.json")
         self._sys, self._sys_t, self._lldp = {}, 0, []
         self._lags = lagmirror.members_from_record(self._applied(), self.ports)
@@ -577,8 +580,7 @@ class CiscoBackend:
             self.repairs.pushed(desired, fresh)   # a broken session is tried again at the next check
 
     def _connect(self):
-        return asyncssh.connect(self.host, username=self.user, password=self.password, known_hosts=None,
-                                client_keys=None)
+        return self.pins.ssh(self.host, 22, username=self.user, password=self.password, client_keys=None)
 
     async def _open(self, conn):
         proc = await conn.create_process(term_type="vt100", term_size=(511, 50))
