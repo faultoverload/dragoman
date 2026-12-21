@@ -59,7 +59,7 @@ Settings arrive as a whole new `system_cfg` in `setparam`. Lines that changed, p
 
 | Change | Lines in `system_cfg` |
 |---|---|
-| Rename the device | `resolv.host.1.name=<name>` |
+| Rename the device | `resolv.host.1.name=<name>`; the controller drops spaces, dots, underscores and non-ASCII from the name first |
 | A new VLAN network on the site | `switch.vlan.N.id=30`, `.mode=tagged`, `.status=enabled` |
 | Port native VLAN 30, nothing tagged | `switch.port.4.pvid=30`, `switch.vlan.1.port.4.mode=exclude`, `switch.vlan.2.port.4.mode=untagged` |
 | PoE off | `switch.port.5.poe=shutdown` (was `auto`) |
@@ -68,6 +68,8 @@ Settings arrive as a whole new `system_cfg` in `setparam`. Lines that changed, p
 | Link aggregation, ports 9-10 | `switch.port.{9,10}.opmode=aggregate`, `.lag=1` |
 | Mirror port 12 to 11 | `switch.port.11.opmode=mirror`, `.mirror_port=12` |
 | Broadcast storm control, isolation | `switch.port.13.stormctrl.status=enabled`, `.type=rate`, `.bcast=100`, `.isolation=enabled` |
+| Storm control, multicast and unknown unicast, percent | `switch.port.14.stormctrl.status=enabled`, `.type=level` (or `rate`, packets per second), `.mcast=50`, `.ucast=20`; a key exists only for each kind that is set |
+| Port security, two MACs | `switch.port.16.port-security=enabled`, `.port-security.mac.1=aa:bb:cc:00:00:01`, `.mac.2=...` |
 | STP priority | `switch.stp.priority=4096` |
 | Jumbo frames (site setting) | `switch.jumboframes=enabled` |
 

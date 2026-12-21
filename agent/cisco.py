@@ -23,6 +23,8 @@ import urllib.request
 
 import asyncssh
 
+import cisco_portpolicy as policy
+
 log = logging.getLogger("fakeswitch.cisco")
 
 GE_CAPS, SFP_CAPS = 1048623, 1048928   # what a real US24PRO reports for a gigabit and an SFP+ port
@@ -63,7 +65,8 @@ def parse_cfg(text):
         if m:
             ports.setdefault(int(m.group(2)), {}).setdefault("vlan_modes", {})[int(m.group(1))] = v
     return {"vlans": vlans, "ports": ports, "stp_status": kv.get("switch.stp.status"),
-            "stp_version": kv.get("switch.stp.version"), "stp_priority": kv.get("switch.stp.priority")}
+            "stp_version": kv.get("switch.stp.version"), "stp_priority": kv.get("switch.stp.priority"),
+            "hostname": kv.get("resolv.host.1.name")}
 
 
 def port_vlans(cfg, idx):
@@ -94,6 +97,7 @@ def render(cfg, port_names):
             g.append("spanning-tree mode rapid-pvst")
         if cfg["stp_priority"]:
             g.append(f"spanning-tree vlan 1-4094 priority {int(cfg['stp_priority'])}")
+    g += policy.global_lines(cfg)
     out["global"] = g
     for idx, ifname in enumerate(port_names, start=1):
         p = cfg["ports"].get(idx, {})
@@ -125,15 +129,21 @@ def render(cfg, port_names):
                 lines += ["speed auto", "duplex auto"]
         if p.get("opmode", "switch") != "switch":
             notes.append(f"port {idx}: opmode {p['opmode']} not translated yet")
-        if p.get("stormctrl.status") == "enabled" or p.get("isolation") == "enabled":
-            notes.append(f"port {idx}: storm control / isolation not translated yet")
+        pl, pn = policy.port_lines(p, idx, native, tagged)
+        lines += pl
+        notes += pn
         out[ifname] = lines
     return out, notes
 
 
 def commands(desired, applied):
     """IOS commands that turn `applied` (the last config we pushed) into `desired`; only changed blocks."""
+    # Policy lines that went away are removed first, while the VLANs they name still exist on the port.
     cmds = []
+    for ifname, lines in desired.items():
+        gone = policy.undo(applied.get(ifname), lines) if ifname != "global" else []
+        if gone:
+            cmds += [f"interface {ifname}"] + [f" {l}" for l in gone] + [" exit"]
     old_vlans = {l for l in applied.get("global", []) if l.startswith("vlan ")}
     new_vlans = {l for l in desired["global"] if l.startswith("vlan ")}
     if desired["global"] != applied.get("global"):
@@ -320,7 +330,7 @@ class CiscoBackend:
         if not self.apply_enabled:
             return
         out = asyncio.run(self._push(cmds))
-        errors = [l for l in out.splitlines() if l.lstrip().startswith("%")]
+        errors = [l for l in out.splitlines() if policy.ERROR_RE.match(l.lstrip())]
         for e in errors:
             log.info("IOS: %s", e.strip())
         if errors:
