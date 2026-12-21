@@ -1,6 +1,6 @@
 # Unit tests and the agent image (docs/deploy.md) on every push and pull request; the image for linux/amd64 and
-# linux/arm64. Only a tag v<major>.<minor>.<patch> publishes it, to this repository's GitHub container registry
-# (a package of a private repository starts private). Actions are pinned by commit, with their release in a comment.
+# linux/arm64. Only a tag v<major>.<minor>.<patch> publishes it, to this repository's GitHub container registry.
+# Actions are pinned by commit, with their release in a comment.
 name: ci
 
 on:
