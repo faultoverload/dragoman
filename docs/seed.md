@@ -159,8 +159,22 @@ broadcast and multicast storm control in pps; BPDU filter with portfast trunk; a
   `errdisable recovery cause bpduguard` first counted as a change that holds the push.
 
 Not proven live: a trunk with some networks excluded (the lab has two networks), storm control in percent,
-forced speed and duplex (the 12XS has only 10G ports, which the translator leaves on auto), secure MACs, an API
-key on a UniFi OS console.
+forced speed and duplex on a linked port (the forms only, above), secure MACs.
+
+## Proven on a UDM Pro (Network 11.2.51), with production traffic
+
+The 3850-24T, adopted by a UDM Pro, carrying a server on port 11 (a trunk with native VLAN 20, every network
+tagged, portfast trunk and BPDU guard, a description) and its 10G uplink on port 25, with port 2 shut down;
+`CISCO_APPLY=1`, `CISCO_SAVE=1`, `FIRST_PUSH=hold`, seeding with the console's API key and `CONTROLLER_PIN`.
+Forgotten in the UDM: `setdefault` 30 s later, pending on the next inform. Adopt: the UDM adopted it over the inform
+alone (the agent reports another address than its informs come from), key 3 s after the click. The default config
+(264 lines) was held 7 s later: it would have changed port 11's native VLAN, description, portfast and BPDU guard,
+port 2's shutdown and the BPDU-guard recovery line. In the same second the seed wrote ports 2 and 11 and the device
+name; the next config, 13 s later, matched the switch with no difference at all, was released and sent nothing. The
+running config was identical before and after, and the server lost no ping (2 s intervals). The UDM stored port 2
+as the seed's disabled combination plus `voice_networkconf_id`, port 11 as `customize` with native VLAN 20, `auto`,
+edge enabled, BPDU guard, its name. Renaming the device afterwards to a name that renders to the same hostname made
+the UDM settle on the same cfgversion without sending anything.
 
 The SSH adoption path with applying on was run after the merge, on the deployed 12XS agent (`CISCO_APPLY=1`,
 `FIRST_PUSH=hold`, seeding the lab controller): the device forgotten in the controller, ports 3-5 changed by hand

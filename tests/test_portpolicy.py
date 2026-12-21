@@ -76,6 +76,14 @@ class PortSecurityTest(unittest.TestCase):
         self.assertFalse([x for x in l if "port-security" in x])
         self.assertEqual(len([n for n in notes if n.startswith("port 1:")]), 2)
 
+    def test_disabled_port_is_not_called_open(self):
+        # The web UI's (and the seed's) disabled combination carries port security with no MAC; the port is shut.
+        l, notes, _ = lines("switch.port.1.status=disabled\nswitch.port.1.port-security=enabled\n")
+        self.assertIn("shutdown", l)
+        self.assertFalse([n for n in notes if "stays open" in n])
+        _, notes, _ = lines("switch.port.1.port-security=enabled\n")
+        self.assertTrue([n for n in notes if "stays open" in n])
+
     def test_removal_is_clean_and_ordered(self):
         on, _, d_on = lines(self.CFG + "switch.port.1.isolation=enabled\n")
         off, _, d_off = lines("")

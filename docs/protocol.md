@@ -73,8 +73,8 @@ An unadopted device informs with the default key `ba86f2bbe107c7c57eb5f2690775c7
 thinks it can reach the device directly. In the lab (Network 10.6.109), a device whose reported `ip` is the address
 its informs come from was adopted over SSH; three devices that reported another address (one outside the
 controller's networks, one unused address on its own subnet) were adopted over inform alone, the controller logging
-"discovered via L3 inform, skip SSH adoption". Both paths work with the agent; SSH is the one proven on the live
-UDM (Network 11.2), where inform-only adoption is untested.
+"discovered via L3 inform, skip SSH adoption". Both paths work with the agent, on 10.6 and on a UDM Pro on Network 11.2.51 (which lists such a device as
+`discovered_via: inform` while it is pending, and adopted a scratch device and then a Catalyst agent that way).
 
 Over SSH:
 
@@ -147,6 +147,12 @@ simulated switch, adopted over inform):
   (a controller starting) do not count. The other empty-body 400 seen, `invalid inform_ip`, cannot reach an
   adopted key while the reported `inform_url` carries an IP literal. A device adopted over SSH (the 3850-12XS
   agent, twice) got its `setdefault` on the first inform after the Forget, 4 to 7 s later.
+  Network 11.2.51 (a UDM Pro) does the same, checked with a scratch device adopted over inform: a Forget sent one
+  `setdefault` on the next inform (25 and 33 s later, at the device's inform interval); with that setdefault
+  ignored, every later inform got HTTP 400 with an empty body, and the rule above took 13 of them over 120 s as the
+  Forget, after which the device was pending (404) again. A Catalyst agent forgotten there got its setdefault 30 s
+  later. The answer to `cmd/sitemgr delete-device` (Forget) carries the whole device record, `x_authkey` included:
+  keep it out of logs.
 - **URLs from the controller.** An inform URL in `mgmt_cfg` (`mgmt.servers.1.url`) or `set-adopt` is taken only if
   it is `http` or `https` with an IP-literal host, a valid port, no credentials, query or fragment and at most 2048
   characters; otherwise it is logged and the current URL kept. `INFORM_URL` itself may name a host; the agent
@@ -351,11 +357,14 @@ What the port table reports about trouble, and what the lab controller (10.6.109
 - `error_disabled` + `error_disabled_reason`: 2 raised `BPDU_GUARD_TRIGGERED` ("Loop Protection Disabled a Port",
   `custom_anomalies` 2048), 1 raised `NETWORK_LOOP_DETECTED_BY_KEEPALIVE` ("Loop Protection Triggered", 512), and
   `error_disabled` with no reason raised the loop-protection alert too, so it is never sent without one. The alert
-  went to `STALED` once the port stopped reporting `error_disabled`.
+  went to `STALED` once the port stopped reporting `error_disabled`. Network 11.2.51 the same: reason 2 gave
+  `custom_anomalies` 2048 and a HIGH `BPDU_GUARD_TRIGGERED` system-log alert ("UniFi disabled ... because it detected
+  a network loop"), STALED once the port stopped reporting it.
 - Re-enable: the UI's action on those alerts is `cmd/devmgr port-recovery` with `port_idx`. The controller answers
   `api.err.NotSupported` unless the device claims `KEEPALIVE_LOOP_PROTECTION` in `feature_caps`, and
   `api.err.InvalidTargetPort` for a port without `error_disabled`; otherwise the device receives
-  `{"cmd": "port-recovery", "port": N}`.
+  `{"cmd": "port-recovery", "port": N}`. Network 11.2.51 the same (NotSupported without the loop-protection claim;
+  with it, the command reached the device on its next inform).
 - `satisfaction`, `satisfaction_reason`: 100, less 10 (bit 1) once the port has dropped packets, less 15 (bit 2)
   once it has counted errors, for every port, up or down. disunified's rule; confirmed on a USW-Pro-24-PoE (8.0.8) on
   Network 11.2.51: 9 down ports 100/0, a down port with drops 90/1, up ports 100/0, 90/1 (drops) and 75/3 (drops

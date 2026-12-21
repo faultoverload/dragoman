@@ -105,8 +105,10 @@ def port_lines(p, idx, native, tagged):
     if p.get("port-security") == "enabled":
         macs = _secure_macs(p, notes, idx)
         if not macs:
-            # IOS cannot say "no MAC allowed" (maximum 1 is the lowest), so an empty list is left open, loudly.
-            notes.append(f"port {idx}: port security is on with no MAC addresses; not translated, the port stays open")
+            # IOS cannot say "no MAC allowed" (maximum 1 is the lowest), so an empty list is left open, loudly. A
+            # disabled port carries exactly this (status=disabled, the web UI's combination): it is shut, not open.
+            if p.get("status") != "disabled":
+                notes.append(f"port {idx}: port security is on with no MAC addresses; not translated, the port stays open")
         else:
             # On a trunk a secure MAC is bound to one VLAN, so give each MAC every VLAN the port carries.
             vlans = [native] + tagged if tagged and native is not None else []

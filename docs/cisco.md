@@ -270,9 +270,15 @@ Decisions:
 - **Priority** is sent only if IOS takes it (multiples of 4096 up to 61440); anything else is logged.
 - **MST** puts every VLAN in instance 0 (no instance lines), so the Catalyst and UniFi's RSTP switches form one
   common tree, and IOS computes MST path costs with the long method that UniFi uses (2000 for 10G, 20000 for 1G;
-  from Cisco's documentation, not yet seen with a port up). Rapid-PVST talks to RSTP only on VLAN 1 and keeps the
+  seen live: a 10G uplink to a UniFi switch costs 2000 at both ends). Rapid-PVST talks to RSTP only on VLAN 1 and keeps the
   short method (2 and 4, as read from a 3850-24T). Changing the mode reconverges every port. The mode
   switch leaves the other mode's priority line cleared and the region config in place (inactive under rapid-PVST).
+
+Live on a 3850-24T (16.12.07) carrying a server, uplinked by one 10G link to a USW-Pro-24-PoE that is the RSTP
+root of a UDM Pro's site: moving the agent from rapid-PVST to MST pushed the `@stp` block (8 lines, saved) and cost no
+ping at 2 s intervals. Afterwards the Catalyst runs one MST0 for VLANs 1-4094 with the UniFi switch as root of every
+VLAN (under rapid-PVST it had called itself root of every VLAN but 1), its uplink root port `Bound(RSTP)` at cost
+2000, the server port a forwarding edge, and the controller shows the same path cost at both ends of the link.
 
 Proven on the 3850-12XS (16.12.07), commands rendered by the agent and pushed: both modes, the move between them,
 portfast and portfast trunk, BPDU guard with its recovery, BPDU filter, and their removal. IOS answers portfast
@@ -349,7 +355,9 @@ bit and reported the 12XS's one err-disabled port (Te2/0/1, err-disabled by stor
 BPDU guard, both only in that scratch copy. Re-enable arrived as `{"cmd": "port-recovery", "port": 1}`, the agent
 found the port in the err-disabled list, sent `shutdown` / `no shutdown`, and the port read `notconnect` with its
 running config unchanged; on the next read the controller dropped `error_disabled` and the alert went to `STALED`.
-No port on the 12XS could be err-disabled again for a BPDU-guard capture (no links), so the BPDU-guard and
+On a UDM Pro (Network 11.2.51) the controller side behaved the same with a scratch simulated switch reporting a
+BPDU-guard err-disable (docs/protocol.md, "Port alerts"). No port on the 12XS could be err-disabled again for a
+BPDU-guard capture (no links), nor on the live 24T (no spare port with a link), so the BPDU-guard and
 loopback mappings are tested against IOS's documented cause names only.
 
 Reset stats: the UI's per-port and whole-switch Reset Stats are `cmd/devmgr clear-switch-port-counters`
