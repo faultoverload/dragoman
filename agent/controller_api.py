@@ -1,0 +1,144 @@
+"""Optional access to the controller's REST API, for what the inform protocol cannot carry (docs/seed.md).
+
+The agent writes the switch's own port settings into its device record (`port_overrides`, name, spanning-tree
+priority) after an adoption, so the controller's next config describes the switch as it is (seed.py). Nothing
+else is written, and nothing is read but the device record and the site's networks.
+
+Configured from the environment, with no defaults for where or who:
+  CONTROLLER_URL       https://<controller>[:port] (a UniFi OS console, or a self-hosted controller's :8443)
+  CONTROLLER_API_KEY   a UniFi OS console's API key (sent as X-API-KEY; paths go through /proxy/network), or
+  CONTROLLER_USER, CONTROLLER_PASS   a local admin of a self-hosted controller (cookie login at /api/login)
+  CONTROLLER_SITE      the site's short name (default `default`, the name UniFi gives its first site)
+  CONTROLLER_CA        a PEM file to verify the controller's certificate with; CONTROLLER_INSECURE=1 skips the
+                       check (a self-signed lab controller)
+Device records hold the device's authkey: they are never logged, only the fields named here are read.
+"""
+
+import http.cookiejar
+import json
+import os
+import ssl
+import urllib.error
+import urllib.request
+
+
+class APIError(Exception):
+    pass
+
+
+class Controller:
+    def __init__(self, url, site, api_key=None, user=None, password=None, ca=None, insecure=False, timeout=20):
+        if not url.startswith(("https://", "http://")):
+            raise ValueError("CONTROLLER_URL must start with https://")
+        if bool(api_key) == bool(user):
+            raise ValueError("set either CONTROLLER_API_KEY or CONTROLLER_USER and CONTROLLER_PASS")
+        self.base = url.rstrip("/")
+        self.site = site
+        self.api_key, self.user, self.password = api_key, user, password
+        self.prefix = "/proxy/network" if api_key else ""   # UniFi OS serves Network under /proxy/network
+        if insecure:
+            ctx = ssl._create_unverified_context()
+        else:
+            ctx = ssl.create_default_context(cafile=ca or None)
+        handlers = [urllib.request.HTTPSHandler(context=ctx)]
+        if not api_key:
+            handlers.append(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.opener = urllib.request.build_opener(*handlers)
+        self.timeout = timeout
+        self._logged_in = False
+
+    @classmethod
+    def from_env(cls, env=os.environ):
+        """A Controller, or None when CONTROLLER_URL is not set. A half-done configuration raises ValueError."""
+        url = env.get("CONTROLLER_URL", "").strip()
+        if not url:
+            return None
+        site = env.get("CONTROLLER_SITE", "").strip() or "default"
+        user, password = env.get("CONTROLLER_USER") or None, env.get("CONTROLLER_PASS") or None
+        if bool(user) != bool(password):
+            raise ValueError("CONTROLLER_USER and CONTROLLER_PASS go together")
+        return cls(url, site, api_key=env.get("CONTROLLER_API_KEY") or None, user=user, password=password,
+                   ca=env.get("CONTROLLER_CA") or None, insecure=env.get("CONTROLLER_INSECURE", "0") == "1")
+
+    def describe(self):
+        return f"{self.base} site {self.site} ({'API key' if self.api_key else 'local admin'})"
+
+    # --- transport ------------------------------------------------------------------------------------
+    def _request(self, method, path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        headers = {"Accept": "application/json"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        if self.api_key:
+            headers["X-API-KEY"] = self.api_key
+        req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
+        with self.opener.open(req, timeout=self.timeout) as r:
+            raw = r.read()
+        return json.loads(raw) if raw.strip() else {}
+
+    def _login(self):
+        try:
+            self._request("POST", "/api/login", {"username": self.user, "password": self.password})
+        except urllib.error.HTTPError as exc:
+            raise APIError(f"login refused (HTTP {exc.code})") from None
+        except (OSError, ValueError) as exc:
+            raise APIError(f"login failed: {exc}") from None
+        self._logged_in = True
+
+    def call(self, method, path, body=None):
+        """One API call on the site (`path` after /api/s/<site>/); the controller's `data` list. Errors name the
+        HTTP status and the controller's message, never a request body."""
+        full = f"{self.prefix}/api/s/{self.site}/{path}"
+        for attempt in (1, 2):
+            if not self.api_key and not self._logged_in:
+                self._login()
+            try:
+                answer = self._request(method, full, body)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401 and not self.api_key and attempt == 1:
+                    self._logged_in = False   # the session expired: log in again once
+                    continue
+                raise APIError(f"{method} {path}: HTTP {exc.code} {_message(exc)}") from None
+            except (OSError, ValueError) as exc:
+                raise APIError(f"{method} {path}: {exc}") from None
+            meta = answer.get("meta", {})
+            if meta.get("rc", "ok") != "ok":
+                raise APIError(f"{method} {path}: {meta.get('msg', 'refused')}")
+            return answer.get("data", [])
+        raise APIError(f"{method} {path}: not authorised")
+
+    # --- what the agent uses --------------------------------------------------------------------------
+    def device(self, mac):
+        """The device record for `mac` (stat/device; Network 11 has no GET on rest/device), or None."""
+        for d in self.call("GET", "stat/device"):
+            if str(d.get("mac", "")).lower() == mac.lower():
+                return d
+        return None
+
+    def networks(self):
+        """{VLAN id: network record id} for the networks a switch port can carry; the untagged one is VLAN 1."""
+        out = {}
+        for n in self.call("GET", "rest/networkconf"):
+            if n.get("purpose") not in ("corporate", "guest", "vlan-only") or n.get("enabled") is False:
+                continue
+            try:
+                tagged = n.get("vlan_enabled", bool(n.get("vlan")))   # 10.6 keeps a stale `vlan` when untagged
+                vlan = int(n.get("vlan") or 0) if tagged else 0
+            except (TypeError, ValueError):
+                continue
+            out.setdefault(vlan or 1, n["_id"])
+        return out
+
+    def update_device(self, device_id, fields):
+        """PUT fields onto the device record. The controller replaces port_overrides whole, so it is sent whole."""
+        if not device_id:
+            raise APIError("the device has no record id yet (still pending adoption)")
+        self.call("PUT", f"rest/device/{device_id}", fields)
+
+
+def _message(exc):
+    try:
+        body = json.loads(exc.read()[:2000] or b"{}")
+        return body.get("meta", {}).get("msg", "") or ""
+    except (OSError, ValueError, AttributeError):
+        return ""

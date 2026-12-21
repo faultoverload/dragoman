@@ -1,0 +1,435 @@
+"""The first-push hold, seeding the controller from the switch, and reconciling against the running config
+(agent/seed.py, agent/cisco_seed.py, agent/controller_api.py, cisco_drift.live_base; docs/seed.md), offline.
+
+Fixtures from a 3850-12XS run against a Network 10.6 lab controller: seed_running_hand.txt is the switch's running
+config with a hand configuration on ports 2-7 (interface blocks and the global lines that matter only), and
+seed_controller_overrides.json the port overrides the controller stored after the agent seeded them."""
+import json
+import logging
+import os
+import tempfile
+import unittest
+import urllib.error
+from unittest import mock
+
+from tests.util import fixture
+from tests.test_drift import FakeIOS, VLANS
+import cisco
+import cisco_drift as drift
+import cisco_seed
+import controller_api
+import fakeswitch
+import seed
+
+PORTS = cisco.expand_ports("Te2/0/1-12")
+RUNNING = fixture("seed_running_hand.txt")
+STORED = json.loads(fixture("seed_controller_overrides.json"))
+NETS = {int(k): v for k, v in STORED["networks"].items()}
+
+
+def default_cfg(extra=()):
+    """A newly adopted device's config: every port at the controller's defaults (Allow All, edge auto)."""
+    return "\n".join(["switch.vlan.1.id=1", "switch.vlan.1.mode=untagged", "switch.vlan.2.id=30",
+                      "switch.vlan.2.mode=tagged", "switch.stp.status=enabled", "switch.stp.version=rstp",
+                      "switch.stp.priority=32768", "switch.dhcp_snoop.status=enabled"]
+                     + [f"switch.port.{i}.stp.edge=auto" for i in range(1, 13)] + list(extra))
+
+
+# The config the controller sends once the seed is in (the keys as docs/protocol.md lists them per override).
+SEEDED = default_cfg([
+    "resolv.host.1.name=sw-seed", "switch.stp.priority=8192",
+    "switch.port.2.name=seed-access-30", "switch.port.2.pvid=30", "switch.vlan.1.port.2.mode=exclude",
+    "switch.vlan.2.port.2.mode=untagged", "switch.port.2.stp.edge=enabled", "switch.port.2.stp.bpdu_guard=enabled",
+    "switch.port.3.name=seed-trunk-native30", "switch.port.3.pvid=30", "switch.vlan.1.port.3.mode=tagged",
+    "switch.vlan.2.port.3.mode=untagged", "switch.port.3.stp.edge=enabled",
+    "switch.port.4.name=seed-off", "switch.port.4.status=disabled", "switch.port.4.port-security=enabled",
+    "switch.vlan.1.port.4.mode=exclude", "switch.vlan.2.port.4.mode=exclude",
+    "switch.port.5.isolation=enabled", "switch.port.5.stormctrl.status=enabled", "switch.port.5.stormctrl.type=rate",
+    "switch.port.5.stormctrl.bcast=2000", "switch.port.5.stormctrl.mcast=3000", "switch.port.5.stp.edge=disabled",
+    "switch.port.6.stp.port_mode=disabled",
+])
+
+
+def sections():
+    return drift.parse_running(RUNNING)[1]
+
+
+class PortStateTest(unittest.TestCase):
+    def state(self, port):
+        return cisco_seed.port_state(sections()[f"interface TenGigabitEthernet2/0/{port}"])
+
+    def test_access_port_with_portfast_and_guard(self):
+        st, notes = self.state(2)
+        self.assertEqual((st["name"], st["native"], st["tagged"], st["edge"], st["bpdu_guard"]),
+                         ("seed-access-30", 30, frozenset(), "enabled", True))
+        self.assertEqual(notes, [])
+
+    def test_trunk_with_other_native(self):
+        st, _ = self.state(3)
+        self.assertEqual((st["native"], st["tagged"], st["edge"]), (30, frozenset({1}), "enabled"))
+
+    def test_shutdown(self):
+        self.assertFalse(self.state(4)[0]["enabled"])
+
+    def test_isolation_and_storm_control_as_ios_shortens_it(self):
+        st, _ = self.state(5)
+        self.assertTrue(st["isolation"])
+        self.assertEqual(st["storm"], {"type": "rate", "bcast": 2000, "mcast": 3000})   # shown as pps 2k / 3k
+
+    def test_bpdu_filter_is_stp_off(self):
+        st, _ = self.state(6)
+        self.assertEqual((st["stp"], st["edge"], st["bpdu_guard"]), (False, "enabled", False))
+
+    def test_trunk_with_only_its_native_vlan_is_noted(self):
+        st, notes = self.state(7)
+        self.assertEqual(st["tagged"], frozenset())
+        self.assertIn("access port", notes[0])
+
+    def test_what_unifi_cannot_say_is_noted(self):
+        _, notes = cisco_seed.port_state(["switchport mode access", "switchport port-security",
+                                          "storm-control broadcast level pps 100", "storm-control multicast level 5.00",
+                                          "storm-control unicast level 10.00", "speed 100"])
+        text = " ".join(notes)
+        for word in ("fixed MACs", "mixes pps and percent", "unicast", "duplex"):
+            self.assertIn(word, text)
+
+    def test_secure_macs_and_forced_speed(self):
+        st, notes = cisco_seed.port_state(["switchport mode access", "switchport access vlan 30", "speed 100",
+                                           "duplex full", "switchport port-security",
+                                           "switchport port-security mac-address 0200.0000.0007"])
+        self.assertEqual((st["speed"], st["full_duplex"], st["secure_macs"]), (100, True, ["02:00:00:00:00:07"]))
+        self.assertEqual(notes, [])
+
+    def test_dtp_port_is_seeded_as_access_and_noted(self):
+        st, notes = cisco_seed.port_state(["switchport access vlan 30"])
+        self.assertEqual((st["native"], st["tagged"]), (30, frozenset()))
+        self.assertIn("DTP", notes[0])
+
+
+class OverrideTest(unittest.TestCase):
+    def test_a_second_seed_of_what_the_controller_stored_changes_nothing(self):
+        # The forms the lab controller stored (it rewrites customize + block_all as native, Allow All on the default
+        # network as all, and adds voice_networkconf_id): seeding again from the same switch must write nothing.
+        seeds = {}
+        for o in STORED["port_overrides"]:
+            st, _ = cisco_seed.port_state(sections()[f"interface TenGigabitEthernet2/0/{o['port_idx']}"])
+            fields, why = seed.override(st, NETS)
+            self.assertIsNone(why)
+            seeds[o["port_idx"]] = fields
+        self.assertEqual(seed.merged(STORED["port_overrides"], seeds)[1], [])
+
+    def test_disabled_port_is_the_web_uis_combination(self):
+        fields, _ = seed.override(seed.port_state(enabled=False, name="off"), NETS)
+        self.assertEqual(fields, {"name": "off", **seed.DISABLED})
+
+    def test_tagged_subset_excludes_the_other_networks(self):
+        nets = {1: "n1", 30: "n30", 40: "n40"}
+        fields, _ = seed.override(seed.port_state(native=1, tagged=frozenset({30})), nets)
+        self.assertEqual((fields["forward"], fields["tagged_vlan_mgmt"], fields["excluded_networkconf_ids"]),
+                         ("customize", "custom", ["n40"]))
+
+    def test_vlan_that_is_no_network_is_not_seeded(self):
+        fields, why = seed.override(seed.port_state(native=1, tagged=frozenset({77})), NETS)
+        self.assertIsNone(fields)
+        self.assertIn("77", why)
+        self.assertIsNone(seed.override(seed.port_state(native=77), NETS)[0])
+
+    def test_merge_keeps_foreign_keys_and_drops_owned_ones_the_seed_does_not_set(self):
+        old = [{"port_idx": 3, "poe_mode": "off", "excluded_networkconf_ids": ["n40"], "portconf_id": "p1"},
+               {"port_idx": 9, "name": "other"}]
+        new, changed = seed.merged(old, {3: {"forward": "all", "tagged_vlan_mgmt": "auto"}})
+        self.assertEqual(changed, [3])
+        self.assertEqual(new[0], {"port_idx": 3, "poe_mode": "off", "forward": "all", "tagged_vlan_mgmt": "auto"})
+        self.assertEqual(new[1], {"port_idx": 9, "name": "other"})
+
+
+class HarmlessTest(unittest.TestCase):
+    def test_additions(self):
+        for line in ("lldp run", "vlan 30", "switchport nonegotiate", "errdisable recovery cause bpduguard"):
+            self.assertTrue(cisco_seed.harmless(drift.Diff("x", "missing", line=line), {1}))
+        self.assertFalse(cisco_seed.harmless(drift.Diff("x", "missing", line="spanning-tree portfast"), {1}))
+        self.assertFalse(cisco_seed.harmless(drift.Diff("x", "unwanted", line="shutdown"), {1}))
+
+    def test_allowed_list_narrowed_only_by_vlans_the_switch_lacks(self):
+        d = drift.compare(["switchport trunk allowed vlan 1,30"], [])[0]   # the switch allows all (IOS default)
+        self.assertTrue(cisco_seed.harmless(d, {1, 30, 1002, 1003}))      # 1002-1005 never carry traffic
+        self.assertFalse(cisco_seed.harmless(d, {1, 30, 40}))             # VLAN 40 would lose this trunk
+        widened = drift.compare(["switchport trunk allowed vlan 1,30"], ["switchport trunk allowed vlan 1"])[0]
+        self.assertFalse(cisco_seed.harmless(widened, {1, 30}))
+
+
+class FakeController:
+    def __init__(self, record):
+        self.record, self.puts = record, []
+
+    def device(self, mac):
+        return self.record if self.record and self.record["mac"] == mac else None
+
+    def networks(self):
+        return dict(NETS)
+
+    def update_device(self, device_id, fields):
+        self.puts.append(fields)
+        self.record.update(fields)
+
+
+class SeederTest(unittest.TestCase):
+    MAC = "02:00:00:00:5e:01"
+
+    def seeder(self, **rec):
+        record = {"mac": self.MAC, "_id": "d1", "adopted": True, "name": "USW Pro Aggregation", "stp_priority": 32768,
+                  "port_overrides": [], **rec}
+        c = FakeController(record)
+        return seed.Seeder(c, self.MAC.upper()), c
+
+    def test_writes_ports_and_device_settings_once(self):
+        s, c = self.seeder()
+        ports = {2: seed.port_state(native=30, name="a")}
+        done, notes = s.seed(ports, {"stp_priority": 8192, "name": "sw-seed"})
+        self.assertEqual(done, ["ports 2", "stp_priority 8192", "name sw-seed"])
+        self.assertEqual(c.puts[0]["port_overrides"][0]["native_networkconf_id"], "net-30")
+        # The controller rewrote nothing here, but even if it had: the same seed is not written twice in a row.
+        c.record["port_overrides"][0]["forward"] = "something-else"
+        self.assertEqual(s.seed(ports, {"stp_priority": 8192}), ([], []))
+        self.assertEqual(len(c.puts), 1)
+
+    def test_unknown_vlan_is_a_note_and_nothing_is_written(self):
+        s, c = self.seeder()
+        done, notes = s.seed({4: seed.port_state(native=77)})
+        self.assertEqual((done, c.puts), ([], []))
+        self.assertIn("port 4: native VLAN 77", notes[0])
+
+    def test_device_not_adopted_or_missing(self):
+        s, _ = self.seeder(adopted=False)
+        self.assertRaises(LookupError, s.seed, {})
+        s, c = self.seeder()
+        c.record["mac"] = "02:00:00:00:00:99"
+        self.assertRaises(LookupError, s.seed, {})
+
+
+class FirstPushTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def test_existing_agent_is_not_held_new_one_is(self):
+        self.assertFalse(seed.FirstPush(self.dir.name, has_record=True).held)
+        self.assertTrue(seed.FirstPush(self.dir.name, has_record=False).held)
+
+    def test_adoption_and_release_persist(self):
+        f = seed.FirstPush(self.dir.name, has_record=True)
+        f.adopted()
+        self.assertTrue(seed.FirstPush(self.dir.name, has_record=True).held)
+        f.release()
+        self.assertFalse(seed.FirstPush(self.dir.name, has_record=False).held)
+
+    def test_policy(self):
+        with mock.patch.dict(os.environ, {"FIRST_PUSH": "apply"}):
+            f = seed.FirstPush(self.dir.name, has_record=False)
+            f.adopted()
+            self.assertFalse(f.held)
+        self.assertFalse(seed.FirstPush(self.dir.name, has_record=False).held)   # switched to hold later: no mark
+        with mock.patch.dict(os.environ, {"FIRST_PUSH": "maybe"}):
+            self.assertRaises(ValueError, seed.FirstPush, self.dir.name, False)
+
+
+class ControllerApiTest(unittest.TestCase):
+    def test_from_env(self):
+        self.assertIsNone(controller_api.Controller.from_env({}))
+        c = controller_api.Controller.from_env({"CONTROLLER_URL": "https://ctl.example:443", "CONTROLLER_API_KEY": "k"})
+        self.assertEqual((c.site, c.prefix), ("default", "/proxy/network"))
+        c = controller_api.Controller.from_env({"CONTROLLER_URL": "https://ctl.example:8443", "CONTROLLER_USER": "u",
+                                                "CONTROLLER_PASS": "p", "CONTROLLER_SITE": "lab"})
+        self.assertEqual((c.site, c.prefix), ("lab", ""))
+        for bad in ({"CONTROLLER_URL": "https://x"},
+                    {"CONTROLLER_URL": "https://x", "CONTROLLER_API_KEY": "k", "CONTROLLER_USER": "u",
+                     "CONTROLLER_PASS": "p"},
+                    {"CONTROLLER_URL": "https://x", "CONTROLLER_USER": "u"},
+                    {"CONTROLLER_URL": "ctl.example", "CONTROLLER_API_KEY": "k"}):
+            self.assertRaises(ValueError, controller_api.Controller.from_env, bad)
+
+    def test_cookie_login_and_one_retry_on_an_expired_session(self):
+        c = controller_api.Controller("https://ctl.example:8443", "default", user="u", password="p")
+        calls, expired = [], [False]
+
+        def request(method, path, body=None):
+            calls.append(path)
+            if path.endswith("stat/device") and expired[0]:
+                expired[0] = False
+                raise urllib.error.HTTPError(path, 401, "expired", {}, None)
+            return {"meta": {"rc": "ok"}, "data": [{"mac": "02:00:00:00:5e:01", "_id": "d1"}]}
+        c._request = request
+        self.assertEqual(c.device("02:00:00:00:5E:01")["_id"], "d1")
+        self.assertEqual(calls, ["/api/login", "/api/s/default/stat/device"])
+        calls.clear()
+        expired[0] = True
+        self.assertEqual(c.device("02:00:00:00:5e:01")["_id"], "d1")
+        self.assertEqual(calls, ["/api/s/default/stat/device", "/api/login", "/api/s/default/stat/device"])
+
+    def test_refusal_names_the_controllers_message(self):
+        c = controller_api.Controller("https://ctl.example", "default", api_key="k")
+        c._request = lambda *a, **k: {"meta": {"rc": "error", "msg": "api.err.Invalid"}}
+        with self.assertRaisesRegex(controller_api.APIError, "api.err.Invalid"):
+            c.update_device("d1", {"name": "x"})
+        self.assertRaises(controller_api.APIError, c.update_device, "", {})
+
+    def test_networks_map_vlans_and_skip_wan(self):
+        c = controller_api.Controller("https://ctl.example", "default", api_key="k")
+        c._request = lambda *a, **k: {"meta": {"rc": "ok"}, "data": [
+            {"_id": "a", "purpose": "corporate", "vlan": None, "vlan_enabled": False},
+            {"_id": "b", "purpose": "vlan-only", "vlan": 30, "vlan_enabled": True},
+            {"_id": "c", "purpose": "wan", "vlan": 99},
+            {"_id": "d", "purpose": "guest", "vlan": "40"}]}
+        self.assertEqual(c.networks(), {1: "a", 30: "b", 40: "d"})
+
+
+class BackendHoldTest(unittest.TestCase):
+    MAC = "02:00:00:00:5e:01"
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        env = {"CISCO_HOST": "192.0.2.10", "CISCO_USER": "u", "CISCO_PW": "p", "CISCO_PORTS": "Te2/0/1-12",
+               "CISCO_APPLY": "1", "CISCO_UPLINK": "12", "INFORM_URL": "http://192.0.2.5:8080/inform"}
+        self.env = mock.patch.dict(os.environ, env)
+        self.env.start()
+        logging.disable(logging.CRITICAL)
+
+    def tearDown(self):
+        logging.disable(logging.NOTSET)
+        self.env.stop()
+        self.dir.cleanup()
+
+    def backend(self, running=RUNNING):
+        b = cisco.CiscoBackend(self.dir.name, mac=self.MAC)
+        self.fake = FakeIOS(host="sw-seed", width=511)
+
+        class Conn:
+            async def __aenter__(s):
+                return s
+
+            async def __aexit__(s, *a):
+                return False
+
+            async def create_process(s, **kw):
+                return self.fake
+        b._connect = lambda: Conn()
+        b._read_running = lambda: (running, VLANS)
+        self.ctl = FakeController({"mac": self.MAC, "_id": "d1", "adopted": True, "name": "USW Pro Aggregation",
+                                   "stp_priority": 32768, "port_overrides": []})
+        b.seeder = seed.Seeder(self.ctl, self.MAC)
+        return b
+
+    def test_new_agent_holds_and_seeds_instead_of_pushing(self):
+        b = self.backend()
+        self.assertTrue(b.first.held)
+        self.assertTrue(b.apply(default_cfg()))
+        self.assertEqual(self.fake.typed, [])   # no session to the switch's CLI at all
+        put = self.ctl.puts[0]
+        self.assertEqual([o["port_idx"] for o in put["port_overrides"]], [2, 3, 4, 5, 6, 7])
+        self.assertEqual((put["stp_priority"], put["name"]), (8192, "sw-seed"))
+        self.assertTrue(b.first.held)
+        self.assertFalse(os.path.exists(b.applied_file))
+        b.verify()                              # no drift repair while held either
+        self.assertEqual(self.fake.typed, [])
+
+    def test_held_while_a_difference_remains_then_released_with_only_harmless_lines(self):
+        b = self.backend()
+        b.apply(SEEDED)   # port 7 is a trunk with only VLAN 1: UniFi can only say "access port"
+        self.assertTrue(b.first.held)
+        self.assertEqual(self.fake.typed, [])
+        b._read_running = lambda: (RUNNING.replace(" switchport trunk allowed vlan 1\n",
+                                                   " switchport trunk allowed vlan 1,30\n"), VLANS)
+        self.assertTrue(b.apply(SEEDED))
+        self.assertFalse(b.first.held)
+        sent = [t.strip() for t in self.fake.typed]
+        self.assertIn("errdisable recovery cause bpduguard", sent)   # port 2's BPDU guard recovery: harmless
+        self.assertFalse([t for t in sent if t.startswith("interface")])
+        self.assertTrue(os.path.exists(b.applied_file))
+
+    def test_adoption_holds_again(self):
+        b = self.backend()
+        b.first.release()
+        b.adopted()
+        self.assertTrue(b.first.held)
+
+    def test_unreadable_switch_sends_nothing(self):
+        b = self.backend()
+
+        def broken():
+            raise OSError("no route")
+        b._read_running = broken
+        self.assertIsNone(b.apply(default_cfg()))
+        self.assertEqual((self.fake.typed, self.ctl.puts), ([], []))
+
+    def test_factory_adoption_while_applying_only_into_the_own_controller(self):
+        b = cisco.CiscoBackend(self.dir.name)
+        self.assertIsNone(b.adopt_guard("factory", "http://192.0.2.5:8080/inform"))
+        self.assertIn("INFORM_URL", b.adopt_guard("factory", "http://198.51.100.7:8080/inform"))
+        self.assertIn("INFORM_URL", b.adopt_guard("factory", "http://192.0.2.5:8081/inform"))
+        self.assertIsNone(b.adopt_guard("site", "http://198.51.100.7:8080/inform"))
+        with mock.patch.dict(os.environ, {"FIRST_PUSH": "apply"}):
+            b = cisco.CiscoBackend(self.dir.name)
+            self.assertIn("FIRST_PUSH", b.adopt_guard("factory", "http://192.0.2.5:8080/inform"))
+
+
+class LiveBaseTest(unittest.TestCase):
+    def test_controller_change_is_compared_with_the_switch_not_the_record(self):
+        desired = cisco.render(cisco.parse_cfg(default_cfg()), PORTS, uplink=12)[0]
+        running = RUNNING.replace("interface TenGigabitEthernet2/0/2", "interface TenGigabitEthernet2/0/2\n"
+                                  " description typed by hand")
+        # An empty record: what is pushed comes from comparing with the switch; only the hand-made ports differ.
+        base = drift.live_base(desired, running, VLANS, {})
+        cmds = cisco.commands(desired, base)
+        pushed = {c for c in cmds if c.startswith("interface")}   # port 5's policy removals come first, apart
+        self.assertEqual(pushed, {f"interface TenGigabitEthernet2/0/{i}" for i in range(2, 8)})
+        self.assertIn(" no storm-control broadcast level", cmds)   # from the switch's lines, not from a record
+
+    def test_record_says_what_the_agent_may_remove(self):
+        desired = {"global": ["lldp run"], "monitor": [], "TenGigabitEthernet2/0/1": ["no description"]}
+        running = "\n".join(["hostname sw", "lldp run", "monitor session 3 source interface Te2/0/2",
+                             "monitor session 3 destination interface Te2/0/3",
+                             "monitor session 9 source interface Te2/0/4",
+                             "monitor session 9 destination interface Te2/0/5",
+                             "interface Port-channel4", " switchport mode trunk", "!",
+                             "interface TenGigabitEthernet2/0/1", "!"])
+        vlans = VLANS + "40   VLAN0040                         active\n50   VLAN0050                         active\n"
+        record = {"global": ["lldp run", "vlan 30", "vlan 40"], "Port-channel4": ["switchport mode trunk"],
+                  "monitor": ["monitor session 3 source interface TenGigabitEthernet2/0/2 both",
+                              "monitor session 3 destination interface TenGigabitEthernet2/0/3"]}
+        cmds = cisco.commands(desired, drift.live_base(desired, running, vlans, record))
+        self.assertIn("no vlan 30", cmds)          # the agent made it, the controller dropped it
+        self.assertIn("no vlan 40", cmds)
+        self.assertNotIn("no vlan 50", cmds)       # made by hand: not the agent's to remove
+        self.assertIn("no interface Port-channel4", cmds)
+        self.assertIn("no monitor session 3", cmds)
+        self.assertNotIn("no monitor session 9", cmds)   # a session made by hand stays
+
+    def test_wanted_span_session_the_switch_runs_is_left_alone(self):
+        want = ["monitor session 3 source interface TenGigabitEthernet2/0/2 both",
+                "monitor session 3 destination interface TenGigabitEthernet2/0/3"]
+        desired = {"global": [], "monitor": want}
+        running = "monitor session 3 source interface Te2/0/2\nmonitor session 3 destination interface Te2/0/3\n"
+        self.assertEqual(cisco.commands(desired, drift.live_base(desired, running, VLANS, {})), [])
+
+
+class AgentAdoptionHookTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        for p in (mock.patch.object(fakeswitch, "STATE_DIR", self.tmp.name),
+                  mock.patch.object(fakeswitch, "STATE_FILE", os.path.join(self.tmp.name, "state.json"))):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_adoption_over_the_inform_alone_tells_the_backend(self):
+        backend = mock.Mock()
+        state = {"authkey": "0" * 32, "cfgversion": "?", "adopted": False, "inform_url": "http://ctl/inform"}
+        reply = {"_type": "setparam", "mgmt_cfg": "authkey=" + "1" * 32 + "\ncfgversion=abc\n"}
+        fakeswitch.handle(reply, state, backend)
+        backend.adopted.assert_called_once_with()
+        fakeswitch.handle(reply, state, backend)   # already adopted: a new key alone is no adoption
+        backend.adopted.assert_called_once_with()
+
+
+if __name__ == "__main__":
+    unittest.main()

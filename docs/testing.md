@@ -50,5 +50,10 @@ own device database, `/usr/lib/unifi/dl/uidb/uidb.json`.
   `mirror_port=<source>` on the destination port (docs/cisco.md, "Aggregation and mirroring").
 - Link aggregation needs `aggregate_members` in the port override on 10.6 (`aggregate_num_ports` is refused with
   `InvalidAggregateMember`); jumbo frames are refused per device and set on the site's `global_switch` setting.
+- A second agent run from a scratch copy in the same container as a deployed one shares its address and port 22,
+  where the controller's SSH adoption would reach the deployed agent. Give the scratch agent its own `FAKE_MAC`,
+  `STATE_DIR` and `FAKE_SSH_PORT`, and a `FAKE_IP` that is not the container's address: the controller then
+  adopts it over the inform alone, with no SSH, which needs an `INFORM_URL` with the controller's IP address, not
+  its name (docs/seed.md).
 - The self-hosted controller now advertises UniFi OS Server, which may be the way to test against Network 11.x
   without a console.

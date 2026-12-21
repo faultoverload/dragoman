@@ -1,0 +1,89 @@
+Building configuration...
+
+Current configuration : 9999 bytes
+!
+version 16.12
+!
+hostname sw-seed
+ip dhcp snooping vlan 1,30
+ip dhcp snooping
+spanning-tree mode rapid-pvst
+spanning-tree extend system-id
+spanning-tree vlan 1-4094 priority 8192
+vlan configuration 1,30
+lldp run
+interface TenGigabitEthernet2/0/1
+ switchport trunk allowed vlan 1,30
+ switchport mode trunk
+ switchport nonegotiate
+!
+interface TenGigabitEthernet2/0/2
+ description seed-access-30
+ switchport access vlan 30
+ switchport mode access
+ switchport nonegotiate
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+!
+interface TenGigabitEthernet2/0/3
+ description seed-trunk-native30
+ switchport trunk native vlan 30
+ switchport trunk allowed vlan 1,30
+ switchport mode trunk
+ switchport nonegotiate
+ spanning-tree portfast trunk
+!
+interface TenGigabitEthernet2/0/4
+ description seed-off
+ switchport trunk allowed vlan 1,30
+ switchport mode trunk
+ switchport nonegotiate
+ shutdown
+!
+interface TenGigabitEthernet2/0/5
+ switchport trunk allowed vlan 1,30
+ switchport mode trunk
+ switchport nonegotiate
+ switchport protected
+ storm-control broadcast level pps 2k
+ storm-control multicast level pps 3k
+!
+interface TenGigabitEthernet2/0/6
+ switchport trunk allowed vlan 1,30
+ switchport mode trunk
+ switchport nonegotiate
+ spanning-tree portfast trunk
+ spanning-tree bpdufilter enable
+!
+interface TenGigabitEthernet2/0/7
+ switchport trunk allowed vlan 1
+ switchport mode trunk
+ switchport nonegotiate
+!
+interface TenGigabitEthernet2/0/8
+ switchport trunk allowed vlan 1,30
+ switchport mode trunk
+ switchport nonegotiate
+!
+interface TenGigabitEthernet2/0/9
+ switchport trunk allowed vlan 1,30
+ switchport mode trunk
+ switchport nonegotiate
+!
+interface TenGigabitEthernet2/0/10
+ switchport trunk allowed vlan 1,30
+ switchport mode trunk
+ switchport nonegotiate
+!
+interface TenGigabitEthernet2/0/11
+ switchport trunk allowed vlan 1,30
+ switchport mode trunk
+ switchport nonegotiate
+!
+interface TenGigabitEthernet2/0/12
+ switchport trunk allowed vlan 1,30
+ switchport mode trunk
+ switchport nonegotiate
+ ip dhcp snooping trust
+!
+end

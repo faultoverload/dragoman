@@ -1,0 +1,162 @@
+# The first push after adoption, and seeding the controller
+
+`agent/seed.py` (backend-neutral), `agent/cisco_seed.py` (Catalyst), `agent/controller_api.py` (REST client).
+
+A newly adopted device has nothing in the controller but defaults, so the controller's first config says "every
+port at its defaults": every port a trunk of every network, edge auto, names "SFP+ N", no storm control, no
+isolation, priority 32768. Applied to a switch that already carries traffic, it would strip its access VLANs,
+native VLANs, names, shut-down ports and spanning-tree settings in one push. Round 1 avoided this by hand (adopt
+with `CISCO_APPLY=0`, set the ports in the controller, wait for "nothing to change", turn applying on). Now the
+agent does it.
+
+## The hold
+
+After an adoption (over SSH, or over the inform alone), the Catalyst backend does not apply the controller's
+config. Each config, and once a minute the last one, is compared with the switch's running config
+(`cisco_drift.diff`, the same comparison the drift check uses). It goes through only when every difference is
+harmless (`cisco_seed.harmless`):
+
+- `lldp run`, a `vlan N` the switch lacks, `switchport nonegotiate`, `errdisable recovery cause bpduguard` (it acts
+  only on a port that is already err-disabled): additions that leave every forwarding port as it is;
+- a trunk's allowed list narrowed by VLANs that do not exist on the switch (`show vlan brief`, IOS's 1002-1005
+  aside), so nothing on that trunk loses its VLAN. UniFi's Allow All renders as the site's networks, while an IOS
+  trunk allows all VLANs by default.
+
+Anything else holds the config: nothing is sent, and the log says what the push would have changed, block by
+block (`first push: HOLDING ...`, once per distinct set of differences). While held, the drift check does not run
+either. Once a config passes, the hold ends for good (`first-push.json` in the state directory) and the harmless
+lines are pushed; from then on the controller's configs are applied as always.
+
+| Setting | Meaning |
+|---|---|
+| `FIRST_PUSH` | `hold` (default) or `apply` (the controller's first config goes through as before) |
+
+A state directory without `first-push.json` counts as held only if it has no applied record either, so an agent
+that ran before this existed is not held when it is upgraded. A Forget followed by a new adoption holds again.
+
+## Seeding
+
+With API access to the controller, the agent writes the switch's own settings for what differs into the device's
+record, so the controller's next config describes the switch as it is and passes the hold. Only ports with a
+blocking difference are written, each with every field below; other keys of an override (PoE, 802.1X, a voice
+network) are kept.
+
+| Setting | Meaning |
+|---|---|
+| `CONTROLLER_URL` | `https://<controller>[:port]`; unset, nothing is seeded and the operator sets the ports by hand (the hold ends by itself when they match) |
+| `CONTROLLER_API_KEY` | a UniFi OS console's API key, sent as `X-API-KEY`; paths go through `/proxy/network` |
+| `CONTROLLER_USER`, `CONTROLLER_PASS` | instead of the key: a local admin of a self-hosted controller (cookie login at `/api/login`) |
+| `CONTROLLER_SITE` | the site's short name (default `default`, UniFi's name for the first site) |
+| `CONTROLLER_CA` / `CONTROLLER_INSECURE` | a PEM file to verify the controller's certificate with / `1` to skip the check (a self-signed lab controller) |
+
+The agent reads only its own device record (`stat/device`; Network 11 has no GET on `rest/device`) and the site's
+networks (`rest/networkconf`), and writes only its own record (`PUT rest/device/<id>`, `port_overrides` sent whole
+because the controller replaces it whole). A device record holds the device's authkey: records are never logged.
+
+From the running config to the override (fields as a Network 10.6.109 controller takes them):
+
+| Switch | Override |
+|---|---|
+| `description` | `name` (no description: the key is removed, so the controller's default name applies) |
+| access port in VLAN N | `forward: native`, `native_networkconf_id` (the network with VLAN N), `tagged_vlan_mgmt: block_all` |
+| trunk allowing all VLANs, or every network | `forward: all` (native VLAN 1) or `customize`, `tagged_vlan_mgmt: auto` |
+| trunk allowing some networks | `forward: customize`, `tagged_vlan_mgmt: custom`, `excluded_networkconf_ids` the others |
+| `shutdown` | the web UI's disabled combination: `forward: disabled`, `port_security_enabled: true`, empty MAC list, `native_networkconf_id: ""`, `tagged_vlan_mgmt: block_all` (from disunified; docs/protocol.md "Disabling a port") |
+| `spanning-tree portfast` (access) / `portfast trunk` (trunk) | `stp_edge_state: enabled`; without: `disabled` |
+| `spanning-tree bpduguard enable` | `stp_bpdu_guard_enabled: true` |
+| `spanning-tree bpdufilter enable` | `stp_port_mode: false` (STP off on the port) |
+| `switchport protected` | `isolation: true` |
+| `storm-control broadcast/multicast level pps N` or `level P` | `stormctrl_type: rate` or `level`, `stormctrl_{bcast,mcast}_enabled`, `_rate` or `_level` |
+| `switchport port-security` with fixed MACs | `port_security_enabled: true`, `port_security_mac_address` |
+| `speed`, `duplex` | `autoneg: false`, `speed`, `full_duplex` |
+| `hostname`, when the controller names no device (its config has no `resolv.host.1.name`) or another one | device `name` |
+| `spanning-tree vlan ... priority N` (MST: `mst 0 priority`) | device `stp_priority` |
+
+The controller rewrites what it stores: `customize` with `block_all` comes back as `native` (plus
+`voice_networkconf_id: ""`), Allow All on the default network as `all`. The seed writes those forms, and it never
+writes the same seed of a port twice in a row: a port that still differs after its seed differs in a way the
+controller cannot express, and writing it again would only make the controller send another config.
+
+Not seeded, so the push stays held until the operator decides (the notes say why, per port):
+
+- a VLAN that is not a network in the controller (native or tagged): create the network, the next check seeds it;
+- site-wide settings: jumbo frames (`system mtu`), DHCP snooping, IGMP snooping, the spanning-tree mode. They
+  belong to every switch of the site; one adoption does not get to change them;
+- a trunk carrying only its native VLAN (UniFi makes that an access port, and the mode change bounces the port), a
+  port in DTP mode (no `switchport mode`), port security without fixed MACs or with another violation mode,
+  unicast storm control, storm control mixing pps and percent, an EtherChannel (aggregation is not seeded).
+
+Without `CONTROLLER_URL` the log names every difference and says to set those ports in the controller, or to set
+`FIRST_PUSH=apply`.
+
+## Adoption with applying on
+
+Round 1 refused an adoption with the factory login while `CISCO_APPLY=1`: that login is public, and whoever adopts
+the agent runs the switch. It is now let through when both hold: the first push is held (`FIRST_PUSH=hold`), and
+the new inform URL reaches the same controller as `INFORM_URL` (same port, host names resolving to a common
+address). An adoption into any other controller is still refused. An adoption over the inform alone (below) needs
+no SSH at all; it can only come from the controller the agent informs, and the hold covers it the same way.
+
+## Proven on the 3850-12XS
+
+IOS-XE 16.12.07, a Network 10.6.109 lab controller, the agent run from a scratch copy beside the deployed one
+(own state directory, own locally administered MAC, `CISCO_APPLY=1`, `FIRST_PUSH=hold`, seeding with a local admin).
+Hand configuration on six ports before the adoption: an access port in VLAN 30 with a description, portfast and
+BPDU guard; a trunk with native VLAN 30 and portfast trunk; a shut-down port with a description; isolation with
+broadcast and multicast storm control in pps; BPDU filter with portfast trunk; a trunk allowing only VLAN 1; and
+`spanning-tree vlan 1-4094 priority 8192`.
+
+- The controller adopted the scratch agent over the inform alone (below). Its first config was held: 7 blocks
+  differed (17 differences). One seed wrote the six ports and priority 8192; the controller's next config, 4 s
+  later, differed only on the VLAN-1-only trunk ("UniFi makes that an access port") and was held.
+- With that trunk set back to VLAN 1 and 30 by hand, the minute's check seeded it, and the next config passed: the
+  push was the `@stp` block (sent whole, by design), which added `errdisable recovery cause bpduguard` (port 2's
+  BPDU guard) and repeated lines the switch already had. The next drift check found the switch running the
+  controller's config. A diff of the running config before and after the adoption showed that one added line and
+  nothing else.
+- The controller's overrides afterwards, as it stored them: port 2 `native` with VLAN 30, `block_all`, edge
+  enabled, BPDU guard; port 3 `customize` native 30 `auto`, edge enabled; port 4 the disabled combination; port 5
+  `all`, isolation, `stormctrl_type: rate`, broadcast 2000, multicast 3000; port 6 `stp_port_mode: false`; device
+  name the switch's hostname, `stp_priority` 8192 (`tests/fixtures/seed_controller_overrides.json`).
+- Wrong turns found there: the first version compared its seed with the stored override literally and rewrote the
+  VLAN-1-only trunk on every check, each time making the controller send a new config (the controller had stored
+  `native` for the `customize` it was sent); the fix is the stored forms plus "never the same seed twice". And
+  `errdisable recovery cause bpduguard` first counted as a change that holds the push.
+
+Not proven live: a trunk with some networks excluded (the lab has two networks), storm control in percent,
+forced speed and duplex (the 12XS has only 10G ports, which the translator leaves on auto), secure MACs, an API
+key on a UniFi OS console, and the SSH adoption path with applying on (the lab adopted over the inform; the guard
+is unit-tested).
+
+### Adoption over the inform alone (Network 10.6.109)
+
+When the address a device reports differs from the one its informs come from, the controller logs `discovered via
+L3 inform, skip SSH adoption` and adopts it without SSH: the reply to a default-key inform carries `mgmt_cfg` with
+the authkey. It then requires the inform URL's host to be an IP literal: with a host name it logs `invalid
+inform_ip <name>` and answers every inform with HTTP 400. The agent tells its backend about an adoption either
+way (fakeswitch.py).
+
+## Reconciling against the running config
+
+Round 1 turned a new config into commands by comparing it with the applied record (`cisco-applied.json`), what
+the agent last pushed; the running config was read only by the drift check every `CISCO_VERIFY_MIN` minutes, and a
+reboot dropped the record so that everything was pushed again. Now every config is compared with the running
+config (`show running-config` and `show vlan brief`, one SSH session, 1-2 s) and only what the switch lacks is
+pushed (`cisco_drift.live_base`). A hand change is repaired with the next config instead of the next drift check,
+and a block the record wrongly called applied is pushed.
+
+What the record still does:
+
+- it says what the agent made itself, so a controller change that drops a VLAN, a port-channel or a SPAN session
+  removes it from the switch, while ones made by hand stay;
+- a block IOS refused keeps the switch's lines as its record, so the push after it removes their policy lines too;
+- the port table's edge fallback (configured portfast) and aggregation fields are read from it.
+
+A reboot, the agent's own reload included, no longer drops the record: once the switch answers, the controller's
+config is compared with what it runs and the difference pushed. If the running config cannot be read, nothing is
+pushed (the push would need the same session) and the next drift check or reboot retry tries again; a dry run
+(`CISCO_APPLY=0`) then shows what the record says.
+
+Proven on the 3850-12XS after the adoption above: a description typed by hand on port 9, then a port 8 rename in
+the controller. The next config's push was 26 lines, ports 8 and 9 only: the rename, and port 9's `no
+description`.

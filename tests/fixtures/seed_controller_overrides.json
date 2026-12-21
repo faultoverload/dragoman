@@ -1,0 +1,84 @@
+{
+ "networks": {
+  "1": "net-default",
+  "30": "net-30"
+ },
+ "port_overrides": [
+  {
+   "autoneg": true,
+   "forward": "native",
+   "isolation": false,
+   "name": "seed-access-30",
+   "native_networkconf_id": "net-30",
+   "port_idx": 2,
+   "port_security_enabled": false,
+   "port_security_mac_address": [],
+   "stormctrl_bcast_enabled": false,
+   "stormctrl_mcast_enabled": false,
+   "stp_bpdu_guard_enabled": true,
+   "stp_edge_state": "enabled",
+   "stp_port_mode": true,
+   "tagged_vlan_mgmt": "block_all",
+   "voice_networkconf_id": ""
+  },
+  {
+   "autoneg": true,
+   "forward": "customize",
+   "isolation": false,
+   "name": "seed-trunk-native30",
+   "native_networkconf_id": "net-30",
+   "port_idx": 3,
+   "port_security_enabled": false,
+   "port_security_mac_address": [],
+   "stormctrl_bcast_enabled": false,
+   "stormctrl_mcast_enabled": false,
+   "stp_bpdu_guard_enabled": false,
+   "stp_edge_state": "enabled",
+   "stp_port_mode": true,
+   "tagged_vlan_mgmt": "auto"
+  },
+  {
+   "forward": "disabled",
+   "name": "seed-off",
+   "native_networkconf_id": "",
+   "port_idx": 4,
+   "port_security_enabled": true,
+   "port_security_mac_address": [],
+   "tagged_vlan_mgmt": "block_all",
+   "voice_networkconf_id": ""
+  },
+  {
+   "autoneg": true,
+   "forward": "all",
+   "isolation": true,
+   "native_networkconf_id": "net-default",
+   "port_idx": 5,
+   "port_security_enabled": false,
+   "port_security_mac_address": [],
+   "stormctrl_bcast_enabled": true,
+   "stormctrl_bcast_rate": 2000,
+   "stormctrl_mcast_enabled": true,
+   "stormctrl_mcast_rate": 3000,
+   "stormctrl_type": "rate",
+   "stp_bpdu_guard_enabled": false,
+   "stp_edge_state": "disabled",
+   "stp_port_mode": true,
+   "tagged_vlan_mgmt": "auto"
+  },
+  {
+   "autoneg": true,
+   "forward": "all",
+   "isolation": false,
+   "native_networkconf_id": "net-default",
+   "port_idx": 6,
+   "port_security_enabled": false,
+   "port_security_mac_address": [],
+   "stormctrl_bcast_enabled": false,
+   "stormctrl_mcast_enabled": false,
+   "stp_bpdu_guard_enabled": false,
+   "stp_edge_state": "enabled",
+   "stp_port_mode": false,
+   "tagged_vlan_mgmt": "auto"
+  }
+ ]
+}

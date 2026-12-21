@@ -3,14 +3,17 @@
 The applied record (cisco-applied.json) says what the agent last pushed, not what the switch runs. Two things
 make them differ: a reboot of a switch whose config was never saved, and a change made by hand. So:
   * reboot: the switch's uptime (current-time minus boot-time, both on the switch's clock, so a wrong clock does
-    not matter) gives its boot moment on the agent's clock; a later boot moment means a reboot, and the record is
-    dropped so the whole config is pushed again;
+    not matter) gives its boot moment on the agent's clock; a later boot moment means a reboot, and the controller's
+    config is compared with what the switch now runs at once, without waiting for the next verification;
   * verification: every CISCO_VERIFY_MIN minutes the running config is read and compared, line family by line
     family, with what the controller's config renders to. IOS leaves defaults out (`speed auto`, `switchport
     access vlan 1`, priority 32768) and rewrites VLAN lists (`1,20-22`, `allowed vlan add`), so both sides are
     normalised first. Only blocks that differ are pushed again.
 Only what the translator renders is compared: a line the agent never writes (`no cdp enable` on an uplink) is not
 drift.
+
+A new config from the controller is compared with the running config too (live_base): the record only says which
+VLANs, port-channels and SPAN sessions the agent made itself, so that it removes those and leaves hand-made ones.
 """
 
 import datetime
@@ -144,6 +147,21 @@ def canonical(lines):
     return out
 
 
+class Diff(str):
+    """One difference, as the text that is logged, carrying what it is about: `kind` is "value" (a line family
+    with another value: `key`, and `have` / `want` with IOS defaults filled in, VLAN lists as sets), "missing" or
+    "unwanted" (`line`), or "block" (the interface is not in the running config)."""
+
+    def __new__(cls, text, kind, key=None, have=None, want=None, line=None):
+        d = super().__new__(cls, text)
+        d.kind, d.key, d.have, d.want, d.line = kind, key, have, want, line
+        return d
+
+
+def _value(value, default):
+    return default if value is DEFAULT else value
+
+
 def compare(want_lines, have_lines):
     """Differences between the lines the agent would send for a block and the lines the switch shows for it."""
     want_lines, have_lines = canonical(want_lines), canonical(have_lines)
@@ -175,13 +193,15 @@ def compare(want_lines, have_lines):
     for key, (value, default) in want.items():
         w, h = _norm(value, default), _norm(have.get(key), default)
         if w != h:
-            out.append(f"{key}: switch has {_show(h)}, wanted {_show(w)}")
+            out.append(Diff(f"{key}: switch has {_show(h)}, wanted {_show(w)}", "value", key=key,
+                            have=_value(h, default), want=_value(w, default)))
     shown = set(have_lines)
-    out += [f"missing: {l}" for l in verbatim
+    out += [Diff(f"missing: {l}", "missing", line=l) for l in verbatim
             if l not in shown and not (DEFAULT_ON.fullmatch(l) and f"no {l}" not in shown)]
     for body in absent:
         if f"no {body}" not in shown and any(h == body or h.startswith(body + " ") for h in have_lines):
-            out.append(f"unwanted: {next(h for h in have_lines if h == body or h.startswith(body + ' '))}")
+            line = next(h for h in have_lines if h == body or h.startswith(body + " "))
+            out.append(Diff(f"unwanted: {line}", "unwanted", line=line))
     return out
 
 
@@ -226,9 +246,10 @@ def diff(desired, running_text, vlan_text):
     for key, lines in desired.items():
         if is_interface(key):
             have = sections.get(f"interface {key}", [])
-            d = compare(lines, have) + [f"unwanted: {c[3:]}" for c in leftovers(lines, have)]
+            d = compare(lines, have) + [Diff(f"unwanted: {c[3:]}", "unwanted", line=c[3:])
+                                        for c in leftovers(lines, have)]
             if f"interface {key}" not in sections:
-                d = [f"interface {key} is not in the running config"]
+                d = [Diff(f"interface {key} is not in the running config", "block")]
         else:
             d = _diff_top(lines, top, sections, vlans)
         if d:
@@ -249,15 +270,16 @@ def _diff_top(lines, top, sections, vlans):
         m = re.fullmatch(r"vlan (\d+)", l)
         if m:
             if int(m.group(1)) not in vlans:
-                out.append(f"missing: vlan {m.group(1)}")
+                out.append(Diff(f"missing: {l}", "missing", line=l))
         elif re.fullmatch(r"no vlan \d+", l):
             if int(l.split()[2]) in vlans:
-                out.append(f"unwanted: vlan {l.split()[2]}")
+                out.append(Diff(f"unwanted: {l[3:]}", "unwanted", line=l[3:]))
         elif kids:
             if l not in sections:
-                out.append(f"missing: {l}")
+                out.append(Diff(f"missing: {l}", "missing", line=l))
             else:
-                out += [f"{l}: {d}" for d in compare(kids, sections[l])]
+                out += [Diff(f"{l}: {d}", d.kind, key=d.key, have=d.have, want=d.want, line=d.line)
+                        for d in compare(kids, sections[l])]
         else:
             plain.append(l)
     return compare(plain, top) + out
@@ -277,6 +299,52 @@ def repair_base(desired, drift, sections=None):
         if gone and len(gone) == len(drift["global"]):
             base["global"] = [l for l in desired["global"] if l not in gone]
     return base
+
+
+def live_base(desired, running_text, vlan_text, record, found=None):
+    """An applied record that makes commands() turn the running config into `desired`: a block the switch already
+    runs is recorded as desired (nothing is sent for it), a drifted one as repair_base() makes it. `found` is
+    diff() of the same inputs, when the caller has it (or the part of it worth repairing). The live config cannot
+    say who made what, so the record of the last push adds what only the agent may remove: VLANs, port-channels
+    and SPAN sessions it created that `desired` no longer has and the switch still shows. Hand-made ones stay."""
+    top, sections = parse_running(running_text)
+    if found is None:
+        found = diff(desired, running_text, vlan_text)
+    base = repair_base(desired, found, sections)
+    record = record or {}
+    vlans = parse_vlans(vlan_text)
+    ours = [l for l in record.get("global", []) if re.fullmatch(r"vlan \d+", l)
+            and int(l.split()[1]) in vlans and l not in desired.get("global", [])]
+    if ours:
+        base["global"] = list(base.get("global", [])) + ours
+    for block in record:
+        if is_interface(block) and block not in desired and f"interface {block}" in sections:
+            base[block] = list(sections[f"interface {block}"])   # a port-channel the agent made: removed
+    base["monitor"] = _live_sessions(desired.get("monitor", []), record.get("monitor", []), top)
+    return base
+
+
+def _sessions(lines):
+    out = {}
+    for l in lines:
+        m = re.match(r"monitor session (\d+) ", l)
+        if m:
+            out.setdefault(int(m.group(1)), []).append(l)
+    return out
+
+
+def _live_sessions(want_lines, record_lines, top):
+    """The SPAN lines to record as present: a wanted session the switch runs as wanted is recorded as wanted;
+    one it runs otherwise, or one the agent made that is no longer wanted, with the switch's lines, so
+    span_changes() removes it (and rebuilds it if wanted). Sessions made by hand are left out: not touched."""
+    want, ours, live = _sessions(want_lines), _sessions(record_lines), _sessions(top)
+    out = []
+    for n, lines in sorted(live.items()):
+        if n in want and sorted(canonical(want[n])) == sorted(canonical(lines)):
+            out += want[n]
+        elif n in want or n in ours:
+            out += lines
+    return out
 
 
 def merge_record(desired, base, failed):
@@ -344,6 +412,10 @@ class Repairs:
         self.stuck = set(stuck)
         self.last = {k: v for k, v in self.last.items() if k in drift}
         return fresh, new_stuck
+
+    def known(self, desired, drift):
+        """`drift` without the blocks that showed this same drift right after their last re-push (left alone)."""
+        return {k: d for k, d in drift.items() if self.last.get(k) != (tuple(desired.get(k, [])), tuple(d))}
 
     def pushed(self, desired, drift):
         for key, d in drift.items():

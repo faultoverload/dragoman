@@ -100,7 +100,7 @@ class BackendSnoopingTest(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.env = mock.patch.dict(os.environ, {"CISCO_HOST": "192.0.2.10", "CISCO_USER": "u", "CISCO_PW": "p",
                                                 "CISCO_PORTS": "Te1/0/1-12", "CISCO_APPLY": "1",
-                                                "CISCO_UPLINK": "12"})
+                                                "CISCO_UPLINK": "12", "FIRST_PUSH": "apply"})
         self.env.start()
         logging.disable(logging.CRITICAL)
 
@@ -139,7 +139,7 @@ class BackendSnoopingTest(unittest.TestCase):
         with open(b.applied_file) as fh:
             rec = json.load(fh)
         self.assertNotIn("late", rec)
-        self.assertNotIn("TenGigabitEthernet1/0/12", rec)
+        self.assertEqual(rec["TenGigabitEthernet1/0/12"], [])   # what the switch showed for it: sent again
 
     def test_snooping_starts_after_a_clean_trust(self):
         fake = FakeIOS()
@@ -221,7 +221,7 @@ class AdoptGuardSshTest(unittest.TestCase):
         self.adopted = []
         self.server = self.loop.run(sshd.create(lambda url, key: self.adopted.append((url, key)), self.tmp.name, 0,
                                                 devauth.DeviceAuth(), None,
-                                                lambda login: "applying" if login == "factory" else None))
+                                                lambda login, url: "applying" if login == "factory" else None))
         self.port = ipv4_port(self.server)
 
     def tearDown(self):

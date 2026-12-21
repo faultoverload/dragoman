@@ -238,6 +238,14 @@ def record(reply, state):
         fh.write(json.dumps(entry) + "\n")
 
 
+def adopted(backend):
+    """Tell the backend about a new adoption: one that drives a real switch holds the controller's first config
+    until it matches the switch (seed.py)."""
+    hook = getattr(backend, "adopted", None)
+    if hook:
+        hook()
+
+
 def handle(reply, state, backend):
     """Act on one controller reply; return the seconds to wait before the next inform."""
     kind = reply.get("_type")
@@ -251,6 +259,8 @@ def handle(reply, state, backend):
             mgmt = kv(reply["mgmt_cfg"])
             save_text("mgmt_cfg.txt", reply["mgmt_cfg"])
             if mgmt.get("authkey"):
+                if not state["adopted"]:   # adopted over the inform alone, without the SSH step
+                    adopted(backend)
                 state["authkey"] = mgmt["authkey"]
                 state["adopted"] = True
             if mgmt.get("cfgversion"):
@@ -309,7 +319,7 @@ def main():
     state = load_state()
     if os.environ.get("FAKE_BACKEND", "sim") == "cisco":
         from cisco import CiscoBackend
-        ports = CiscoBackend(STATE_DIR)
+        ports = CiscoBackend(STATE_DIR, mac=MAC)
     else:
         ports = Ports()
     lock = threading.Lock()
@@ -322,6 +332,7 @@ def main():
             if key:
                 state["authkey"] = key
                 state["adopted"] = True
+                adopted(ports)
             save_state(state)
         log.info("adoption over SSH: inform url set, new key %s", "received" if key else "not sent")
         adopt_now.set()
@@ -339,7 +350,8 @@ def main():
             log.info("backend apply at start failed: %s", exc)
     # FAKE_CONSOLE=0: no console at all, for a switch where nobody should reach its CLI through the agent.
     shell = getattr(ports, "shell", None) if os.environ.get("FAKE_CONSOLE", "1") == "1" else None
-    sshd.start(on_adopt, STATE_DIR, auth=AUTH, shell=shell, adopt_guard=getattr(ports, "adopt_guard", None))
+    sshd.start(on_adopt, STATE_DIR, int(os.environ.get("FAKE_SSH_PORT", "22")), auth=AUTH, shell=shell,
+               adopt_guard=getattr(ports, "adopt_guard", None))
     log.info("fake %s %s at %s, adopted=%s", MODEL, MAC, INFORM_URL, state["adopted"])
     wait = 1
     while True:

@@ -211,11 +211,8 @@ class Commands:
             log.info("restart: reload failed: %s", exc)
             return False
         if reloading:
-            # The switch comes back on its startup config: forget what was pushed, push it all again when it answers.
-            try:
-                os.remove(self.b.applied_file)
-            except FileNotFoundError:
-                pass
+            # The switch comes back on its startup config: once it answers, the controller's config is compared with
+            # that and the difference pushed (the applied record is kept: it says which VLANs the agent made).
             self.reapply_at = time.time() + 120
             self.reloaded_at = time.time()
         return reloading

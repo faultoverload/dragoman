@@ -50,6 +50,11 @@ What the controller uses from them, as far as tested:
 3. The next inform, under the new key, gets `setparam` with `mgmt_cfg` (authkey, cfgversion, inform URL) and
    `system_cfg`. The device reports the cfgversion it has applied; from then on it is Connected (state 1).
 
+A device whose reported address differs from the one its informs come from is adopted without SSH (Network
+10.6.109 logs `discovered via L3 inform, skip SSH adoption`): the reply to its next default-key inform carries
+`mgmt_cfg` with the authkey. The inform URL's host must then be an IP literal; with a host name the controller logs
+`invalid inform_ip <name>` and answers HTTP 400 (`docs/seed.md`).
+
 The controller accepted locally administered MACs (`02:…`) in these tests; Protect has started refusing
 non-Ubiquiti MACs, so use a Ubiquiti OUI.
 
@@ -181,7 +186,7 @@ enabled accounts with a real crypt hash and a login shell are accepted (the hash
 
 Commands are parsed for `set-adopt` / `set-inform` and answered with exit 0. One exception: the Catalyst backend
 refuses an adoption made with the factory login while `CISCO_APPLY=1` (exit 1, logged), since before adoption, or
-after a Forget, that login is public and whoever adopts the agent would run the switch. Adopt with applying paused,
-then turn it on. An interactive session (a shell request, as from the controller's debug console or an admin's
+after a Forget, that login is public and whoever adopts the agent would run the switch; it lets one through only
+when the first push is held and the new inform URL reaches the controller in `INFORM_URL` (`docs/seed.md`). An interactive session (a shell request, as from the controller's debug console or an admin's
 `ssh`) gets the backend's console, and only after a login with the site's credentials; the factory login gets a
 one-line refusal. `FAKE_CONSOLE=0` turns the console off. The simulated backend has no console. Not yet watched: what the controller's debug console sends once connected.

@@ -44,11 +44,17 @@ module read keeps its last good answer and is not retried until its cache expire
 
 ## Write
 
-Each `system_cfg` is translated (`render()`), compared with the last config applied (`cisco-applied.json` in the
-state directory) and only the changed blocks are sent as IOS commands over SSH (`cisco_session.py`, below). A
-block with an IOS error keeps its old record, so it is sent again with the next config or drift check; the
-blocks that went through are recorded. A push that breaks off records nothing; the next drift check finds what
-is missing or left over (removals included, see Drift). `CISCO_APPLY=0` logs the commands instead.
+Each `system_cfg` is translated (`render()`), compared with the switch's running config, and only the blocks
+the switch does not run are sent as IOS commands over SSH (`cisco_session.py`, below). The record of the last push
+(`cisco-applied.json` in the state directory) adds what the running config cannot say: which VLANs, port-channels
+and SPAN sessions the agent made, so it removes those when the controller drops them (`docs/seed.md`,
+"Reconciling against the running config"). A block with an IOS error keeps the switch's lines as its record, so it
+is sent again with the next config or drift check; the blocks that went through are recorded. A push that breaks
+off records nothing; the next drift check finds what is missing or left over (removals included, see Drift).
+`CISCO_APPLY=0` logs the commands instead.
+
+The first config after an adoption is held until it matches the switch, and the agent writes the switch's own
+port settings into the controller to get there (`docs/seed.md`).
 
 | UniFi | IOS |
 |---|---|
@@ -173,8 +179,8 @@ Proved on the 3850-12XS (IOS-XE 16.12.07), and the traps behind the shape of the
 - So the order is: stale MACs removed, `maximum`, new MACs, and `switchport port-security` last. Removal runs
   before everything else in the push, while the VLANs the MACs name still exist on the port.
 - `no switchport port-security` alone leaves `maximum`, `violation` and the MAC lines in the config. Turning a
-  feature off therefore sends the negation of each policy line that was applied and is no longer wanted
-  (`undo()`, from the record in `cisco-applied.json`); on the 12XS a push that turned everything on, changed it and turned it off left no policy line behind
+  feature off therefore sends the negation of each policy line that the switch shows for the port and is no
+  longer wanted (`undo()`); on the 12XS a push that turned everything on, changed it and turned it off left no policy line behind
   (the trunk mode of the test ports was put back by hand). The drift check runs the same comparison against the
   lines the switch shows for a port, so policy lines that are on the switch but not wanted (left by a push that
   broke off, or typed by hand, secure MACs included) are reported and removed too.
@@ -209,7 +215,8 @@ Proved on the 3850-12XS (IOS-XE 16.12.07), and the traps behind the shape of the
   the real STP state (server port forwarding as edge, uplink as root port), temperature and the uplink's module.
   Found there and fixed: the 20-character prompt cut, the reload confirmation, and storm-control pps forms.
 - Re-adopting under a new `FAKE_MAC` with applying paused: the new device's default config was blocked, the
-  port settings were restored in the controller, and the next config translated to "nothing to change".
+  port settings were restored in the controller, and the next config translated to "nothing to change". The
+  agent now does this itself, with applying on (`docs/seed.md`).
 
 ## Spanning tree
 
@@ -270,7 +277,7 @@ VLAN. A down port is `disabled`.
 |---|---|
 | Locate on / off | `hw-module beacon on switch N` / `... off switch N` in config mode, for each stack member that holds a mapped port. Not part of the running config, so nothing to undo. `show beacon all` reads the state; the 3850-24T answers `NOT SUPPORTED` (no beacon LED), and the agent then only logs |
 | PoE power-cycle | the controller sends it only for a port that reports PoE: posing as a USW Pro Aggregation, the lab controller refuses it with `api.err.InvalidTargetPort` and nothing reaches the agent. If it arrives: no PoE on these switches, logged. With `CISCO_POWERCYCLE_BOUNCE=1` the link is bounced instead: `shutdown`, `CISCO_POWERCYCLE_PAUSE` seconds (default 5), `no shutdown`, each in its own session so a dropped session cannot leave the port down. Never on the uplink (`CISCO_UPLINK`, or the detected one; a channel's MACs count for its lowest member), a port that is already shut down, or before the first port table read, when the uplink is not known yet |
-| Restart | logged. With `CISCO_ALLOW_RELOAD=1`: `reload`, answering `no` to "System configuration has been modified. Save?" and Enter to `[confirm]`; the agent forgets its applied record and pushes the controller's config again once RESTCONF answers |
+| Restart | logged. With `CISCO_ALLOW_RELOAD=1`: `reload`, answering `no` to "System configuration has been modified. Save?" and Enter to `[confirm]`; once RESTCONF answers, the agent compares the controller's config with what the switch runs and pushes the difference |
 | SSH console (device debug console) | the Catalyst's CLI through the agent, behind a banner that says what it is, with the agent's Catalyst account |
 
 On the 3850 `hw-module beacon` exists only in config mode (exec-mode `hw-module` has no `beacon`), and takes
@@ -280,7 +287,7 @@ The reload dialog on a 3850-24T (16.12.07): `reload` asks `System configuration 
 [yes/no]:` only when the running config differs from the saved one, then `Reload command is being issued on Active
 unit, this will reload the whole stack` / `Proceed with reload? [confirm]`. `[confirm]` reads one keystroke (`n`
 cancels at once, no Enter needed). The agent answers Enter as CR and then waits up to 15 s: a dropped session is a
-reload, a prompt means IOS did not take it, and the agent says so instead of dropping its record. A first version
+reload, a prompt means IOS did not take it, and the agent says so instead of reporting a reload. A first version
 sent LF and closed the session at once; the switch kept running while the agent reported a reload. Allow reloads
 only on a switch whose startup config brings its management address back, or the agent cannot reach it afterwards.
 
@@ -324,10 +331,11 @@ error with the next command. Behaviour proven on the 3850-12XS (16.12.07):
 `cisco_drift.py` keeps the record honest:
 
 - **Reboot.** The switch's uptime gives its boot moment on the agent's clock, kept in `cisco-boot.json`. A boot
-  moment more than 120 s later than the stored one, seen while running or after an agent restart, drops the
-  applied record. The whole config is then pushed again at the next tick, retried while the session fails. The
-  one exception is a reload the agent ran itself (Restart with `CISCO_ALLOW_RELOAD=1`), which already dropped the
-  record and pushes everything once the switch answers.
+  moment more than 120 s later than the stored one, seen while running or after an agent restart, means the
+  switch runs its startup config: at the next tick the controller's config is compared with it and the difference
+  pushed, retried while the session fails. The record is kept (it says which VLANs the agent made). The one
+  exception is a reload the agent ran itself (Restart with `CISCO_ALLOW_RELOAD=1`), which does the same once the
+  switch answers.
 - **Verification.** Every `CISCO_VERIFY_MIN` minutes (default 10; the first check runs once the agent has a
   config) the agent reads `show running-config` and `show vlan brief`. It compares them with the rendered config,
   block by block. Only blocks that differ are pushed again: a whole port block, or only the missing global lines.
