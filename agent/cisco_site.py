@@ -5,8 +5,8 @@ What is translated:
   port status=disabled      -> shutdown / no shutdown
   switch.jumboframes        -> system mtu 9198 / 1500
   switch.dhcp_snoop.status  -> ip dhcp snooping on the VLANs the switch carries, the uplink trusted
-  switch.vlan.N.igmp_*      -> ip igmp snooping vlan N (+ immediate-leave, querier address)
-What is only logged: DHCP guard server addresses, 802.1X, port security, IGMP report suppression and unknown
+  switch.vlan.N.igmp_*      -> ip igmp snooping vlan N, immediate-leave, querier address (each also undone)
+What is only logged: DHCP guard server addresses, 802.1X, IGMP report suppression and unknown
 multicast flooding (no IOS equivalent worth guessing, or it needs a RADIUS server the agent knows nothing of).
 """
 
@@ -69,15 +69,47 @@ def site_lines(cfg, ifnames, uplink, trusted=None):
         notes.append(f"DHCP guard servers {', '.join(site['dhcp_guard'])} not translated: IOS trusts ports, not "
                      "server addresses (snooping with the uplink trusted is the nearest match)")
     for vid, i in sorted(site["igmp"].items()):
-        if "igmp_snooping" in i:
-            g.append(("" if i["igmp_snooping"] == "true" else "no ") + f"ip igmp snooping vlan {vid}")
-        if i.get("igmp_snooping") == "true":
-            g.append(("" if i.get("igmp_fastleave") == "true" else "no ") + f"ip igmp snooping vlan {vid} immediate-leave")
-            if i.get("igmp_querier_status") == "true":
-                if i.get("igmp_querier"):
-                    g.append(f"ip igmp snooping vlan {vid} querier address {i['igmp_querier']}")
-                else:
-                    notes.append(f"vlan {vid}: IGMP querier on without an address; not translated")
+        g += igmp_lines(vid, i, notes)
     if site["dot1x"] == "enabled":
         notes.append("802.1X not translated: needs RADIUS servers and per-port control the agent cannot derive")
     return g, late, per_if, notes
+
+
+IGMP_RE = re.compile(r"(no )?ip igmp snooping vlan (\d+)( immediate-leave| querier address \S+)?")
+
+
+def igmp_lines(vid, i, notes):
+    """IGMP snooping lines for one VLAN, every setting in its on or off form. IOS keeps `immediate-leave` and
+    `querier address` while snooping is off on the VLAN, and even after the VLAN is deleted (proven on 16.12), so
+    turning snooping or the querier off negates them; each negation is accepted when nothing is set."""
+    if "igmp_snooping" not in i:
+        return []
+    fast = f"ip igmp snooping vlan {vid} immediate-leave"
+    querier = f"ip igmp snooping vlan {vid} querier address"
+    if i["igmp_snooping"] != "true":
+        return [f"no {fast}", f"no {querier}", f"no ip igmp snooping vlan {vid}"]
+    out = [f"ip igmp snooping vlan {vid}", fast if i.get("igmp_fastleave") == "true" else f"no {fast}"]
+    if i.get("igmp_querier_status") == "true" and i.get("igmp_querier"):
+        out.append(f"{querier} {i['igmp_querier']}")
+    else:
+        if i.get("igmp_querier_status") == "true":
+            notes.append(f"vlan {vid}: IGMP querier on without an address; not translated")
+        out.append(f"no {querier}")
+    return out
+
+
+def igmp_undo(applied, desired):
+    """Lines that return the IGMP settings of a VLAN the desired config no longer mentions (the VLAN was deleted,
+    or the controller stopped sending its keys) to the IOS defaults, from the applied global lines."""
+    keep = {m.group(2) for m in map(IGMP_RE.fullmatch, desired) if m}
+    out = []
+    for line in applied:
+        m = IGMP_RE.fullmatch(line)
+        if not m or m.group(2) in keep:
+            continue
+        neg, vid, sub = m.groups()
+        if sub and not neg:
+            out.append(f"no ip igmp snooping vlan {vid} {sub.split()[0]}{' address' if 'querier' in sub else ''}")
+        elif neg and not sub:
+            out.append(f"ip igmp snooping vlan {vid}")
+    return out

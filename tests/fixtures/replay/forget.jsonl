@@ -1,0 +1,5 @@
+{"meta": {"source": "UniFi Network 10.6.109 (self-hosted lab), 2026-12-20: the replies as the agent logged them (messages.jsonl and cfg/), scrubbed with tools/sanitize-replies.py.", "documented": "noop and 404 as documented. Recorded: the setdefault a forgotten (deleted) device gets on its next inform.", "start": {"adopted": true, "authkey": "6b2e1f0c9d8a7b6c5d4e3f2a1b0c9d8e", "cfgversion": "6ae7eaa5899d21f6", "system_cfg": "@change-1.txt"}}}
+{"inform": {"_type": "noop", "interval": 28}}
+{"inform": {"_type": "setdefault", "server_time_in_utc": "1797813590643"}}
+{"inform": 404}
+{"inform": 404}

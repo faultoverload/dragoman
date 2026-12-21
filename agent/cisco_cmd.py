@@ -57,13 +57,13 @@ def parse_beacon(text):
 class IOS:
     """One CLI session to the Catalyst over SSH."""
 
-    def __init__(self, host, user, password, port=22):
-        self.host, self.user, self.password, self.port = host, user, password, port
+    def __init__(self, host, user, password, pins, port=22):
+        self.host, self.user, self.password, self.port, self.pins = host, user, password, port, pins
         self.buf = ""
 
     async def __aenter__(self):
-        self.conn = await asyncssh.connect(self.host, self.port, username=self.user, password=self.password,
-                                           known_hosts=None, client_keys=None)
+        self.conn = await self.pins.ssh(self.host, self.port, username=self.user, password=self.password,
+                                        client_keys=None)
         self.proc = await self.conn.create_process(term_type="vt100", term_size=(200, 50))
         await self.expect(PROMPT)
         await self.run("terminal length 0")
@@ -121,7 +121,7 @@ class Commands:
         self.ssh_port = 22        # the tests point this at a fake IOS
 
     def ios(self):
-        return IOS(self.b.host, self.b.user, self.b.password, self.ssh_port)
+        return IOS(self.b.host, self.b.user, self.b.password, self.b.pins, self.ssh_port)
 
     # --- controller messages ------------------------------------------------------------------------
     def command(self, reply):
@@ -262,8 +262,8 @@ class Commands:
         w, h = process.get_terminal_size()[:2]
         process.stdout.write(BANNER.format(host=self.b.host))
         try:
-            async with asyncssh.connect(self.b.host, self.ssh_port, username=self.b.user, password=self.b.password,
-                                        known_hosts=None, client_keys=None) as conn:
+            async with self.b.pins.ssh(self.b.host, self.ssh_port, username=self.b.user, password=self.b.password,
+                                       client_keys=None) as conn:
                 remote = await conn.create_process(term_type=process.get_terminal_type() or "vt100",
                                                    term_size=(w or 80, h or 24))
                 tasks = {asyncio.create_task(_down(remote, process)), asyncio.create_task(_up(process, remote))}

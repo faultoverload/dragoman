@@ -66,10 +66,11 @@ is missing or left over (removals included, see Drift). `CISCO_APPLY=0` logs the
 | Port disabled (`switch.port.N.status=disabled`) | `shutdown`; every other port gets `no shutdown` |
 | Jumbo frames | `system mtu 9198`, off: `system mtu 1500` |
 | DHCP snooping | `no ip dhcp snooping vlan 1-4094`, `ip dhcp snooping vlan <carried VLANs>`, `no ip dhcp snooping information option`, `ip dhcp snooping`, `ip dhcp snooping trust` on the uplink (an aggregated uplink: its port-channel and every member); off, or with no valid `CISCO_UPLINK`: `no ip dhcp snooping`, `no ip dhcp snooping vlan 1-4094` |
-| IGMP snooping per VLAN | `ip igmp snooping vlan N` / `no ip igmp snooping vlan N`, `... immediate-leave`, `... querier address <ip>` |
+| IGMP snooping per VLAN | `ip igmp snooping vlan N`, `... immediate-leave`, `... querier address <ip>`, each also in its `no` form (below) |
 | (always) | `lldp run`; `switchport nonegotiate` on every port (no DTP toward UniFi switches) |
 
-Logged, not translated yet: DHCP guard server addresses (IOS trusts ports, not servers;
+PoE lines (`poe=…`) are ignored: the tested Catalysts have none, so a PoE-powered UniFi switch cannot sit behind
+one of their ports. Logged, not translated yet: DHCP guard server addresses (IOS trusts ports, not servers;
 snooping with the uplink trusted is the nearest match), 802.1X (needs a RADIUS server, a key the agent would have
 to print to log, and per-port modes that can lock clients out), and IGMP report suppression / unknown-multicast
 flooding.
@@ -119,9 +120,8 @@ running controller). Link state is still each port's own.
 
 ## Port disable and site settings
 
-`agent/cisco_site.py` holds the port-disable and site-setting translation. Port disable, MTU and DHCP snooping
-render in both their on and off form, so a change back needs no bookkeeping (IGMP does not yet: turning snooping
-or the querier off on a VLAN leaves `immediate-leave` and `querier address` behind). DHCP snooping needs
+`agent/cisco_site.py` holds the port-disable and site-setting translation. Port disable, MTU, DHCP snooping and
+IGMP render in both their on and off form, so a change back needs no bookkeeping. DHCP snooping needs
 `CISCO_UPLINK` naming a mapped port: without a trusted port it would drop every DHCP offer, so the agent logs a
 note and renders snooping off instead. On an aggregated uplink the trust goes on the port-channel (IOS keeps a
 channel's trust state there) and on every member. The snooping lines (the "late" block) go after the interface
@@ -129,15 +129,26 @@ blocks and only if the trusted port's block went through in the same push; a ref
 until the next push. They are sent whole whenever one changes, starting with `no ip dhcp snooping vlan 1-4094`,
 because `ip dhcp snooping vlan <list>` adds to IOS's list instead of replacing it. UniFi sends `dhcp_snoop` enabled by default, and
 every port but the uplink gets `no ip dhcp snooping trust`, so a trust made by hand is undone: on a switch with a
-DHCP server behind any other port, turn DHCP snooping off in UniFi before turning applying on. The IGMP keys were not observed in the lab controller (docs/protocol.md), so that path
-is tested against a production capture only.
+DHCP server behind any other port, turn DHCP snooping off in UniFi before turning applying on.
+
+IGMP: IOS keeps `ip igmp snooping vlan N immediate-leave` and `... querier address <ip>` while snooping is off on
+the VLAN, and even after `no vlan N` (16.12). So snooping off renders `no ... immediate-leave`, `no ... querier
+address` and `no ip igmp snooping vlan N`; snooping on renders `immediate-leave` and the querier address in their
+on or `no` form; and a VLAN whose IGMP keys disappear (network deleted) gets its applied lines undone back to the
+IOS defaults. IOS takes each `no` form without a word when nothing is set, and a new querier address replaces the
+old one. Drift reports a leftover `immediate-leave` or querier address as unwanted. The keys come only from a UDM
+capture (the lab controller sends none, docs/protocol.md).
 
 Proven on the 3850-12XS (IOS-XE 16.12.07), each command and its undo: `shutdown` / `no shutdown` (status
 `disabled`, then `notconnect`), `system mtu 9198` / `1500` (`show system mtu` follows at once, no reload),
 `ip dhcp snooping` with a VLAN list that includes VLANs the switch does not have, `no ip dhcp snooping information
 option`, `ip dhcp snooping trust`, `no ip dhcp snooping vlan 1-4094`, `ip igmp snooping vlan N immediate-leave`,
 `ip igmp snooping vlan N querier address <ip>`. `ip igmp snooping vlan N querier` without an address is accepted
-but does not appear in the running config, so it is not sent.
+but does not appear in the running config, so it is not sent. IGMP through the agent's own render and push, each
+step read back with `show running-config`: on with immediate-leave and a querier, off (the old code left both
+lines behind; now none), on with a new querier address (one line, replaced), querier and immediate-leave off (no
+IGMP line left), and the VLAN's keys removed (back to the defaults); drift found both lines when they were typed
+back by hand and the repair removed them.
 
 
 ## Port policy
@@ -189,27 +200,6 @@ Proved on the 3850-12XS (IOS-XE 16.12.07), and the traps behind the shape of the
   12XS in the middle of its own command list read every prompt, and a second push renamed it back. Clearing the
   name in UniFi sends the model's default name, which is applied like any other; a name that sanitises to nothing
   leaves the hostname alone.
-
-## Results
-
-- First push to a fresh 3850-24T: 207 lines in 8.5 s, no IOS errors. A change in the controller (port name, an
-  access VLAN, STP priority) reached the switch 1.4 s after the controller sent it.
-- Against a UDM Pro on Network 11.2.51: adopted like a USW Pro 24, the site's 7 networks translated (266 lines), a
-  server on a trunk port with a non-default native VLAN, uplinked at 10G to a USW-Pro-24-PoE. The controller
-  showed its real ports, traffic, uplink, the server as a client on the right port, and the switch in the
-  topology. Moving the server's cable cost about 40 s, mostly spanning tree (below).
-- Go-live on the same 3850-24T, a server on one port and a 10G uplink to the UDM's core switch, every change
-  made in the UDM: port name and disable, storm control (unknown unicast logged), isolation, port security with a
-  secure MAC per carried VLAN, their removal, LACP channel and SPAN session and their removal, hostname both ways,
-  portfast trunk with BPDU guard on the server port, DHCP snooping with the uplink trusted (the server's lease
-  renewal passed, binding on its port, nothing dropped), locate (no LED on the 24T, logged; the controller shows
-  it), and a drift check that removed storm control, isolation and a description typed by hand. A Restart reloaded
-  the switch: the server was off for 5 minutes and came back on the saved config before RESTCONF answered; the
-  agent then pushed and saved the controller's config once (its own reload, no second push). The controller showed
-  the real STP state (server port forwarding as edge, uplink as root port), temperature and the uplink's module.
-  Found there and fixed: the 20-character prompt cut, the reload confirmation, and storm-control pps forms.
-- Re-adopting under a new `FAKE_MAC` with applying paused: the new device's default config was blocked, the
-  port settings were restored in the controller, and the next config translated to "nothing to change".
 
 ## Spanning tree
 
@@ -288,11 +278,6 @@ The console passes keystrokes through raw, so `?` help, completion and line edit
 window-size changes; the size the session started with stays. The account is the agent's, at full privilege: the
 console is offered only to a login with the site's device credentials (`docs/protocol.md`, "Device SSH").
 
-## Kinks
-
-- PoE: the tested Catalysts have none, so `poe=…` lines are ignored. A PoE-powered UniFi switch cannot sit behind
-  a non-PoE Catalyst port.
-
 ## Sessions
 
 `cisco_session.py` drives the CLI one line at a time: it writes a line, waits for that line's echo, then for the
@@ -318,6 +303,30 @@ error with the next command. Behaviour proven on the 3850-12XS (16.12.07):
   (found on a 3850-24T).
 - A prompt that leaves configuration mode, no answer within 15 s, or a closed session stops the push. Nothing is
   recorded and the next config or drift check sends it again.
+
+## Identity pinning
+
+`agent/pin.py`. The agent sends the Catalyst's admin password over RESTCONF (basic auth) and SSH, so it pins the
+switch's identity on first use, in `pins.json` in the state directory:
+
+- RESTCONF: the SHA-256 of the TLS certificate (the Catalyst's is self-signed, so no CA check), compared right
+  after the handshake and before the request with its password is written.
+- SSH: the host key. With a pin, asyncssh checks it during the key exchange, so a different key ends the
+  connection before authentication. The console and the one-off command sessions use the same pin.
+- A mismatch refuses the connection and logs an error naming both fingerprints (repeated at most every 5 minutes
+  per identity); reads keep their last data, pushes count as broken off and are retried. After replacing or
+  resetting a switch, or giving it a new key or certificate, restart the agent once with `CISCO_REPIN=1`: the
+  first connection of each kind takes the new identity (logged as a warning), later ones are checked. An
+  unreadable `pins.json` stops the agent instead of trusting anything.
+- First use trusts whatever answers: start the agent on a management network you trust.
+- Save the switch's config once after it made its self-signed certificate and SSH key (`show startup-config`
+  lists the `TP-self-signed-...` trustpoint): an unsaved switch is expected to make new ones after a reload (not
+  tried here), and the agent then refuses it until it is re-pinned.
+
+Proven on the 3850-12XS with the agent's code from a scratch process: the first run pinned both, and the values
+matched `openssl s_client` (certificate SHA-256) and `ssh-keyscan` (RSA key) run separately; the second run was
+checked and passed; with other identities in `pins.json` both connections were refused (asyncssh disconnected
+before authentication: "Host key is not trusted"); `CISCO_REPIN=1` re-pinned both to the switch's real ones.
 
 ## Drift
 
@@ -370,3 +379,24 @@ the console cable is plugged into): hostname, management address on Gi0/0 (Mgmt-
 admin, SSH v2, HTTPS, NETCONF and RESTCONF. NETCONF answers within seconds; RESTCONF returns 502 for about two
 minutes after `restconf`. The 3850-12XS may come up as stack member 2 (ports `Te2/0/x`). On the 3850-24T's
 C3850-NM-2-10G uplink module only slots 3 and 4 are 10G (`Te1/1/3`, `Te1/1/4`); slots 1 and 2 are 1G.
+
+## Results
+
+- First push to a fresh 3850-24T: 207 lines in 8.5 s, no IOS errors. A change in the controller (port name, an
+  access VLAN, STP priority) reached the switch 1.4 s after the controller sent it.
+- Against a UDM Pro on Network 11.2.51: adopted like a USW Pro 24, the site's 7 networks translated (266 lines), a
+  server on a trunk port with a non-default native VLAN, uplinked at 10G to a USW-Pro-24-PoE. The controller
+  showed its real ports, traffic, uplink, the server as a client on the right port, and the switch in the
+  topology. Moving the server's cable cost about 40 s, mostly spanning tree (see Spanning tree).
+- Go-live on the same 3850-24T, a server on one port and a 10G uplink to the UDM's core switch, every change
+  made in the UDM: port name and disable, storm control (unknown unicast logged), isolation, port security with a
+  secure MAC per carried VLAN, their removal, LACP channel and SPAN session and their removal, hostname both ways,
+  portfast trunk with BPDU guard on the server port, DHCP snooping with the uplink trusted (the server's lease
+  renewal passed, binding on its port, nothing dropped), locate (no LED on the 24T, logged; the controller shows
+  it), and a drift check that removed storm control, isolation and a description typed by hand. A Restart reloaded
+  the switch: the server was off for 5 minutes and came back on the saved config before RESTCONF answered; the
+  agent then pushed and saved the controller's config once (its own reload, no second push). The controller showed
+  the real STP state (server port forwarding as edge, uplink as root port), temperature and the uplink's module.
+  Found there and fixed: the 20-character prompt cut, the reload confirmation, and storm-control pps forms.
+- Re-adopting under a new `FAKE_MAC` with applying paused: the new device's default config was blocked, the
+  port settings were restored in the controller, and the next config translated to "nothing to change".

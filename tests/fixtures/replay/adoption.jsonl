@@ -1,0 +1,8 @@
+{"meta": {"source": "UniFi Network 10.6.109 (self-hosted lab), 2026-12-20: the replies as the agent logged them (messages.jsonl and cfg/), scrubbed with tools/sanitize-replies.py.", "documented": "The 404s and noops are the documented answers (docs/protocol.md); the agent does not log them. The SSH command is the controller's documented set-adopt with a made-up key: the real one is never logged. Recorded: the first setparam after the SSH step (cfgversion e82c4ad39a5afa5b; its mgmt_cfg carries no authkey and no inform URL) and the next config (device renamed, VLAN 30 network added).", "start": {"adopted": false}}}
+{"inform": 404}
+{"inform": 404}
+{"ssh": "/usr/bin/syswrapper.sh set-adopt http://192.0.2.1:8080/inform 6b2e1f0c9d8a7b6c5d4e3f2a1b0c9d8e"}
+{"inform": {"_type": "setparam", "cfgversion": "e82c4ad39a5afa5b", "blocked_sta": "", "mgmt_cfg": "capability=notif,fastapply-bg,notif-assoc-stat\nselfrun_guest_mode=pass\ncfgversion=e82c4ad39a5afa5b\nled_enabled=true\nstun_url=stun://192.0.2.1:3478/\nmgmt_url=https://192.0.2.1:8443/manage/site/default\nuse_aes_gcm=true\nreport_crash=true\n", "server_time_in_utc": "1797813601677", "system_cfg": "@adopt-1.txt"}}
+{"inform": {"_type": "noop", "interval": 28}}
+{"inform": {"_type": "setparam", "cfgversion": "c470d26132e82d27", "blocked_sta": "", "mgmt_cfg": "capability=notif,fastapply-bg,notif-assoc-stat\nselfrun_guest_mode=pass\ncfgversion=c470d26132e82d27\nled_enabled=true\nstun_url=stun://192.0.2.1:3478/\nmgmt_url=https://192.0.2.1:8443/manage/site/default\nuse_aes_gcm=true\nreport_crash=true\n", "server_time_in_utc": "1797813648735", "system_cfg": "@adopt-2.txt"}}
+{"inform": {"_type": "noop", "interval": 28}}

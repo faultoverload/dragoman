@@ -32,9 +32,10 @@ allow; keep it off anything public.
 
 | Path | What |
 |---|---|
-| `agent/` | The agent and its Dockerfile: `inform.py` (packet format), `sshd.py` and `devauth.py` (adoption, device SSH), `fakeswitch.py` (main loop, simulated backend), `oneoff.py` (locate, restart, upgrade), `cisco.py` (Catalyst backend) with its feature modules `cisco_*.py` (`docs/cisco.md`), `redact.py` |
+| `agent/` | The agent and its Dockerfile: `inform.py` (packet format), `sshd.py` and `devauth.py` (adoption, device SSH), `fakeswitch.py` (main loop, simulated backend), `oneoff.py` (locate, restart, upgrade), `cisco.py` (Catalyst backend) with its feature modules `cisco_*.py` (`docs/cisco.md`), `pin.py` (the switch's certificate and host key, pinned on first use), `redact.py` |
 | `cisco/` | Bootstrapping a Catalyst over its console: `base-config.txt`, `console.py`, `setup-switch.sh` |
-| `tools/` | `decode-pcap.py` (decode captured inform traffic, secrets removed), `lab-tests.py` and `lab-shots.js` (tests against a lab controller) |
+| `tools/` | `decode-pcap.py` (decode captured inform traffic, secrets removed), `lab-tests.py` and `lab-shots.js` (tests against a lab controller), `sanitize-replies.py` (scrub recorded controller replies into fixtures) |
+| `tests/` | unit tests, the replay harness `replay.py` with recorded controller sequences in `fixtures/replay/` (`docs/testing.md`) |
 | `docs/` | `protocol.md`, `cisco.md`, `testing.md` |
 
 ## Running the agent
@@ -45,13 +46,14 @@ settings are environment variables:
 | Variable | Meaning |
 |---|---|
 | `INFORM_URL` | `http://<controller>:8080/inform` |
-| `STATE_DIR` | where the agent keeps its key, the controller's config texts and its message log (mount a volume) |
+| `STATE_DIR` | where the agent keeps its key, the controller's config texts, its message log and the switch's pinned identity (mount a volume) |
 | `FAKE_MAC` | the device's identity. Use a Ubiquiti OUI: recent Protect releases refuse other prefixes and Network may follow. Derive the low three bytes from something stable, e.g. a hash of the switch's serial |
 | `FAKE_MODEL`, `FAKE_MODEL_DISPLAY`, `FAKE_SYSID`, `FAKE_VERSION` | which UniFi model it poses as (`docs/testing.md` has tested choices) |
 | `FAKE_HOSTNAME` | initial name |
 | `FAKE_IP` | the address to report, when the controller cannot reach the container's own (publish the SSH port 22 there for adoption) |
 | `FAKE_BACKEND` | `sim` (made-up traffic) or `cisco` |
 | `CISCO_HOST`, `CISCO_USER`, `CISCO_PW` | the Catalyst's management address and login (keep the password in a secrets file) |
+| `CISCO_REPIN` | `1` replaces the pinned TLS certificate and SSH host key with what the switch presents next, once per agent start (after replacing or resetting a switch); unset it afterwards (`docs/cisco.md`, "Identity pinning") |
 | `CISCO_PORTS` | port map, UniFi port 1 first, e.g. `Gi1/0/1-24,Te1/1/3-4` |
 | `CISCO_UPLINK` | UniFi port number of the uplink (default: the up port with the most learned MACs). DHCP snooping needs it and trusts only this port (or, for an aggregated uplink, its port-channel and members); unset or outside `CISCO_PORTS`, snooping is kept off. Never power-cycled |
 | `CISCO_APPLY` | `1` applies translated config, `0` only logs the commands it would send |

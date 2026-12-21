@@ -1,10 +1,36 @@
-# Testing against a lab controller
+# Testing
+
+## Unit tests
+
+    python3 -m unittest discover -s tests -t .      # from the repository root, with requirements-dev.txt
+
+No switch or controller needed: the translators are pure functions, IOS and the agent's SSH side run against fake
+servers on 127.0.0.1, and fixtures hold captured configs and RESTCONF answers.
+
+## Replay tests
+
+`tests/replay.py` runs the agent's real inform loop (`fakeswitch.main()`, unchanged) against recorded controller
+replies: a fake controller answers each inform from a sequence in `tests/fixtures/replay/`, decrypts every inform
+with the key a controller would expect at that point (default, then the set-adopt key, then default again after a
+setdefault), and a recording simulated switch stands in for the backend. The format is in the module docstring.
+Sequences, recorded from the lab controller (Network 10.6.109):
+
+| Sequence | What it checks |
+|---|---|
+| `adoption.jsonl` | pending informs on the default key, SSH set-adopt, the first `setparam` and the next config: the key switch, each config applied once, the cfgversion reported after it, the site login replacing the factory one |
+| `config-change.jsonl` | an adopted agent restarting (saved config applied at start), a port name change, locate on and off |
+| `forget.jsonl` | `setdefault`: back to the default key, cfgversion `?` and the factory login |
+
+The agent logs every non-noop reply (`messages.jsonl`, secrets redacted) and each `system_cfg` (`cfg/`) in its
+state directory; `tools/sanitize-replies.py` scrubs those into fixtures (MACs, addresses, ids, secrets, names). The
+404 and noop answers are not logged, so the sequences use their documented forms, and the set-adopt key is made up
+(the agent never logs it). Read a scrubbed file before committing it.
+
+## Lab controller
 
 A throwaway UniFi Network controller (the self-hosted `linuxserver/unifi-network-application` image with its
 MongoDB) in the same Docker stack as the agents keeps every experiment away from a production controller: informs
 and the adoption SSH stay on the stack's own network, and only the controller's web page is published.
-
-## Tools
 
 `tools/lab-tests.py` (environment in its docstring):
 
@@ -14,9 +40,6 @@ and the adoption SSH stay on the stack's own network, and only the controller's 
 | `actions`, `actions2` | sends each switch setting and command through the controller's API and records what reached the switch (its message log and `system_cfg` diffs) |
 | `resilience` | stops the simulated switch for 150 s, then restarts the controller, and records the states |
 | `adopt <model>` | leaves the simulated switch adopted as that model |
-
-The simulated switch logs every non-noop controller message to `messages.jsonl` (secrets redacted) and keeps
-each `system_cfg` under `cfg/` in its state directory.
 
 `tools/lab-shots.js` screenshots the device list, the switch's panel, its port strip and Port Manager.
 
