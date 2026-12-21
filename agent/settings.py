@@ -1,0 +1,354 @@
+"""Every environment variable the agent reads, checked before it starts (docs/deploy.md, "Settings").
+
+SPEC is the one list of settings: name, default, which backend reads it, how its value is checked and what it does.
+fakeswitch.py calls check_or_exit() before anything else, so a wrong value stops the agent with one line per
+problem and exit code 78 (EX_CONFIG) instead of a traceback, or a flag that silently stays off. The settings table
+in docs/deploy.md is generated from SPEC (tools/env-table.py) and tests/test_settings.py fails when the table, SPEC
+and the variables the code reads disagree.
+
+Values of secret settings are never printed, not even in an error.
+"""
+
+import ipaddress
+import os
+import re
+import sys
+import urllib.parse
+from typing import Callable, NamedTuple, Optional
+
+import capabilities
+
+EX_CONFIG = 78   # sysexits.h: configuration error
+# A variable with one of these prefixes that is not in SPEC is a typo or a leftover, never ignored silently.
+PREFIXES = ("FAKE_", "CISCO_", "CONTROLLER_", "HEARTBEAT_")
+
+
+class Setting(NamedTuple):
+    name: str
+    default: Optional[str]      # None: no default (unset means off, or required for its backend)
+    scope: str                  # "all", "sim", "cisco", or "image" (read by the image's health check)
+    check: Optional[Callable]   # value -> None, or raises ValueError with the reason; None: any non-empty text
+    doc: str
+    secret: bool = False
+    required: bool = False      # required when its backend runs
+    empty_ok: bool = False      # the code reads an empty value as unset
+
+
+# --- value checks ------------------------------------------------------------------------------------------------
+
+def flag(v):
+    if v not in ("0", "1"):
+        raise ValueError("must be 0 or 1")
+
+
+def choice(*options):
+    def check(v):
+        if v not in options:
+            raise ValueError(f"must be one of {', '.join(options)}")
+    return check
+
+
+def integer(lo=None, hi=None):
+    def check(v):
+        try:
+            n = int(v)
+        except ValueError:
+            raise ValueError("must be a whole number") from None
+        if (lo is not None and n < lo) or (hi is not None and n > hi):
+            raise ValueError(f"must be {lo}-{hi}" if hi is not None else f"must be at least {lo}")
+    return check
+
+
+def number(lo=0):
+    def check(v):
+        try:
+            n = float(v)
+        except ValueError:
+            raise ValueError("must be a number") from None
+        if n != n or n < lo:
+            raise ValueError(f"must be a number of at least {lo}")
+    return check
+
+
+def inform_url(v):
+    try:
+        parts = urllib.parse.urlsplit(v)
+        parts.port   # raises ValueError for a bad port
+    except ValueError as exc:
+        raise ValueError(f"is not a URL ({exc})") from None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("must be http://<controller>:8080/inform")
+    if parts.username is not None or parts.query or parts.fragment:
+        raise ValueError("must not carry a login, query or fragment")
+
+
+def mac(v):
+    if not re.fullmatch(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}", v):
+        raise ValueError("must be six hex bytes separated by colons, e.g. 74:83:c2:12:34:56")
+    if int(v[:2], 16) & 1:
+        raise ValueError("is a multicast address; a device MAC has the low bit of its first byte clear")
+
+
+def ipv4(v):
+    try:
+        ipaddress.IPv4Address(v)
+    except ValueError:
+        raise ValueError("must be an IPv4 address") from None
+
+
+def host(v):
+    if any(c.isspace() for c in v) or "/" in v:
+        raise ValueError("must be a host name or address")
+
+
+def features(v):
+    unknown = sorted(set(f for f in v.split(",") if f) - set(capabilities.FEATURES))
+    if unknown:
+        raise ValueError(f"unknown features {', '.join(unknown)} (known: {', '.join(sorted(capabilities.FEATURES))})")
+
+
+def readable_file(v):
+    if not os.path.isfile(v) or not os.access(v, os.R_OK):
+        raise ValueError("is not a readable file in the container (mount it)")
+
+
+# --- the settings ------------------------------------------------------------------------------------------------
+
+SPEC = [
+    # Where and what
+    Setting("INFORM_URL", "http://controller:8080/inform", "all", inform_url,
+            "The controller's inform URL, `http://<controller>:8080/inform`."),
+    Setting("STATE_DIR", "/state", "all", None,
+            "Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the "
+            "switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000)."),
+    Setting("FAKE_BACKEND", "sim", "all", choice("sim", "cisco"),
+            "`sim` (a simulated switch with made-up traffic) or `cisco` (a Catalyst, `docs/cisco.md`)."),
+    Setting("FAKE_MAC", "02:4e:49:43:00:01", "all", mac,
+            "The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network "
+            "may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's "
+            "serial. A new MAC is a new device: the controller adopts it again."),
+    Setting("FAKE_MODEL", "US24PRO", "all", None,
+            "The UniFi model code it poses as (`docs/testing.md` has tested choices)."),
+    Setting("FAKE_MODEL_DISPLAY", "USW-Pro-24-PoE", "all", None, "The model's display name."),
+    Setting("FAKE_SYSID", "0", "all", integer(0),
+            "The catalog's `systemIdHexadecimal` for the model, as a decimal number; `0` leaves it out."),
+    Setting("FAKE_VERSION", "8.0.8.17876", "all", None, "The firmware version it reports."),
+    Setting("FAKE_HOSTNAME", "lab-sw01", "all", None, "Initial device name, until the controller names it."),
+    Setting("FAKE_IP", None, "all", ipv4,
+            "The address to report when the controller cannot reach the container's own (bridge networking); "
+            "publish the adoption SSH port there (`docs/deploy.md`, \"Networking\").", empty_ok=True),
+    Setting("FAKE_SSH_PORT", "22", "all", integer(1, 65535),
+            "The port of the agent's SSH server, which a controller's SSH adoption reaches on port 22 of "
+            "`FAKE_IP`. Below 1024 the container needs `net.ipv4.ip_unprivileged_port_start=0`."),
+    # Lifecycle
+    Setting("FIRST_PUSH", "hold", "cisco", choice("hold", "apply"),
+            "`hold`: the controller's first config after an adoption is applied only once it matches the switch; "
+            "`apply`: as it comes (`docs/seed.md`)."),
+    Setting("FAKE_FORGET_ON_REJECT", "1", "all", flag,
+            "`1`: a run of empty-body HTTP 400s on the adopted key (a Forget whose setdefault never arrived) puts "
+            "the agent back on the default key, pending; `0` only logs a warning (`docs/protocol.md`, "
+            "\"Lifecycle\")."),
+    Setting("FAKE_CONSOLE", "0", "all", flag,
+            "`1` turns on the SSH console (the backend's CLI for a login with the site's device credentials). The "
+            "controller's debug console does not use it (`docs/protocol.md`, \"Device SSH\")."),
+    Setting("FAKE_ACCEPT_UPGRADE", "0", "all", flag,
+            "`1` makes a firmware upgrade look done: silent for `FAKE_UPGRADE_SILENCE` seconds, then the new "
+            "version (`docs/protocol.md`). Nothing is installed."),
+    Setting("FAKE_UPGRADE_SILENCE", "90", "all", integer(0), "Seconds of silence for an accepted upgrade."),
+    Setting("HEARTBEAT_MAX_AGE", "300", "image", integer(30),
+            "The health check fails when the agent's loop has not written its heartbeat for this many seconds."),
+    # Controller REST access (seeding)
+    Setting("CONTROLLER_URL", None, "cisco", None,
+            "Optional REST access to the controller, to write the switch's own port settings into its device record "
+            "after an adoption (`docs/seed.md`): `https://<console>` or a self-hosted controller's "
+            "`https://<host>:8443`.", empty_ok=True),
+    Setting("CONTROLLER_API_KEY", None, "cisco", None,
+            "A UniFi OS console's API key; or `CONTROLLER_USER` + `CONTROLLER_PASS`. Keep it in an env file.",
+            secret=True, empty_ok=True),
+    Setting("CONTROLLER_USER", None, "cisco", None, "A self-hosted controller's local admin.", empty_ok=True),
+    Setting("CONTROLLER_PASS", None, "cisco", None, "That admin's password. Keep it in an env file.",
+            secret=True, empty_ok=True),
+    Setting("CONTROLLER_SITE", "default", "cisco", None, "The site's short name.", empty_ok=True),
+    Setting("CONTROLLER_CA", None, "cisco", readable_file,
+            "A PEM file in the container to verify the controller's certificate with.", empty_ok=True),
+    Setting("CONTROLLER_PIN", None, "cisco", None,
+            "Instead of a CA: the SHA-256 fingerprint of the controller's certificate (a UniFi OS console's own "
+            "self-signed one).", empty_ok=True),
+    Setting("CONTROLLER_INSECURE", "0", "cisco", flag, "`1` skips the certificate check (a self-signed lab controller)."),
+    # Simulated backend
+    Setting("FAKE_COPPER_PORTS", "24", "sim", integer(0, 64), "Copper ports, numbered first."),
+    Setting("FAKE_SFP_PORTS", "2", "sim", integer(0, 16), "SFP+ cages after them; the last port is the uplink."),
+    Setting("FAKE_COPPER_MEDIA", "GE", "sim", None, "Copper port media: `GE`, or `2P5GE` for 2.5G."),
+    Setting("FAKE_COPPER_CAPS", "1048623", "sim", integer(0),
+            "Copper `speed_caps` bitmap (`1048687` for 2.5G, as a USW Flex 2.5G reports)."),
+    Setting("FAKE_COPPER_SPEED", "1000", "sim", integer(10, 100000), "Copper link speed in Mbit/s."),
+    Setting("FAKE_CLIENTS", "0", "sim", integer(0, 4096), "This many made-up clients on its connected ports."),
+    Setting("FAKE_FEATURES", "the Catalyst's", "sim", features,
+            "What it claims to the controller, a comma list of `capabilities.FEATURES` names (default: what the "
+            "Catalyst backend honours; empty claims nothing).", empty_ok=True),
+    # Catalyst backend
+    Setting("CISCO_HOST", None, "cisco", host, "The Catalyst's management address.", required=True),
+    Setting("CISCO_USER", None, "cisco", None, "Its login (privilege 15).", required=True),
+    Setting("CISCO_PW", None, "cisco", None, "Its password. Keep it in an env file.", secret=True, required=True),
+    Setting("CISCO_PORTS", None, "cisco", None,
+            "Port map, UniFi port 1 first, e.g. `Gi1/0/1-24,Te1/1/3-4`.", required=True),
+    Setting("CISCO_APPLY", "0", "cisco", flag,
+            "`1` applies the translated config; `0` only logs the commands it would send."),
+    Setting("CISCO_SAVE", "0", "cisco", flag,
+            "`1` runs `write memory` after every push IOS took without an error; `0` changes the running config "
+            "only."),
+    Setting("CISCO_UPLINK", None, "cisco", integer(0),
+            "UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). DHCP snooping "
+            "trusts only this port (or its port-channel) and stays off without it. Never power-cycled.",
+            empty_ok=True),
+    Setting("CISCO_STP_MODE", "rapid-pvst", "cisco", choice("rapid-pvst", "mst"),
+            "`mst` runs one tree with UniFi's RSTP switches (`docs/cisco.md`)."),
+    Setting("CISCO_QOS_SOFTMAX", None, "cisco", None,
+            "`100`-`1200` sets `qos queue-softmax-multiplier`, `default` resets it, unset leaves it alone; 1200 "
+            "stops a 3850's microburst drops behind a 10G uplink (`docs/cisco.md`).", empty_ok=True),
+    Setting("CISCO_VERIFY_MIN", "10", "cisco", number(0),
+            "Minutes between drift checks of the running config; `0` turns them off."),
+    Setting("CISCO_STALE_MAX", "600", "cisco", integer(1),
+            "Seconds of failed RESTCONF reads after which the last port table's byte rates read as idle, with a "
+            "warning (`docs/cisco.md`, \"Identity pinning\")."),
+    Setting("CISCO_REPIN", "0", "cisco", flag,
+            "`1` replaces the pinned TLS certificate and SSH host key with what the switch presents next, once per "
+            "start (after replacing or resetting a switch); unset it afterwards."),
+    Setting("CISCO_ALLOW_RELOAD", "0", "cisco", flag, "`1` lets the controller's Restart reload the switch."),
+    Setting("CISCO_POWERCYCLE_BOUNCE", "0", "cisco", flag,
+            "`1` turns a PoE power-cycle into a link bounce on a switch without PoE."),
+    Setting("CISCO_POWERCYCLE_PAUSE", "5", "cisco", number(0), "Seconds the bounced port stays down."),
+]
+
+BY_NAME = {s.name: s for s in SPEC}
+SCOPES = {"all": "all", "sim": "sim", "cisco": "cisco", "image": "health check"}
+
+
+# --- checking ----------------------------------------------------------------------------------------------------
+
+def _shown(setting, value):
+    return "(hidden)" if setting.secret else repr(value)
+
+
+def validate(env):
+    """(errors, warnings): lists of one-line messages for the environment `env` (a mapping)."""
+    errors, warnings = [], []
+    backend = env.get("FAKE_BACKEND", "sim")
+
+    for name in sorted(env):
+        if name.startswith(PREFIXES) and name not in BY_NAME:
+            close = [s.name for s in SPEC if _close(name, s.name)]
+            errors.append(f"{name}: not a setting of this agent" + (f" (did you mean {close[0]}?)" if close else ""))
+
+    for s in SPEC:
+        value = env.get(s.name)
+        runs = s.scope in ("all", "image") or s.scope == backend
+        if value is None:
+            if s.required and runs:
+                errors.append(f"{s.name}: required with FAKE_BACKEND={backend}")
+            continue
+        if not runs:
+            warnings.append(f"{s.name}: ignored with FAKE_BACKEND={backend}")
+            continue
+        if value == "":
+            if not s.empty_ok:
+                errors.append(f"{s.name}: set but empty; remove it to use the default"
+                              + (f" ({s.default})" if s.default else ""))
+            continue
+        if value != value.strip():
+            errors.append(f"{s.name}: {_shown(s, value)} has leading or trailing spaces")
+            continue
+        if s.check:
+            try:
+                s.check(value)
+            except ValueError as exc:
+                errors.append(f"{s.name}={_shown(s, value)}: {exc}")
+    if errors:
+        return errors, warnings
+
+    # Checks that use the agent's own parsers, once every value above is well-formed (importing cisco reads some
+    # of them at import time).
+    if backend == "cisco":
+        import cisco
+        try:
+            ports = cisco.expand_ports(env["CISCO_PORTS"])
+        except ValueError as exc:
+            errors.append(f"CISCO_PORTS={env['CISCO_PORTS']!r}: {exc}; expected e.g. Gi1/0/1-24,Te1/1/3-4")
+            ports = None
+        uplink = env.get("CISCO_UPLINK")
+        if ports and uplink and int(uplink) > len(ports):
+            errors.append(f"CISCO_UPLINK={uplink}: not a port in CISCO_PORTS (1-{len(ports)})")
+        if env.get("CISCO_QOS_SOFTMAX"):
+            try:
+                cisco.qos_softmax(env["CISCO_QOS_SOFTMAX"])
+            except ValueError as exc:
+                errors.append(f"CISCO_QOS_SOFTMAX={env['CISCO_QOS_SOFTMAX']!r}: "
+                              + (str(exc) if "IOS" in str(exc) else "must be 100-1200 or default"))
+        import controller_api
+        if env.get("CONTROLLER_URL"):
+            try:
+                controller_api.Controller.from_env(env)
+            except (ValueError, OSError) as exc:   # ssl errors are OSErrors (a CONTROLLER_CA that is no PEM)
+                errors.append(f"CONTROLLER_*: {exc}")
+        else:
+            stray = sorted(n for n in env if n.startswith("CONTROLLER_") and n in BY_NAME and env[n])
+            if stray:
+                warnings.append(f"{', '.join(stray)}: ignored without CONTROLLER_URL")
+    if backend == "sim" and int(env.get("FAKE_COPPER_PORTS", "24")) + int(env.get("FAKE_SFP_PORTS", "2")) < 1:
+        errors.append("FAKE_COPPER_PORTS + FAKE_SFP_PORTS: the switch needs at least one port")
+    return errors, warnings
+
+
+def _close(a, b):
+    """Names one typo apart (a letter missing, extra, changed or two swapped), for the "did you mean" hint."""
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        diff = [i for i in range(len(a)) if a[i] != b[i]]
+        return len(diff) == 1 or (len(diff) == 2 and diff[1] == diff[0] + 1 and a[diff[0]] == b[diff[1]]
+                                  and a[diff[1]] == b[diff[0]])
+    short, long_ = sorted((a, b), key=len)
+    return any(long_[:i] + long_[i + 1:] == short for i in range(len(long_)))
+
+
+def check_state_dir(path):
+    """None when the agent can keep its state in `path`, or why not."""
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, ".write-test")
+        with open(probe, "w") as fh:
+            fh.write("ok")
+        os.remove(probe)
+    except OSError as exc:
+        return (f"STATE_DIR={path!r}: not writable by uid {os.getuid()} ({exc.strerror}); mount a volume there "
+                f"that this user can write")
+    return None
+
+
+def check_or_exit(env=None, out=sys.stderr):
+    """Validate the environment; print every problem and exit EX_CONFIG when there is one."""
+    env = os.environ if env is None else env
+    errors, warnings = validate(env)
+    if not errors:
+        problem = check_state_dir(env.get("STATE_DIR", BY_NAME["STATE_DIR"].default))
+        if problem:
+            errors.append(problem)
+    for w in warnings:
+        print(f"settings: warning: {w}", file=out)
+    if errors:
+        for e in errors:
+            print(f"settings: error: {e}", file=out)
+        print(f"settings: {len(errors)} error(s); the agent did not start (docs/deploy.md, \"Settings\")", file=out)
+        sys.exit(EX_CONFIG)
+
+
+# --- the docs' table ---------------------------------------------------------------------------------------------
+
+def markdown_table():
+    """The settings table of docs/deploy.md (tools/env-table.py writes it there)."""
+    rows = ["| Variable | Default | Backend | Meaning |", "|---|---|---|---|"]
+    for s in SPEC:
+        default = "required" if s.required else f"`{s.default}`" if s.default and " " not in s.default else \
+            s.default or "unset"
+        rows.append(f"| `{s.name}` | {default} | {SCOPES[s.scope]} | {s.doc} |")
+    return "\n".join(rows) + "\n"

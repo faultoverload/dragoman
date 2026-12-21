@@ -1,9 +1,37 @@
-# The agent image (README.md). Built by the deployment's compose stack from this folder.
-FROM python:3.13.13-slim-trixie
-RUN pip install --no-cache-dir cryptography==46.0.3 asyncssh==2.21.0 passlib==1.9.6
-RUN useradd -u 1000 -M -s /usr/sbin/nologin fakeswitch
+# The agent image (docs/deploy.md). Build context: this folder, e.g. docker build -t unifi-switch-bridge agent/
+# Base pinned by digest (the multi-arch index of python:3.13.17-slim-trixie); packages pinned with hashes.
+FROM python:3.13.17-slim-trixie@sha256:d98cc29d3266e535dd9da1099688d9cb3ca4753813571e071763d17725460962
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    STATE_DIR=/state
+
+# Wheels only (no compiler in the image); pip itself is removed once the packages are in.
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --no-compile --require-hashes --only-binary=:all: -r /tmp/requirements.txt \
+    && pip uninstall -y -q pip \
+    && rm /tmp/requirements.txt \
+    && useradd -u 1000 -M -d /nonexistent -s /usr/sbin/nologin fakeswitch \
+    && install -d -o 1000 -g 1000 -m 0700 /state
+
 WORKDIR /app
-# Every module of the agent; a module left out only shows as an ImportError at start.
+# Every module of the agent; a module left out only shows as an ImportError at start. Compiled here, as root, so a
+# read-only root filesystem costs nothing at start.
 COPY --chmod=0644 *.py ./
-USER fakeswitch
-CMD ["python", "-u", "fakeswitch.py"]
+RUN python -m compileall -q /app /usr/local/lib/python3.13/site-packages
+
+# All state is in STATE_DIR (a volume); the root filesystem can be mounted read-only.
+USER 1000:1000
+# Healthy while the inform loop runs (healthcheck.py); a controller that does not answer is not a failure here.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 CMD ["python", "healthcheck.py"]
+CMD ["python", "fakeswitch.py"]
+
+ARG VERSION=dev
+ARG REVISION=unknown
+ARG SOURCE=""
+LABEL org.opencontainers.image.title="unifi-switch-bridge" \
+      org.opencontainers.image.description="Runs a non-Ubiquiti switch from a UniFi Network controller" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.source="${SOURCE}" \
+      org.opencontainers.image.base.name="docker.io/library/python:3.13.17-slim-trixie"

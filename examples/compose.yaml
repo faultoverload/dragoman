@@ -1,0 +1,38 @@
+# Two switches, one agent container each (docs/deploy.md). The controller is elsewhere (a UniFi OS console), the
+# containers on a bridge network: each reports an extra address of this Docker host (FAKE_IP) and gets that address's
+# port 22 for the controller's adoption login. Fill in switch-*.env and secrets/*.env, then: docker compose up -d
+x-agent: &agent
+  image: ghcr.io/OWNER/unifi-switch-bridge:0.1.0   # or build it: build: ../agent
+  restart: unless-stopped
+  read_only: true                 # all state is in /state
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  environment: &agent-env
+    INFORM_URL: http://192.0.2.1:8080/inform
+    FAKE_SSH_PORT: "2222"         # unprivileged inside the container; published as FAKE_IP:22 below
+  logging:
+    driver: local
+    options: {max-size: 10m, max-file: "3"}
+
+services:
+  switch-a:
+    <<: *agent
+    env_file: [./switch-a.env, ./secrets/switch-a.env]
+    environment:
+      <<: *agent-env
+      FAKE_IP: 192.0.2.21
+    ports: ["192.0.2.21:22:2222"]
+    volumes: [switch-a:/state]
+
+  switch-b:
+    <<: *agent
+    env_file: [./switch-b.env, ./secrets/switch-b.env]
+    environment:
+      <<: *agent-env
+      FAKE_IP: 192.0.2.22
+    ports: ["192.0.2.22:22:2222"]
+    volumes: [switch-b:/state]
+
+volumes:
+  switch-a:
+  switch-b:
