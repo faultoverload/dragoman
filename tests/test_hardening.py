@@ -225,7 +225,7 @@ class AdoptGuardSshTest(unittest.TestCase):
         self.port = ipv4_port(self.server)
 
     def tearDown(self):
-        self.server.close()
+        self.loop.stop(self.server)
         self.loop.close()
         self.tmp.cleanup()
 

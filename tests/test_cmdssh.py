@@ -50,6 +50,15 @@ class Loop:
     def run(self, coro, timeout=30):
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
 
+    def stop(self, server):
+        """Close a server this loop runs, on the loop's own thread: asyncio servers are not thread-safe, and a
+        close from the test's thread raced the loop's own cleanup of a finished connection (an intermittent
+        TypeError in asyncio's Server._wakeup)."""
+        async def close():
+            server.close()
+            await server.wait_closed()
+        self.run(close())
+
     def close(self):
         self.loop.call_soon_threadsafe(self.loop.stop)
         self.thread.join(5)
@@ -242,7 +251,7 @@ class AgentSSHTest(unittest.TestCase):
         self.port = ipv4_port(self.server)
 
     def tearDown(self):
-        self.server.close()
+        self.loop.stop(self.server)
         self.loop.close()
         self.tmp.cleanup()
 
@@ -295,7 +304,7 @@ class CiscoCommandsTest(unittest.TestCase):
         self.cmd.pause = 0.1
 
     def tearDown(self):
-        self.ios.server.close()
+        self.loop.stop(self.ios.server)
         self.loop.close()
         self.tmp.cleanup()
 
@@ -420,7 +429,7 @@ class CiscoCommandsTest(unittest.TestCase):
         try:
             out, status = asyncio.run(session())
         finally:
-            server.close()
+            self.loop.stop(server)
         self.assertIn("unifi-switch-bridge", out)
         self.assertIn("Cisco Catalyst (127.0.0.1)", out)
         self.assertIn("*12:00:00.000 UTC", out)
