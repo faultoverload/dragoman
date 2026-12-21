@@ -13,7 +13,7 @@ import logging
 import os
 import re
 
-log = logging.getLogger("fakeswitch")
+log = logging.getLogger("dragoman")
 
 
 def parse(text):

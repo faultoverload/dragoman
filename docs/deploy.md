@@ -1,6 +1,6 @@
 # Deploying the agent
 
-One container per switch. Each container is one UniFi device to the controller: its own `FAKE_MAC`, its own state
+One container per switch. Each container is one UniFi device to the controller: its own `DEVICE_MAC`, its own state
 volume, its own address for the adoption SSH login. The image is built from `agent/`; CI publishes it to the
 repository's GitHub container registry for every `v*` tag (`.github/workflows/ci.yml`).
 
@@ -29,7 +29,7 @@ controller's current config (`system_cfg.txt`, whole: it holds the device login 
 agent applies it again at start), the record of the last push (`cisco-applied.json`, which holds the RADIUS key
 too), the message log, the switch's pinned certificate and host key, the SSH server's host keys and the heartbeat.
 Every file is mode 0600. Back it up as a secret. It does not grow: the message log (`messages.jsonl`, secrets
-redacted) moves to `messages.jsonl.1` at 4 MB, and past configs are kept only with `FAKE_CFG_HISTORY=N` (the newest N,
+redacted) moves to `messages.jsonl.1` at 4 MB, and past configs are kept only with `DEVICE_CFG_HISTORY=N` (the newest N,
 under `cfg/`, secrets redacted; copies beyond N, and whole copies an older agent kept, are deleted or redacted at
 start). Mount a volume there that uid 1000 can write. A named volume gets that from the image; a bind
 mount needs it set once:
@@ -37,7 +37,7 @@ mount needs it set once:
     install -d -o 1000 -g 1000 -m 0700 /srv/dragoman/switch-a
 
 The volume is the device: keep it across upgrades. A new, empty one is a factory-reset device that the controller
-must adopt again (and a new `FAKE_MAC` is a new device even with the old volume).
+must adopt again (and a new `DEVICE_MAC` is a new device even with the old volume).
 
 ## Networking
 
@@ -48,7 +48,7 @@ Two connections matter:
 | Informs | agent → controller, TCP 8080 | `INFORM_URL`. Every few seconds, for as long as the agent runs |
 | Adoption SSH | controller → agent, TCP 22 | on Adopt, the controller may log in to the address the device reports and run `set-adopt`. The same login takes the site's device credentials afterwards (`docs/protocol.md`, "Device SSH") |
 
-The address the device reports is `FAKE_IP` when set, otherwise the container's own source address toward the
+The address the device reports is `DEVICE_IP` when set, otherwise the container's own source address toward the
 controller. When the controller sees informs come from the address the device reports, it adopts over SSH to that
 address, port 22; when they come from another address (NAT), it skips SSH and adopts over inform (`docs/protocol.md`,
 "Adoption"). Either works; three setups follow from it.
@@ -58,14 +58,14 @@ set `INFORM_URL=http://<controller service>:8080/inform`. The controller reaches
 directly, so the agent must listen on 22 itself: set the sysctl below. Nothing is published.
 
 **A controller elsewhere, the container on a bridge network** (a UniFi OS console, or another host). Informs leave
-through the Docker host's NAT. Set `FAKE_IP` to an address of the Docker host that the controller can reach, and
+through the Docker host's NAT. Set `DEVICE_IP` to an address of the Docker host that the controller can reach, and
 publish that address's port 22 to the agent's SSH port. Each switch needs its own port 22, and the host's own sshd
 usually holds 22 on its main address, so give the host one extra address per switch:
 
 ```yaml
     environment:
-      FAKE_IP: 192.0.2.21
-      FAKE_SSH_PORT: "2222"      # an unprivileged port inside the container: no sysctl needed
+      DEVICE_IP: 192.0.2.21
+      DEVICE_SSH_PORT: "2222"      # an unprivileged port inside the container: no sysctl needed
     ports:
       - "192.0.2.21:22:2222"
 ```
@@ -73,7 +73,7 @@ usually holds 22 on its main address, so give the host one extra address per swi
 Since informs then come from the host's main address, the controller adopts over inform. The published port is still
 the device's SSH login.
 
-**A macvlan or ipvlan network.** The container gets its own address on the LAN, like a real switch: no `FAKE_IP`,
+**A macvlan or ipvlan network.** The container gets its own address on the LAN, like a real switch: no `DEVICE_IP`,
 nothing published, the agent listens on 22 with the sysctl.
 
 Wherever the agent listens on 22 itself, the container needs
@@ -114,12 +114,12 @@ the container exits with code 78 (`EX_CONFIG`), so `docker compose up` shows the
 a typo as a running container that ignores it:
 
     settings: error: CISCO_APPLY='yes': must be 0 or 1
-    settings: error: CISCO_PORTS: required with FAKE_BACKEND=cisco
+    settings: error: CISCO_PORTS: required with DEVICE_BACKEND=cisco
     settings: 2 error(s); the agent did not start (docs/deploy.md, "Settings")
 
 A setting for the other backend only draws a warning. Flags are `0` or `1`, nothing else. A variable set to the empty
-string is an error, except where the agent reads empty as unset: the settings whose default is unset (`FAKE_IP=`),
-`CONTROLLER_SITE` and `FAKE_FEATURES` (empty: it claims nothing).
+string is an error, except where the agent reads empty as unset: the settings whose default is unset (`DEVICE_IP=`),
+`CONTROLLER_SITE` and `DEVICE_FEATURES` (empty: it claims nothing).
 
 This table is generated from `agent/settings.py` (`python3 tools/env-table.py`); `tests/test_settings.py` fails when
 the two differ or when the code reads a variable that is not in it.
@@ -129,22 +129,22 @@ the two differ or when the code reads a variable that is not in it.
 |---|---|---|---|
 | `INFORM_URL` | `http://controller:8080/inform` | all | The controller's inform URL, `http://<controller>:8080/inform`. |
 | `STATE_DIR` | `/state` | all | Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000). |
-| `FAKE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic) or `cisco` (a Catalyst, `docs/cisco.md`). |
-| `FAKE_MAC` | required | all | The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's serial. A new MAC is a new device: the controller adopts it again. Two agents with one MAC are one device to the controller, so there is no default. |
-| `FAKE_MODEL` | `US24PRO` | all | The UniFi model code it poses as (`docs/testing.md` has tested choices). |
-| `FAKE_MODEL_DISPLAY` | `USW-Pro-24-PoE` | all | The model's display name. |
-| `FAKE_SYSID` | `0` | all | The catalog's `systemIdHexadecimal` for the model, as a decimal number; `0` leaves it out. |
-| `FAKE_VERSION` | `8.0.8.17876` | all | The firmware version it reports. |
-| `FAKE_HOSTNAME` | `lab-sw01` | all | Initial device name, until the controller names it. |
-| `FAKE_IP` | unset | all | The address to report when the controller cannot reach the container's own (bridge networking); publish the adoption SSH port there (`docs/deploy.md`, "Networking"). |
-| `FAKE_SSH_PORT` | `22` | all | The port of the agent's SSH server, which a controller's SSH adoption reaches on port 22 of `FAKE_IP`. Below 1024 the container needs `net.ipv4.ip_unprivileged_port_start=0`. |
-| `FAKE_FEATURES_OFF` | unset | all | Features the backend honours but must not claim, a comma list of `capabilities.FEATURES` names: the controller then offers and sends nothing for them, and the switch's own setting is left alone. The Catalyst can withhold `lldp-med`, `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing`, `acl-ip` and `igmp-snooping` (with `igmp-snooping-advanced`) (`docs/cisco.md`, "Withheld features"). |
+| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic) or `cisco` (a Catalyst, `docs/cisco.md`). |
+| `DEVICE_MAC` | required | all | The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's serial. A new MAC is a new device: the controller adopts it again. Two agents with one MAC are one device to the controller, so there is no default. |
+| `DEVICE_MODEL` | `US24PRO` | all | The UniFi model code it poses as (`docs/testing.md` has tested choices). |
+| `DEVICE_MODEL_DISPLAY` | `USW-Pro-24-PoE` | all | The model's display name. |
+| `DEVICE_SYSID` | `0` | all | The catalog's `systemIdHexadecimal` for the model, as a decimal number; `0` leaves it out. |
+| `DEVICE_VERSION` | `8.0.8.17876` | all | The firmware version it reports. |
+| `DEVICE_HOSTNAME` | `lab-sw01` | all | Initial device name, until the controller names it. |
+| `DEVICE_IP` | unset | all | The address to report when the controller cannot reach the container's own (bridge networking); publish the adoption SSH port there (`docs/deploy.md`, "Networking"). |
+| `DEVICE_SSH_PORT` | `22` | all | The port of the agent's SSH server, which a controller's SSH adoption reaches on port 22 of `DEVICE_IP`. Below 1024 the container needs `net.ipv4.ip_unprivileged_port_start=0`. |
+| `DEVICE_FEATURES_OFF` | unset | all | Features the backend honours but must not claim, a comma list of `capabilities.FEATURES` names: the controller then offers and sends nothing for them, and the switch's own setting is left alone. The Catalyst can withhold `lldp-med`, `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing`, `acl-ip` and `igmp-snooping` (with `igmp-snooping-advanced`) (`docs/cisco.md`, "Withheld features"). |
 | `FIRST_PUSH` | `hold` | cisco | `hold`: the controller's first config after an adoption is applied only once it matches the switch; `apply`: as it comes (`docs/seed.md`). |
-| `FAKE_FORGET_ON_REJECT` | `1` | all | `1`: a run of empty-body HTTP 400s on the adopted key (a Forget whose setdefault never arrived) puts the agent back on the default key, pending; `0` only logs a warning (`docs/protocol.md`, "Lifecycle"). |
-| `FAKE_CONSOLE` | `0` | all | `1` turns on the SSH console (the backend's CLI for a login with the site's device credentials). The controller's debug console does not use it (`docs/protocol.md`, "Device SSH"). |
-| `FAKE_ACCEPT_UPGRADE` | `0` | all | `1` makes a firmware upgrade look done: silent for `FAKE_UPGRADE_SILENCE` seconds, then the new version (`docs/protocol.md`). Nothing is installed. |
-| `FAKE_UPGRADE_SILENCE` | `90` | all | Seconds of silence for an accepted upgrade (the heartbeat goes on meanwhile). |
-| `FAKE_CFG_HISTORY` | `0` | all | How many of the controller's past config texts to keep under `STATE_DIR/cfg/`, secrets redacted, for comparing versions; `0` keeps none (older copies are deleted at start). The current config is always kept, whole, in `system_cfg.txt`. |
+| `DEVICE_FORGET_ON_REJECT` | `1` | all | `1`: a run of empty-body HTTP 400s on the adopted key (a Forget whose setdefault never arrived) puts the agent back on the default key, pending; `0` only logs a warning (`docs/protocol.md`, "Lifecycle"). |
+| `DEVICE_CONSOLE` | `0` | all | `1` turns on the SSH console (the backend's CLI for a login with the site's device credentials). The controller's debug console does not use it (`docs/protocol.md`, "Device SSH"). |
+| `DEVICE_ACCEPT_UPGRADE` | `0` | all | `1` makes a firmware upgrade look done: silent for `DEVICE_UPGRADE_SILENCE` seconds, then the new version (`docs/protocol.md`). Nothing is installed. |
+| `DEVICE_UPGRADE_SILENCE` | `90` | all | Seconds of silence for an accepted upgrade (the heartbeat goes on meanwhile). |
+| `DEVICE_CFG_HISTORY` | `0` | all | How many of the controller's past config texts to keep under `STATE_DIR/cfg/`, secrets redacted, for comparing versions; `0` keeps none (older copies are deleted at start). The current config is always kept, whole, in `system_cfg.txt`. |
 | `HEARTBEAT_MAX_AGE` | `300` | health check | The health check fails when the agent's loop has not written its heartbeat for this many seconds. |
 | `CONTROLLER_URL` | unset | cisco | Optional REST access to the controller, to write the switch's own port settings into its device record after an adoption (`docs/seed.md`): `https://<console>` or a self-hosted controller's `https://<host>:8443`. |
 | `CONTROLLER_API_KEY` | unset | cisco | A UniFi OS console's API key; or `CONTROLLER_USER` + `CONTROLLER_PASS`. Keep it in an env file. |
@@ -154,17 +154,17 @@ the two differ or when the code reads a variable that is not in it.
 | `CONTROLLER_CA` | unset | cisco | A PEM file in the container to verify the controller's certificate with. |
 | `CONTROLLER_PIN` | unset | cisco | Instead of a CA: the SHA-256 fingerprint of the controller's certificate (a UniFi OS console's own self-signed one). |
 | `CONTROLLER_INSECURE` | `0` | cisco | `1` skips the certificate check (a self-signed lab controller). |
-| `FAKE_COPPER_PORTS` | `24` | sim | Copper ports, numbered first. |
-| `FAKE_SFP_PORTS` | `2` | sim | SFP+ cages after them; the last port is the uplink. |
-| `FAKE_COPPER_MEDIA` | `GE` | sim | Copper port media: `GE`, or `2P5GE` for 2.5G. |
-| `FAKE_COPPER_CAPS` | `1048623` | sim | Copper `speed_caps` bitmap (`1048687` for 2.5G, as a USW Flex 2.5G reports). |
-| `FAKE_COPPER_SPEED` | `1000` | sim | Copper link speed in Mbit/s. |
-| `FAKE_CLIENTS` | `0` | sim | This many made-up clients on its connected ports. |
-| `FAKE_FEATURES` | the Catalyst's | sim | What it claims to the controller, a comma list of `capabilities.FEATURES` names (default: what the Catalyst backend honours; empty claims nothing). |
-| `FAKE_POE_PORTS` | all copper ports | sim | PoE on the first this many copper ports (`0` for none). |
-| `FAKE_POE_CAPS` | `35` | sim | Their `poe_caps` bits (35: 802.3af, at and bt type 3; add 4 for passive 24 V, 8 for passthrough). |
-| `FAKE_POE_BUDGET` | `400` | sim | The PoE budget in watts. |
-| `FAKE_POE_CYCLE` | `5` | sim | Seconds a power cycle cuts a port's power. |
+| `DEVICE_COPPER_PORTS` | `24` | sim | Copper ports, numbered first. |
+| `DEVICE_SFP_PORTS` | `2` | sim | SFP+ cages after them; the last port is the uplink. |
+| `DEVICE_COPPER_MEDIA` | `GE` | sim | Copper port media: `GE`, or `2P5GE` for 2.5G. |
+| `DEVICE_COPPER_CAPS` | `1048623` | sim | Copper `speed_caps` bitmap (`1048687` for 2.5G, as a USW Flex 2.5G reports). |
+| `DEVICE_COPPER_SPEED` | `1000` | sim | Copper link speed in Mbit/s. |
+| `DEVICE_CLIENTS` | `0` | sim | This many made-up clients on its connected ports. |
+| `DEVICE_FEATURES` | the Catalyst's | sim | What it claims to the controller, a comma list of `capabilities.FEATURES` names (default: what the Catalyst backend honours; empty claims nothing). |
+| `DEVICE_POE_PORTS` | all copper ports | sim | PoE on the first this many copper ports (`0` for none). |
+| `DEVICE_POE_CAPS` | `35` | sim | Their `poe_caps` bits (35: 802.3af, at and bt type 3; add 4 for passive 24 V, 8 for passthrough). |
+| `DEVICE_POE_BUDGET` | `400` | sim | The PoE budget in watts. |
+| `DEVICE_POE_CYCLE` | `5` | sim | Seconds a power cycle cuts a port's power. |
 | `CISCO_HOST` | required | cisco | The Catalyst's management address. |
 | `CISCO_USER` | required | cisco | Its login (privilege 15). |
 | `CISCO_PW` | required | cisco | Its password. Keep it in an env file. |

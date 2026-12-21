@@ -10,7 +10,7 @@ cfgversion, and the system_cfg it last received). Each further line is one step:
     {"ssh": "<command>"}            the controller's adoption command over SSH, run through the agent's parser
                                     right after the previous answer
 
-`replay()` runs fakeswitch.main() unchanged against a fake controller: post() is answered from the sequence, the
+`replay()` runs dragoman.main() unchanged against a fake controller: post() is answered from the sequence, the
 adoption SSH server is replaced by a hook that hands over main()'s own callback, waits return at once, and the
 backend is a recording simulated switch. The fake controller decrypts every inform with the key a controller would
 expect at that point (the default key until the set-adopt, the new key after it, the default key again after a
@@ -30,7 +30,7 @@ import urllib.error
 from unittest import mock
 
 import tests.util  # noqa: F401  (puts agent/ on the path)
-import fakeswitch
+import dragoman
 import inform
 import oneoff
 import sshd
@@ -63,7 +63,7 @@ def text(ref):
     return ref
 
 
-class Backend(fakeswitch.Ports):
+class Backend(dragoman.Ports):
     """The simulated switch, recording what the loop asks of it."""
 
     def __init__(self):
@@ -102,7 +102,7 @@ class Controller:
             packet = inform.encode(json.dumps(reply).encode(), self.mac, self.key, inform.ENCRYPTED | inform.GCM)
             if reply.get("_type") == "setdefault":
                 self.key = inform.DEFAULT_KEY
-            mgmt = fakeswitch.kv(reply.get("mgmt_cfg") or "")
+            mgmt = dragoman.kv(reply.get("mgmt_cfg") or "")
             if mgmt.get("authkey"):
                 self.key = mgmt["authkey"]
         while self.steps and "ssh" in self.steps[0]:
@@ -126,19 +126,19 @@ class Result:
 
 
 def replay(name, testcase):
-    """Run the sequence `name` through fakeswitch.main(); returns a Result. `testcase` captures the logs."""
+    """Run the sequence `name` through dragoman.main(); returns a Result. `testcase` captures the logs."""
     meta, steps = load(name)
     start = meta.get("start", {})
     with tempfile.TemporaryDirectory() as state_dir:
         if start.get("adopted"):
             with open(os.path.join(state_dir, "state.json"), "w") as fh:
                 json.dump({"authkey": start["authkey"], "cfgversion": start["cfgversion"], "adopted": True,
-                           "inform_url": fakeswitch.INFORM_URL}, fh)
+                           "inform_url": dragoman.INFORM_URL}, fh)
             if start.get("system_cfg"):
                 with open(os.path.join(state_dir, "system_cfg.txt"), "w") as fh:
                     fh.write(text(start["system_cfg"]))
         key = start.get("authkey", inform.DEFAULT_KEY) if start.get("adopted") else inform.DEFAULT_KEY
-        ctl = Controller(steps, key, fakeswitch.MAC)
+        ctl = Controller(steps, key, dragoman.MAC)
         backend = Backend()
         auth = DeviceAuth()
 
@@ -146,15 +146,15 @@ def replay(name, testcase):
             ctl.on_adopt = on_adopt
 
         clock = types.SimpleNamespace(**{k: getattr(threading, k) for k in ("Lock", "Thread")}, Event=InstantEvent)
-        with mock.patch.multiple(fakeswitch, STATE_DIR=state_dir, STATE_FILE=os.path.join(state_dir, "state.json"),
-                                 AUTH=auth, DEVICE=oneoff.Device(fakeswitch.VERSION), post=ctl.post,
+        with mock.patch.multiple(dragoman, STATE_DIR=state_dir, STATE_FILE=os.path.join(state_dir, "state.json"),
+                                 AUTH=auth, DEVICE=oneoff.Device(dragoman.VERSION), post=ctl.post,
                                  local_ip=lambda: DEVICE_IP, Ports=lambda: backend, threading=clock), \
-                mock.patch.object(fakeswitch.sshd, "start", start_sshd), \
-                mock.patch.object(fakeswitch.logging, "basicConfig"), \
-                mock.patch.dict(os.environ, {"FAKE_BACKEND": "sim"}), \
-                testcase.assertLogs("fakeswitch", "INFO") as logs:
+                mock.patch.object(dragoman.sshd, "start", start_sshd), \
+                mock.patch.object(dragoman.logging, "basicConfig"), \
+                mock.patch.dict(os.environ, {"DEVICE_BACKEND": "sim"}), \
+                testcase.assertLogs("dragoman", "INFO") as logs:
             try:
-                fakeswitch.main()
+                dragoman.main()
             except End:
                 pass
         testcase.assertEqual(ctl.steps, [], "the agent stopped informing before the sequence ended")

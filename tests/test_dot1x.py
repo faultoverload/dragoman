@@ -275,7 +275,7 @@ class SecretTest(unittest.TestCase):
             b.first.release()
             running = "interface TenGigabitEthernet2/0/1\n radius-wrong\n"
             with mock.patch.object(b, "_read_running", return_value=(running, "1 default active\n")), \
-                    self.assertLogs("fakeswitch.cisco", logging.INFO) as logs:
+                    self.assertLogs("dragoman.cisco", logging.INFO) as logs:
                 b.apply(cfg_text(ON.replace(SECRET, "Zz9-only-here")))
         text = "\n".join(logs.output)
         self.assertIn("radius server unifi-1", text)

@@ -7,7 +7,7 @@ import tests.util  # noqa: F401  (puts agent/ on the path)
 import backend
 import cisco
 import cisco_cmd
-import fakeswitch
+import dragoman
 
 
 class Minimal(backend.Backend):
@@ -42,7 +42,7 @@ class Recorder(Minimal):
 
 class ContractTest(unittest.TestCase):
     def test_both_backends_subclass_the_contract(self):
-        self.assertTrue(issubclass(fakeswitch.Ports, backend.Backend))
+        self.assertTrue(issubclass(dragoman.Ports, backend.Backend))
         self.assertTrue(issubclass(cisco.CiscoBackend, backend.Backend))
 
     def test_abstract_methods_are_required(self):
@@ -85,7 +85,7 @@ class DispatchTest(unittest.TestCase):
 
     def test_commands_no_switch_gets_are_logged_with_the_reason(self):
         b = Recorder()
-        with self.assertLogs("fakeswitch", "INFO") as logs:
+        with self.assertLogs("dragoman", "INFO") as logs:
             b.command({"cmd": "cable-test", "port": 3})
             b.command({"cmd": "set-port-locate", "port": 3})
             b.command({"cmd": "made-up"})
@@ -99,14 +99,14 @@ class DispatchTest(unittest.TestCase):
     def test_a_failing_hook_does_not_raise(self):
         b = Recorder()
         b.locate = mock.Mock(side_effect=OSError("switch gone"))
-        with self.assertLogs("fakeswitch", "INFO") as logs:
+        with self.assertLogs("dragoman", "INFO") as logs:
             b.command({"cmd": "set-locate"})
         self.assertIn("cmd set-locate failed: switch gone", "\n".join(logs.output))
 
     def test_the_catalyst_uses_the_same_dispatch(self):
         cmd = cisco_cmd.Commands(mock.Mock())
         cmd.clear_counters = mock.Mock()
-        with self.assertLogs("fakeswitch", "INFO") as logs:
+        with self.assertLogs("dragoman", "INFO") as logs:
             cmd.command({"cmd": "cable-test", "port": 1})
             cmd.command({"cmd": "clear-counters", "port": 2})
         self.assertIn("cmd cable-test: not supported", "\n".join(logs.output))
@@ -115,7 +115,7 @@ class DispatchTest(unittest.TestCase):
     def test_block_commands_take_the_mac(self):
         b = Minimal()
         b.block_client = mock.Mock()
-        with self.assertLogs("fakeswitch", "INFO") as logs:
+        with self.assertLogs("dragoman", "INFO") as logs:
             b.command({"cmd": "block-sta", "mac": "02:00:00:00:00:01"})
             b.command({"cmd": "unblock-sta", "mac": "02:00:00:00:00:01"})
             b.command({"cmd": "block-sta"})
@@ -124,7 +124,7 @@ class DispatchTest(unittest.TestCase):
         self.assertIn("cmd block-sta: no mac in the command; ignored", "\n".join(logs.output))
 
     def test_default_hooks_only_log(self):
-        with self.assertLogs("fakeswitch", "INFO") as logs:
+        with self.assertLogs("dragoman", "INFO") as logs:
             Minimal().command({"cmd": "power-cycle", "port": 4})
         self.assertIn("power-cycle port 4: no PoE on this switch", "\n".join(logs.output))
 
@@ -153,7 +153,7 @@ class PoeModesTest(unittest.TestCase):
         b = Poe()
         self.assertTrue(b.apply_poe({"switch.port.2.poe": "shutdown", "switch.port.3.poe": "passive24v"}))
         self.assertEqual(b.set, [(2, "off"), (3, "pasv24")])
-        with self.assertLogs("fakeswitch", "INFO") as logs:
+        with self.assertLogs("dragoman", "INFO") as logs:
             self.assertFalse(b.apply_poe({"switch.port.1.poe": "passive24v", "switch.port.2.poe": "shutdown",
                                           "switch.port.3.poe": "passive24v"}))
         self.assertIn("PoE mode pasv24 on port 1: this port cannot do it", "\n".join(logs.output))
@@ -169,7 +169,7 @@ def cfg(**modes):
 
 class SimulatedPoeTest(unittest.TestCase):
     def setUp(self):
-        self.sim = fakeswitch.Ports()
+        self.sim = dragoman.Ports()
         self.pd = min(self.sim.pd)   # a port with a powered device
 
     def row(self, port):
@@ -180,10 +180,10 @@ class SimulatedPoeTest(unittest.TestCase):
     def test_powered_ports_report_readings(self):
         r = self.row(self.pd)
         self.assertTrue(r["up"] and r["port_poe"] and r["poe_enable"] and r["poe_good"])
-        self.assertEqual(r["poe_caps"], fakeswitch.POE_CAPS)
+        self.assertEqual(r["poe_caps"], dragoman.POE_CAPS)
         self.assertEqual(r["poe_voltage"], "53.60")
         self.assertAlmostEqual(float(r["poe_current"]), 1000 * float(r["poe_power"]) / 53.6, delta=0.1)
-        sfp = self.row(fakeswitch.NUM_PORTS)
+        sfp = self.row(dragoman.NUM_PORTS)
         self.assertEqual((sfp["port_poe"], sfp["poe_caps"]), (False, 0))
 
     def test_poe_off_takes_the_powered_device_down(self):
@@ -195,19 +195,19 @@ class SimulatedPoeTest(unittest.TestCase):
         self.assertTrue(self.row(self.pd)["up"])
 
     def test_passive_24v_needs_the_capability(self):
-        with self.assertLogs("fakeswitch", "INFO"):
+        with self.assertLogs("dragoman", "INFO"):
             self.assertFalse(self.sim.apply(cfg(**{f"p{self.pd}": "passive24v"})))
         self.assertEqual(self.row(self.pd)["poe_mode"], "auto")
-        with mock.patch.object(fakeswitch, "POE_CAPS", 35 | backend.POE_PASV24):
+        with mock.patch.object(dragoman, "POE_CAPS", 35 | backend.POE_PASV24):
             self.assertTrue(self.sim.apply(cfg(**{f"p{self.pd}": "passive24v"})))
             self.assertEqual(self.row(self.pd)["poe_voltage"], "24.00")
 
     def test_power_cycle_drops_the_port_for_a_while(self):
-        with mock.patch.object(fakeswitch.time, "time", return_value=1000.0):
+        with mock.patch.object(dragoman.time, "time", return_value=1000.0):
             self.sim.command({"cmd": "power-cycle", "port": self.pd})
             r = self.row(self.pd)
             self.assertEqual((r["up"], r["poe_enable"]), (False, False))
-        with mock.patch.object(fakeswitch.time, "time", return_value=1000.0 + fakeswitch.POE_CYCLE + 0.1):
+        with mock.patch.object(dragoman.time, "time", return_value=1000.0 + dragoman.POE_CYCLE + 0.1):
             r = self.row(self.pd)
             self.assertEqual((r["up"], r["poe_enable"]), (True, True))
 
@@ -216,7 +216,7 @@ class SimulatedPoeTest(unittest.TestCase):
         self.assertGreater(len(ports), 1)
         first = self.sim.pd[ports[0]][1]
         # Enough for the first device, not for a second (each draws 4-12 W).
-        with mock.patch.object(fakeswitch, "POE_BUDGET", int(first) + 1):
+        with mock.patch.object(dragoman, "POE_BUDGET", int(first) + 1):
             status = self.sim.poe_status()
             self.assertEqual(self.sim.poe_budget(), int(first) + 1)
         self.assertTrue(status[ports[0]]["poe_enable"])
@@ -224,17 +224,17 @@ class SimulatedPoeTest(unittest.TestCase):
 
     def test_payload_reports_budget_and_use(self):
         state = {"authkey": "0" * 32, "cfgversion": "?", "adopted": True, "inform_url": "http://192.0.2.1/inform"}
-        msg = fakeswitch.payload(state, self.sim, "192.0.2.10")
-        self.assertEqual(msg["total_max_power"], fakeswitch.POE_BUDGET)
+        msg = dragoman.payload(state, self.sim, "192.0.2.10")
+        self.assertEqual(msg["total_max_power"], dragoman.POE_BUDGET)
         used = sum(float(r.get("poe_power", 0)) for r in msg["port_table"])
         self.assertAlmostEqual(float(msg["poe_power_used"]), used, places=1)
 
     def test_no_poe_ports(self):
-        with mock.patch.object(fakeswitch, "POE_PORTS", 0):
-            sim = fakeswitch.Ports()
+        with mock.patch.object(dragoman, "POE_PORTS", 0):
+            sim = dragoman.Ports()
             state = {"authkey": "0" * 32, "cfgversion": "?", "adopted": True,
                      "inform_url": "http://192.0.2.1/inform"}
-            msg = fakeswitch.payload(state, sim, "192.0.2.10")
+            msg = dragoman.payload(state, sim, "192.0.2.10")
         self.assertEqual(msg["total_max_power"], 0)
         self.assertFalse(any(r["port_poe"] for r in msg["port_table"]))
 

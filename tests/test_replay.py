@@ -1,4 +1,4 @@
-"""Recorded controller sequences replayed through fakeswitch.main() (tests/replay.py, docs/testing.md)."""
+"""Recorded controller sequences replayed through dragoman.main() (tests/replay.py, docs/testing.md)."""
 import unittest
 
 from tests import replay

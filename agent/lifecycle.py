@@ -26,7 +26,7 @@ import urllib.parse
 
 import inform
 
-log = logging.getLogger("fakeswitch")
+log = logging.getLogger("dragoman")
 
 # A pushed config that failed is applied again after RETRY_FIRST seconds, doubling up to RETRY_MAX.
 RETRY_FIRST, RETRY_MAX = 30, 600
@@ -199,13 +199,13 @@ class RejectedKey:
         span = int(now - self.since)
         if self.act:
             log.info("the controller has refused this device's key %d times over %d s (HTTP 400, empty body): it "
-                     "has forgotten the device; back to the default key (FAKE_FORGET_ON_REJECT=0 keeps it)",
+                     "has forgotten the device; back to the default key (DEVICE_FORGET_ON_REJECT=0 keeps it)",
                      self.run, span)
             self.run = 0
             return True
         if not self.warned:
             self.warned = True
             log.info("WARNING: the controller has refused this device's key %d times over %d s (HTTP 400, empty "
-                     "body), which is how it answers a forgotten device. Keeping the key (FAKE_FORGET_ON_REJECT=0); "
+                     "body), which is how it answers a forgotten device. Keeping the key (DEVICE_FORGET_ON_REJECT=0); "
                      "remove state.json from STATE_DIR and restart to adopt it again", self.run, span)
         return False

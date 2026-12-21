@@ -17,9 +17,9 @@ CI (`.github/workflows/ci.yml`) builds the amd64 image, runs it once with a wron
 it), imports every module in it and checks it runs as uid 1000, then builds amd64 and arm64 together. By hand:
 
     docker build -t dragoman:test agent/
-    docker run --rm --read-only -e FAKE_BACKEND=cisco -e CISCO_APPLY=yes dragoman:test; echo $?
+    docker run --rm --read-only -e DEVICE_BACKEND=cisco -e CISCO_APPLY=yes dragoman:test; echo $?
     docker volume create t && docker run -d --name t --read-only --cap-drop ALL --network none -v t:/state \
-        -e FAKE_SSH_PORT=2222 dragoman:test
+        -e DEVICE_SSH_PORT=2222 dragoman:test
     docker inspect -f '{{.State.Health.Status}}' t     # healthy after the first check (30 s), with no controller
 
 Checked that way on Docker 26.1 (amd64): 141 MB; the wrong settings each named on one line, exit 78; a read-only
@@ -28,7 +28,7 @@ no controller reachable, and stopped in 0.3 s with exit 0. arm64 is built only b
 
 ## Replay tests
 
-`tests/replay.py` runs the agent's real inform loop (`fakeswitch.main()`, unchanged) against recorded controller
+`tests/replay.py` runs the agent's real inform loop (`dragoman.main()`, unchanged) against recorded controller
 replies: a fake controller answers each inform from a sequence in `tests/fixtures/replay/`, decrypts every inform
 with the key a controller would expect at that point (default, then the set-adopt key, then default again after a
 setdefault), and a recording simulated switch stands in for the backend. The format is in the module docstring.
@@ -66,15 +66,15 @@ and the adoption SSH stay on the stack's own network, and only the controller's 
 
 Lifecycle experiments (adoption, Forget, failed pushes; `docs/protocol.md`, "Lifecycle") ran without touching the
 lab's own agents: the branch's `agent/` copied into the simulated switch's container under `/tmp`, started there as
-a second process with its own `STATE_DIR`, a made-up `FAKE_MAC` (`02:…`) and `FAKE_IP` set to an address nobody
+a second process with its own `STATE_DIR`, a made-up `DEVICE_MAC` (`02:…`) and `DEVICE_IP` set to an address nobody
 answers on (a documentation address such as `192.0.2.80`). Its SSH server is left off, since port 22 belongs to the
 container's agent. Because the reported address is not the one its informs come from, the controller adopts it over
 inform, with no SSH step; the scratch device is then forgotten in the controller and the process stopped and
 deleted. A small wrapper made `apply()` fail while a flag file existed, to watch a push that does not go through.
-The PoE experiments (`docs/protocol.md`, "PoE") ran the same way with `FAKE_POE_CAPS=47`, so the controller would
+The PoE experiments (`docs/protocol.md`, "PoE") ran the same way with `DEVICE_POE_CAPS=47`, so the controller would
 offer passive 24 V and passthrough, and the per-port locate one with a wrapper that added the Etherlighting claims
 to the inform; neither change is in the agent.
-A scratch device with other claims (`FAKE_FEATURES`, e.g. `igmp-snooping-advanced`, `igmp-flood-known-protocols`)
+A scratch device with other claims (`DEVICE_FEATURES`, e.g. `igmp-snooping-advanced`, `igmp-flood-known-protocols`)
 shows which keys the controller withholds from a device without them (`docs/protocol.md`, "Multicast").
 
 A backend change was proven on the 3850-12XS the same way: the branch's `agent/` copied into the 12XS agent's
@@ -87,7 +87,7 @@ after.
 rendered RADIUS lines, and a throwaway PAP responder (a few lines of Python on the lab VM, the secret taken from the
 controller's config into a 0600 file, stopped and deleted after) answered the switch's `test aaa` requests.
 
-## Which model to pose as
+## Which model to present as
 
 Tested on Network 10.6.109 with 24 copper ports reported as 2.5G plus SFP+ cages. Every model adopted and drew
 every copper port as 2.5 GbE; the model mostly decides the drawing. All of these label their ports PoE++.
@@ -119,8 +119,8 @@ own device database, `/usr/lib/unifi/dl/uidb/uidb.json`.
   `InvalidAggregateMember`); jumbo frames are refused per device and set on the site's `global_switch` setting.
 - A second agent run from a scratch copy in the same container as a deployed one shares its address and port 22,
   where the controller's SSH adoption would reach the deployed agent, which refuses the factory login, and the
-  device ends ADOPT_FAILED (delete it with `cmd/sitemgr delete-device`). Give the scratch agent its own `FAKE_MAC`,
-  `STATE_DIR` and `FAKE_SSH_PORT`, and a `FAKE_IP` that is not the container's address: the controller then logs
+  device ends ADOPT_FAILED (delete it with `cmd/sitemgr delete-device`). Give the scratch agent its own `DEVICE_MAC`,
+  `STATE_DIR` and `DEVICE_SSH_PORT`, and a `DEVICE_IP` that is not the container's address: the controller then logs
   "discovered via L3 inform, skip SSH adoption" and adopts it over the inform alone, which needs an `INFORM_URL`
   with the controller's IP address, not its name ("invalid inform_ip <name>" otherwise). Stop the scratch process
   before deleting its device, or it comes straight back.

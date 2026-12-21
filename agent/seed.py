@@ -20,7 +20,7 @@ import json
 import logging
 import os
 
-log = logging.getLogger("fakeswitch.seed")
+log = logging.getLogger("dragoman.seed")
 
 ALL = "all"   # a trunk that carries every VLAN
 

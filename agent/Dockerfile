@@ -11,7 +11,7 @@ COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --no-compile --require-hashes --only-binary=:all: -r /tmp/requirements.txt \
     && pip uninstall -y -q pip \
     && rm /tmp/requirements.txt \
-    && useradd -u 1000 -M -d /nonexistent -s /usr/sbin/nologin fakeswitch \
+    && useradd -u 1000 -M -d /nonexistent -s /usr/sbin/nologin dragoman \
     && install -d -o 1000 -g 1000 -m 0700 /state
 
 WORKDIR /app
@@ -24,7 +24,7 @@ RUN python -m compileall -q /app /usr/local/lib/python3.13/site-packages
 USER 1000:1000
 # Healthy while the inform loop runs (healthcheck.py); a controller that does not answer is not a failure here.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 CMD ["python", "healthcheck.py"]
-CMD ["python", "fakeswitch.py"]
+CMD ["python", "dragoman.py"]
 
 ARG VERSION=dev
 ARG REVISION=unknown

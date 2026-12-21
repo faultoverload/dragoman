@@ -26,7 +26,7 @@ import urllib.request
 
 import asyncssh
 
-log = logging.getLogger("fakeswitch.pin")
+log = logging.getLogger("dragoman.pin")
 LOUD_EVERY = 300   # seconds between repeats of the same mismatch error (each read would log it otherwise)
 
 

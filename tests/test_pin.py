@@ -40,7 +40,7 @@ class RefusedTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             pins = pin.Pins(d, repin=False)
             pins.check("tls x:443", "aa", "aa")
-            with self.assertRaises(pin.PinMismatch), self.assertLogs("fakeswitch.pin", "ERROR"):
+            with self.assertRaises(pin.PinMismatch), self.assertLogs("dragoman.pin", "ERROR"):
                 pins.check("tls x:443", "bb", "bb")
             self.assertEqual(pins.refused(), ["tls x:443"])   # the health check fails on it
             pins.check("tls x:443", "aa", "aa")
@@ -77,7 +77,7 @@ class SSHPinTest(unittest.TestCase):
             return json.load(fh)
 
     def test_first_use_pins_and_later_connections_check(self):
-        with self.assertLogs("fakeswitch.pin", "INFO") as logs:
+        with self.assertLogs("dragoman.pin", "INFO") as logs:
             self.assertTrue(self.connect(pin.Pins(self.tmp.name, repin=False)))
         self.assertIn("pinned SHA256:", "\n".join(logs.output))
         ident = f"ssh 127.0.0.1:{self.port}"
@@ -90,7 +90,7 @@ class SSHPinTest(unittest.TestCase):
         ident = f"ssh 127.0.0.1:{self.port}"
         with open(os.path.join(self.tmp.name, "pins.json"), "w") as fh:
             json.dump({ident: {"value": other, "fingerprint": "SHA256:old", "pinned": "earlier"}}, fh)
-        with self.assertLogs("fakeswitch.pin", "ERROR") as logs:
+        with self.assertLogs("dragoman.pin", "ERROR") as logs:
             with self.assertRaises(pin.PinMismatch):
                 self.connect(pin.Pins(self.tmp.name, repin=False))
         self.assertIn("REFUSED", "\n".join(logs.output))
@@ -103,7 +103,7 @@ class SSHPinTest(unittest.TestCase):
         with open(os.path.join(self.tmp.name, "pins.json"), "w") as fh:
             json.dump({ident: {"value": other, "fingerprint": "SHA256:old", "pinned": "earlier"}}, fh)
         pins = pin.Pins(self.tmp.name, repin=True)
-        with self.assertLogs("fakeswitch.pin", "WARNING") as logs:
+        with self.assertLogs("dragoman.pin", "WARNING") as logs:
             self.assertTrue(self.connect(pins))
         self.assertIn("RE-PINNED", "\n".join(logs.output))
         self.assertIn("replacing SHA256:old", "\n".join(logs.output))
@@ -182,13 +182,13 @@ class TLSPinTest(unittest.TestCase):
         self.rc().get("x")
         self.ctx.load_cert_chain(*self_signed(self.tmp.name, "switch-b"))   # the same address, another certificate
         _Handler.seen = []
-        with self.assertLogs("fakeswitch.pin", "ERROR") as logs:
+        with self.assertLogs("dragoman.pin", "ERROR") as logs:
             with self.assertRaises(OSError) as err:
                 self.rc().get("x")
         self.assertIsInstance(getattr(err.exception, "reason", err.exception), pin.PinMismatch)
         self.assertIn("REFUSED", "\n".join(logs.output))
         self.assertEqual(_Handler.seen, [])
-        with self.assertLogs("fakeswitch.pin", "WARNING"):
+        with self.assertLogs("dragoman.pin", "WARNING"):
             self.assertEqual(self.rc(repin=True).get("x"), {"ok": True})   # CISCO_REPIN=1 accepts the new one
         self.assertEqual(self.rc().get("x"), {"ok": True})
 

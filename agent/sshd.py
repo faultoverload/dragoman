@@ -25,7 +25,7 @@ import asyncssh
 
 from devauth import DeviceAuth
 
-log = logging.getLogger("fakeswitch.ssh")
+log = logging.getLogger("dragoman.ssh")
 HEX_KEY = re.compile(r"\b[0-9a-fA-F]{32}\b")
 
 

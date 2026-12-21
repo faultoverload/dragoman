@@ -23,7 +23,7 @@ import cisco
 import cisco_drift as drift
 import cisco_seed
 import controller_api
-import fakeswitch
+import dragoman
 import lifecycle
 import seed
 
@@ -585,20 +585,20 @@ class LiveBaseTest(unittest.TestCase):
 class AgentAdoptionHookTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        for p in (mock.patch.object(fakeswitch, "STATE_DIR", self.tmp.name),
-                  mock.patch.object(fakeswitch, "STATE_FILE", os.path.join(self.tmp.name, "state.json"))):
+        for p in (mock.patch.object(dragoman, "STATE_DIR", self.tmp.name),
+                  mock.patch.object(dragoman, "STATE_FILE", os.path.join(self.tmp.name, "state.json"))):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(self.tmp.cleanup)
 
     def test_adoption_over_the_inform_alone_tells_the_backend(self):
         backend = mock.Mock(**{"adopt_guard.return_value": None})
-        state = {"authkey": fakeswitch.inform.DEFAULT_KEY, "cfgversion": "?", "adopted": False,
+        state = {"authkey": dragoman.inform.DEFAULT_KEY, "cfgversion": "?", "adopted": False,
                  "inform_url": "http://192.0.2.5:8080/inform"}
         reply = {"_type": "setparam", "mgmt_cfg": "authkey=" + "1" * 32 + "\ncfgversion=abc\n"}
-        fakeswitch.handle(reply, state, backend)
+        dragoman.handle(reply, state, backend)
         backend.adopted.assert_called_once_with()
-        fakeswitch.handle(reply, state, backend)   # already adopted: a new key alone is no adoption
+        dragoman.handle(reply, state, backend)   # already adopted: a new key alone is no adoption
         backend.adopted.assert_called_once_with()
 
     def test_a_new_adoption_drops_the_earlier_config(self):
@@ -606,7 +606,7 @@ class AgentAdoptionHookTest(unittest.TestCase):
         with open(saved, "w") as fh:
             fh.write("switch.port.1.name=from the forgotten adoption\n")
         state = {"authkey": "1" * 32, "cfgversion": "old", "adopted": True, "pending_cfg": {"cfgversion": "old"}}
-        fakeswitch.adopted(mock.Mock(), state)
+        dragoman.adopted(mock.Mock(), state)
         self.assertFalse(os.path.exists(saved))
         self.assertEqual(state["cfgversion"], "?")
         self.assertNotIn("pending_cfg", state)

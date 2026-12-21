@@ -3,13 +3,13 @@
 A backend is the part of the agent that knows one kind of switch: it reads the switch for the inform and turns the
 controller's `system_cfg` into the switch's own configuration. The agent around it (inform, adoption, lifecycle,
 capability claims, the heartbeat) is the same for every switch. Two exist: the simulated switch (`Ports` in
-`agent/fakeswitch.py`, `FAKE_BACKEND=sim`) and the Catalyst (`agent/cisco.py`, `FAKE_BACKEND=cisco`,
+`agent/dragoman.py`, `DEVICE_BACKEND=sim`) and the Catalyst (`agent/cisco.py`, `DEVICE_BACKEND=cisco`,
 `docs/cisco.md`). This page is the checklist for a third.
 
 ## The interface
 
 A backend subclasses `Backend` in `agent/backend.py`, whose docstrings are the reference; `docs/protocol.md`,
-"Backends", has the table of members. `fakeswitch.main()` makes one backend object and calls it from the inform
+"Backends", has the table of members. `dragoman.main()` makes one backend object and calls it from the inform
 loop. Three methods are abstract:
 
 | Member | Called | Returns |
@@ -20,7 +20,7 @@ loop. Three methods are abstract:
 
 Everything else has a default that claims nothing and does nothing, and logs that it did nothing: `features` and
 `limits` (the claims; `capabilities()` computes the inform's bits from them alone), `optional` and `withhold()`
-(what `FAKE_FEATURES_OFF` may take away: list a feature in `optional` only if the backend leaves the switch alone
+(what `DEVICE_FEATURES_OFF` may take away: list a feature in `optional` only if the backend leaves the switch alone
 when its keys do not arrive), `system()`, `lldp()`,
 `environment()`, `adopted()`, `adopt_guard(login, url)`, `reboot(reply)`, `shell`, `table_stale`, the command hooks
 `command()` dispatches to (`locate`, `power_cycle`, `port_recovery`, `clear_counters`, `block_client`),
@@ -33,9 +33,9 @@ and reported to the controller as a failed config.
 
 1. A module `agent/<name>.py` with the backend class, and feature modules `agent/<name>_*.py` as `cisco_*.py` are:
    pure translators from parsed `system_cfg` to the switch's commands, tested without hardware.
-2. Selection in `fakeswitch.main()` by `FAKE_BACKEND`, imported there so the other backends never load it.
+2. Selection in `dragoman.main()` by `DEVICE_BACKEND`, imported there so the other backends never load it.
 3. Its settings in `agent/settings.py`: a `Setting` per variable with `scope` the backend's name, required ones
-   marked, secrets marked, the backend's name added to the `FAKE_BACKEND` choice; then `python3 tools/env-table.py`.
+   marked, secrets marked, the backend's name added to the `DEVICE_BACKEND` choice; then `python3 tools/env-table.py`.
    `tests/test_settings.py` fails for a variable the code reads that is not there.
 4. `features`: claim a feature only once the switch does it, removal included (setting it back to default in the
    controller must undo it on the switch). A feature the hardware cannot do in hardware is left out and documented,

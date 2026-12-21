@@ -454,7 +454,7 @@ class BackendTest(unittest.TestCase):
         live = ("", "1    default    active\n")
         b.repairs.pushed(desired, drift.diff(desired, *live))
         logging.disable(logging.NOTSET)
-        with self.assertLogs("fakeswitch", "INFO") as logs:
+        with self.assertLogs("dragoman", "INFO") as logs:
             self.assertTrue(b._reconcile(desired, live))
         text = "\n".join(logs.output)
         self.assertIn("(dry run)", text)
@@ -521,7 +521,7 @@ class BackendTest(unittest.TestCase):
             b = self.backend(fake)
             b._cfg = lab_cfg()
             b._show = lambda cmds: asyncio.sleep(0, [running_config({}), VLANS, ""])
-            with self.assertLogs("fakeswitch.cisco", "INFO") as logs:
+            with self.assertLogs("dragoman.cisco", "INFO") as logs:
                 logging.disable(logging.NOTSET)
                 b.verify()
             self.assertEqual(fake.typed, [])

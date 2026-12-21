@@ -10,7 +10,7 @@ import capabilities as caps
 import cisco
 import cisco_lagmirror as lm
 import cisco_portstate as ps
-import fakeswitch
+import dragoman
 
 # Captured on a 3850-12XS (IOS-XE 16.12.07), prompts removed.
 ERRDISABLED = """
@@ -84,7 +84,7 @@ class CapabilitiesTest(unittest.TestCase):
                "CISCO_UPLINK": "12"}
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env):
             b = cisco.CiscoBackend(d)
-        f = fakeswitch.caps_fields(b)
+        f = dragoman.caps_fields(b)
         # What the lab controller stored for a scratch agent on the 12XS (docs/protocol.md, "Capabilities"), with
         # the later claims added: advanced IGMP snooping, LLDP-MED, egress rate limit, loop protection, 802.1X, L3
         # routing (max_l3_intf, max_static_routes) and IPv4 ACL rules (max_custom_ip_acls), as the lab controller
@@ -99,7 +99,7 @@ class CapabilitiesTest(unittest.TestCase):
         self.assertNotIn("udapi_version", f)
 
     def test_simulated_switch_claims_what_the_catalyst_does_without_sensors(self):
-        sim = fakeswitch.caps_fields(fakeswitch.Ports())
+        sim = dragoman.caps_fields(dragoman.Ports())
         self.assertEqual(sim["switch_caps"]["feature_caps"], 68690943)
         self.assertEqual(sim["sys_error_caps"], 0)
         self.assertEqual((sim["switch_caps"]["max_custom_ip_acls"], sim["switch_caps"]["max_l3_intf"]), (64, 64))
@@ -111,14 +111,14 @@ class CapabilitiesTest(unittest.TestCase):
 class SatisfactionTest(unittest.TestCase):
     def test_score(self):
         # As a USW-Pro-24-PoE reports its ports, up or down.
-        self.assertEqual(fakeswitch.satisfaction({"up": False}), (100, 0))
-        self.assertEqual(fakeswitch.satisfaction({"up": False, "tx_dropped": 3}), (90, 1))
-        self.assertEqual(fakeswitch.satisfaction({"up": True, "rx_dropped": 1, "rx_errors": 2}), (75, 3))
-        self.assertEqual(fakeswitch.satisfaction({"up": True, "tx_errors": 1}), (85, 2))
+        self.assertEqual(dragoman.satisfaction({"up": False}), (100, 0))
+        self.assertEqual(dragoman.satisfaction({"up": False, "tx_dropped": 3}), (90, 1))
+        self.assertEqual(dragoman.satisfaction({"up": True, "rx_dropped": 1, "rx_errors": 2}), (75, 3))
+        self.assertEqual(dragoman.satisfaction({"up": True, "tx_errors": 1}), (85, 2))
 
     def test_payload_scores_every_port(self):
         state = {"authkey": "0" * 32, "cfgversion": "?", "adopted": True, "inform_url": "http://192.0.2.1/inform"}
-        rows = fakeswitch.payload(state, fakeswitch.Ports(), "192.0.2.10")["port_table"]
+        rows = dragoman.payload(state, dragoman.Ports(), "192.0.2.10")["port_table"]
         self.assertTrue(all(r["satisfaction"] == 100 and r["satisfaction_reason"] == 0 for r in rows))
         self.assertTrue(all(r["anomalies"] == 0 and "error_disabled" not in r for r in rows))
 
@@ -159,7 +159,7 @@ class PortStateTest(unittest.TestCase):
 
     def test_only_causes_unifi_knows_are_reported(self):
         st = ps.PortState()
-        with self.assertLogs("fakeswitch.cisco", "INFO") as logs:
+        with self.assertLogs("dragoman.cisco", "INFO") as logs:
             st.update(self.outputs())
         # storm-control: the controller would call it loop protection, so nothing is sent.
         self.assertEqual(st.port_fields("TenGigabitEthernet2/0/1"), {"anomalies": 0})
@@ -264,10 +264,10 @@ class ConsoleDefaultTest(unittest.TestCase):
     def test_console_is_off_unless_asked_for(self):
         backend = mock.Mock()
         with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("FAKE_CONSOLE", None)
-            self.assertIsNone(fakeswitch.console(backend))
-        with mock.patch.dict(os.environ, {"FAKE_CONSOLE": "1"}):
-            self.assertIs(fakeswitch.console(backend), backend.shell)
+            os.environ.pop("DEVICE_CONSOLE", None)
+            self.assertIsNone(dragoman.console(backend))
+        with mock.patch.dict(os.environ, {"DEVICE_CONSOLE": "1"}):
+            self.assertIs(dragoman.console(backend), backend.shell)
 
 
 if __name__ == "__main__":

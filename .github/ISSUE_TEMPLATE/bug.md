@@ -9,7 +9,7 @@ What happened, and what you expected:
 
 Controller (version; self-hosted or which UniFi OS console):
 
-Backend, switch model and firmware, and FAKE_MODEL:
+Backend, switch model and firmware, and DEVICE_MODEL:
 
 The agent's log around it:
 

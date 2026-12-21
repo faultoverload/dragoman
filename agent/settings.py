@@ -1,7 +1,7 @@
 """Every environment variable the agent reads, checked before it starts (docs/deploy.md, "Settings").
 
 SPEC is the one list of settings: name, default, which backend reads it, how its value is checked and what it does.
-fakeswitch.py calls check_or_exit() before anything else, so a wrong value stops the agent with one line per
+dragoman.py calls check_or_exit() before anything else, so a wrong value stops the agent with one line per
 problem and exit code 78 (EX_CONFIG) instead of a traceback, or a flag that silently stays off. The settings table
 in docs/deploy.md is generated from SPEC (tools/env-table.py) and tests/test_settings.py fails when the table, SPEC
 and the variables the code reads disagree.
@@ -20,7 +20,7 @@ import capabilities
 
 EX_CONFIG = 78   # sysexits.h: configuration error
 # A variable with one of these prefixes that is not in SPEC is a typo or a leftover, never ignored silently.
-PREFIXES = ("FAKE_", "CISCO_", "CONTROLLER_", "HEARTBEAT_")
+PREFIXES = ("DEVICE_", "CISCO_", "CONTROLLER_", "HEARTBEAT_")
 
 
 class Setting(NamedTuple):
@@ -121,28 +121,28 @@ SPEC = [
     Setting("STATE_DIR", "/state", "all", None,
             "Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the "
             "switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000)."),
-    Setting("FAKE_BACKEND", "sim", "all", choice("sim", "cisco"),
+    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco"),
             "`sim` (a simulated switch with made-up traffic) or `cisco` (a Catalyst, `docs/cisco.md`)."),
-    Setting("FAKE_MAC", None, "all", mac,
+    Setting("DEVICE_MAC", None, "all", mac,
             "The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network "
             "may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's "
             "serial. A new MAC is a new device: the controller adopts it again. Two agents with one MAC are one "
             "device to the controller, so there is no default.", required=True),
-    Setting("FAKE_MODEL", "US24PRO", "all", None,
+    Setting("DEVICE_MODEL", "US24PRO", "all", None,
             "The UniFi model code it poses as (`docs/testing.md` has tested choices)."),
-    Setting("FAKE_MODEL_DISPLAY", "USW-Pro-24-PoE", "all", None, "The model's display name."),
-    Setting("FAKE_SYSID", "0", "all", integer(0),
+    Setting("DEVICE_MODEL_DISPLAY", "USW-Pro-24-PoE", "all", None, "The model's display name."),
+    Setting("DEVICE_SYSID", "0", "all", integer(0),
             "The catalog's `systemIdHexadecimal` for the model, as a decimal number; `0` leaves it out."),
-    Setting("FAKE_VERSION", "8.0.8.17876", "all", None, "The firmware version it reports."),
-    Setting("FAKE_HOSTNAME", "lab-sw01", "all", None, "Initial device name, until the controller names it."),
-    Setting("FAKE_IP", None, "all", ipv4,
+    Setting("DEVICE_VERSION", "8.0.8.17876", "all", None, "The firmware version it reports."),
+    Setting("DEVICE_HOSTNAME", "lab-sw01", "all", None, "Initial device name, until the controller names it."),
+    Setting("DEVICE_IP", None, "all", ipv4,
             "The address to report when the controller cannot reach the container's own (bridge networking); "
             "publish the adoption SSH port there (`docs/deploy.md`, \"Networking\").", empty_ok=True),
-    Setting("FAKE_SSH_PORT", "22", "all", integer(1, 65535),
+    Setting("DEVICE_SSH_PORT", "22", "all", integer(1, 65535),
             "The port of the agent's SSH server, which a controller's SSH adoption reaches on port 22 of "
-            "`FAKE_IP`. Below 1024 the container needs `net.ipv4.ip_unprivileged_port_start=0`."),
+            "`DEVICE_IP`. Below 1024 the container needs `net.ipv4.ip_unprivileged_port_start=0`."),
     # Lifecycle
-    Setting("FAKE_FEATURES_OFF", None, "all", features,
+    Setting("DEVICE_FEATURES_OFF", None, "all", features,
             "Features the backend honours but must not claim, a comma list of `capabilities.FEATURES` names: the "
             "controller then offers and sends nothing for them, and the switch's own setting is left alone. The "
             "Catalyst can withhold `lldp-med`, `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing`, "
@@ -151,19 +151,19 @@ SPEC = [
     Setting("FIRST_PUSH", "hold", "cisco", choice("hold", "apply"),
             "`hold`: the controller's first config after an adoption is applied only once it matches the switch; "
             "`apply`: as it comes (`docs/seed.md`)."),
-    Setting("FAKE_FORGET_ON_REJECT", "1", "all", flag,
+    Setting("DEVICE_FORGET_ON_REJECT", "1", "all", flag,
             "`1`: a run of empty-body HTTP 400s on the adopted key (a Forget whose setdefault never arrived) puts "
             "the agent back on the default key, pending; `0` only logs a warning (`docs/protocol.md`, "
             "\"Lifecycle\")."),
-    Setting("FAKE_CONSOLE", "0", "all", flag,
+    Setting("DEVICE_CONSOLE", "0", "all", flag,
             "`1` turns on the SSH console (the backend's CLI for a login with the site's device credentials). The "
             "controller's debug console does not use it (`docs/protocol.md`, \"Device SSH\")."),
-    Setting("FAKE_ACCEPT_UPGRADE", "0", "all", flag,
-            "`1` makes a firmware upgrade look done: silent for `FAKE_UPGRADE_SILENCE` seconds, then the new "
+    Setting("DEVICE_ACCEPT_UPGRADE", "0", "all", flag,
+            "`1` makes a firmware upgrade look done: silent for `DEVICE_UPGRADE_SILENCE` seconds, then the new "
             "version (`docs/protocol.md`). Nothing is installed."),
-    Setting("FAKE_UPGRADE_SILENCE", "90", "all", integer(0, 3600),
+    Setting("DEVICE_UPGRADE_SILENCE", "90", "all", integer(0, 3600),
             "Seconds of silence for an accepted upgrade (the heartbeat goes on meanwhile)."),
-    Setting("FAKE_CFG_HISTORY", "0", "all", integer(0, 10000),
+    Setting("DEVICE_CFG_HISTORY", "0", "all", integer(0, 10000),
             "How many of the controller's past config texts to keep under `STATE_DIR/cfg/`, secrets redacted, for "
             "comparing versions; `0` keeps none (older copies are deleted at start). The current config is always "
             "kept, whole, in `system_cfg.txt`."),
@@ -188,22 +188,22 @@ SPEC = [
             "self-signed one).", empty_ok=True),
     Setting("CONTROLLER_INSECURE", "0", "cisco", flag, "`1` skips the certificate check (a self-signed lab controller)."),
     # Simulated backend
-    Setting("FAKE_COPPER_PORTS", "24", "sim", integer(0, 64), "Copper ports, numbered first."),
-    Setting("FAKE_SFP_PORTS", "2", "sim", integer(0, 16), "SFP+ cages after them; the last port is the uplink."),
-    Setting("FAKE_COPPER_MEDIA", "GE", "sim", None, "Copper port media: `GE`, or `2P5GE` for 2.5G."),
-    Setting("FAKE_COPPER_CAPS", "1048623", "sim", integer(0),
+    Setting("DEVICE_COPPER_PORTS", "24", "sim", integer(0, 64), "Copper ports, numbered first."),
+    Setting("DEVICE_SFP_PORTS", "2", "sim", integer(0, 16), "SFP+ cages after them; the last port is the uplink."),
+    Setting("DEVICE_COPPER_MEDIA", "GE", "sim", None, "Copper port media: `GE`, or `2P5GE` for 2.5G."),
+    Setting("DEVICE_COPPER_CAPS", "1048623", "sim", integer(0),
             "Copper `speed_caps` bitmap (`1048687` for 2.5G, as a USW Flex 2.5G reports)."),
-    Setting("FAKE_COPPER_SPEED", "1000", "sim", integer(10, 100000), "Copper link speed in Mbit/s."),
-    Setting("FAKE_CLIENTS", "0", "sim", integer(0, 4096), "This many made-up clients on its connected ports."),
-    Setting("FAKE_FEATURES", "the Catalyst's", "sim", features,
+    Setting("DEVICE_COPPER_SPEED", "1000", "sim", integer(10, 100000), "Copper link speed in Mbit/s."),
+    Setting("DEVICE_CLIENTS", "0", "sim", integer(0, 4096), "This many made-up clients on its connected ports."),
+    Setting("DEVICE_FEATURES", "the Catalyst's", "sim", features,
             "What it claims to the controller, a comma list of `capabilities.FEATURES` names (default: what the "
             "Catalyst backend honours; empty claims nothing).", empty_ok=True),
-    Setting("FAKE_POE_PORTS", "all copper ports", "sim", integer(0, 64),
+    Setting("DEVICE_POE_PORTS", "all copper ports", "sim", integer(0, 64),
             "PoE on the first this many copper ports (`0` for none)."),
-    Setting("FAKE_POE_CAPS", "35", "sim", integer(0, 255),
+    Setting("DEVICE_POE_CAPS", "35", "sim", integer(0, 255),
             "Their `poe_caps` bits (35: 802.3af, at and bt type 3; add 4 for passive 24 V, 8 for passthrough)."),
-    Setting("FAKE_POE_BUDGET", "400", "sim", integer(0, 10000), "The PoE budget in watts."),
-    Setting("FAKE_POE_CYCLE", "5", "sim", number(0), "Seconds a power cycle cuts a port's power."),
+    Setting("DEVICE_POE_BUDGET", "400", "sim", integer(0, 10000), "The PoE budget in watts."),
+    Setting("DEVICE_POE_CYCLE", "5", "sim", number(0), "Seconds a power cycle cuts a port's power."),
     # Catalyst backend
     Setting("CISCO_HOST", None, "cisco", host, "The Catalyst's management address.", required=True),
     Setting("CISCO_USER", None, "cisco", None, "Its login (privilege 15).", required=True),
@@ -259,7 +259,7 @@ def _shown(setting, value):
 def validate(env):
     """(errors, warnings): lists of one-line messages for the environment `env` (a mapping)."""
     errors, warnings = [], []
-    backend = env.get("FAKE_BACKEND", "sim")
+    backend = env.get("DEVICE_BACKEND", "sim")
 
     for name in sorted(env):
         if name.startswith(PREFIXES) and name not in BY_NAME:
@@ -271,10 +271,10 @@ def validate(env):
         runs = s.scope in ("all", "image") or s.scope == backend
         if value is None:
             if s.required and runs:
-                errors.append(f"{s.name}: required with FAKE_BACKEND={backend}")
+                errors.append(f"{s.name}: required with DEVICE_BACKEND={backend}")
             continue
         if not runs:
-            warnings.append(f"{s.name}: ignored with FAKE_BACKEND={backend}")
+            warnings.append(f"{s.name}: ignored with DEVICE_BACKEND={backend}")
             continue
         if value == "":
             if not s.empty_ok:
@@ -310,9 +310,9 @@ def validate(env):
             except ValueError as exc:
                 errors.append(f"CISCO_QOS_SOFTMAX={env['CISCO_QOS_SOFTMAX']!r}: "
                               + (str(exc) if "IOS" in str(exc) else "must be 100-1200 or default"))
-        off = {f for f in env.get("FAKE_FEATURES_OFF", "").split(",") if f}
+        off = {f for f in env.get("DEVICE_FEATURES_OFF", "").split(",") if f}
         if off - cisco.CiscoBackend.optional:
-            errors.append(f"FAKE_FEATURES_OFF: the Catalyst backend cannot withhold "
+            errors.append(f"DEVICE_FEATURES_OFF: the Catalyst backend cannot withhold "
                           f"{', '.join(sorted(off - cisco.CiscoBackend.optional))}; it can withhold "
                           f"{', '.join(sorted(cisco.CiscoBackend.optional))}")
         if not (uplink and int(uplink)) and "dot1x" not in off:
@@ -333,8 +333,8 @@ def validate(env):
             stray = sorted(n for n in env if n.startswith("CONTROLLER_") and n in BY_NAME and env[n])
             if stray:
                 warnings.append(f"{', '.join(stray)}: ignored without CONTROLLER_URL")
-    if backend == "sim" and int(env.get("FAKE_COPPER_PORTS", "24")) + int(env.get("FAKE_SFP_PORTS", "2")) < 1:
-        errors.append("FAKE_COPPER_PORTS + FAKE_SFP_PORTS: the switch needs at least one port")
+    if backend == "sim" and int(env.get("DEVICE_COPPER_PORTS", "24")) + int(env.get("DEVICE_SFP_PORTS", "2")) < 1:
+        errors.append("DEVICE_COPPER_PORTS + DEVICE_SFP_PORTS: the switch needs at least one port")
     return errors, warnings
 
 

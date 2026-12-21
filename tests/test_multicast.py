@@ -9,7 +9,7 @@ import blocklist
 import cisco
 import cisco_drift as drift
 import cisco_multicast as multicast
-import fakeswitch
+import dragoman
 
 PORTS_12 = cisco.expand_ports("Te2/0/1-12")
 PORTS_24 = cisco.expand_ports("Gi1/0/1-24,Te1/1/3-4")
@@ -349,7 +349,7 @@ class BackendTest(unittest.TestCase):
             b.blocked_sta(MAC2, apply=False)             # a config comes with it: that push takes the list
             self.assertEqual(len(pushed), 3)
 
-    def test_fakeswitch_hands_the_list_over_before_the_config(self):
+    def test_agent_hands_the_list_over_before_the_config(self):
         calls = []
 
         class Backend:
@@ -360,15 +360,15 @@ class BackendTest(unittest.TestCase):
                 calls.append(("apply",))
                 return True
 
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(fakeswitch, "STATE_DIR", d), \
-                mock.patch.object(fakeswitch, "STATE_FILE", os.path.join(d, "state.json")):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(dragoman, "STATE_DIR", d), \
+                mock.patch.object(dragoman, "STATE_FILE", os.path.join(d, "state.json")):
             os.makedirs(os.path.join(d, "cfg"))
             state = {"authkey": "0" * 32, "cfgversion": "a", "adopted": True, "inform_url": "http://192.0.2.1/inform"}
-            fakeswitch.handle({"_type": "setparam", "cfgversion": "b", "blocked_sta": MAC1,
+            dragoman.handle({"_type": "setparam", "cfgversion": "b", "blocked_sta": MAC1,
                                "system_cfg": "switch.vlan.1.id=1"}, state, Backend())
             self.assertEqual(calls, [("blocked", MAC1, False), ("apply",)])
             calls.clear()
-            fakeswitch.handle({"_type": "setparam", "cfgversion": "b", "blocked_sta": ""}, state, Backend())
+            dragoman.handle({"_type": "setparam", "cfgversion": "b", "blocked_sta": ""}, state, Backend())
             self.assertEqual(calls, [("blocked", "", True)])
             with open(os.path.join(d, "messages.jsonl")) as fh:
                 self.assertEqual(json.loads(fh.readline())["reply"]["blocked_sta"], MAC1)

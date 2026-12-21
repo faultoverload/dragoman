@@ -13,7 +13,7 @@ import logging
 import re
 import time
 
-log = logging.getLogger("fakeswitch.cisco")
+log = logging.getLogger("dragoman.cisco")
 
 IF_PATH = "Cisco-IOS-XE-interfaces-oper:interfaces/interface"
 # `fields` trims the reply to what is used: 1.9 s instead of 3 s on a 3850-24T, and well under the 6 s the old

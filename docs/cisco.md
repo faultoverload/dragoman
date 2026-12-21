@@ -1,6 +1,6 @@
 # Catalyst backend
 
-`agent/cisco.py` (`FAKE_BACKEND=cisco`) puts a Cisco Catalyst behind the agent. Tested on a 3850-24T and a
+`agent/cisco.py` (`DEVICE_BACKEND=cisco`) puts a Cisco Catalyst behind the agent. Tested on a 3850-24T and a
 3850-12XS on IOS-XE 16.12.07. The Catalyst keeps its own OS; the agent talks to its management port.
 
 ## Read
@@ -108,7 +108,7 @@ and the IGMP settings listed under Multicast.
 
 ### Withheld features
 
-`FAKE_FEATURES_OFF` takes features the operator does not want the agent to manage on this switch, e.g. 802.1X on a
+`DEVICE_FEATURES_OFF` takes features the operator does not want the agent to manage on this switch, e.g. 802.1X on a
 switch whose ports must never close, or loop protection where IOS's own keepalive should stay as it is. The agent
 does not claim them, so the controller does not offer them for this device and sends nothing for them, and
 `render()` skips their translators: nothing is written for them and nothing removed, including lines typed by hand
@@ -734,13 +734,13 @@ messages"):
 | Controller | Catalyst |
 |---|---|
 | Locate on / off | `hw-module beacon on switch N` / `... off switch N` in config mode, for each stack member that holds a mapped port. Not part of the running config, so nothing to undo. `show beacon all` reads the state; the 3850-24T answers `NOT SUPPORTED` (no beacon LED), and the agent then only logs |
-| PoE power-cycle | the controller sends it only for a port that reports PoE: posing as a USW Pro Aggregation, the lab controller refuses it with `api.err.InvalidTargetPort` and nothing reaches the agent. If it arrives: no PoE on these switches, logged. With `CISCO_POWERCYCLE_BOUNCE=1` the link is bounced instead: `shutdown`, `CISCO_POWERCYCLE_PAUSE` seconds (default 5), `no shutdown`, each in its own session so a dropped session cannot leave the port down. Never on the uplink (`CISCO_UPLINK`, or the detected one; a channel's MACs count for its lowest member), a port that is already shut down, or before the first port table read, when the uplink is not known yet |
+| PoE power-cycle | the controller sends it only for a port that reports PoE: presented as a USW Pro Aggregation, the lab controller refuses it with `api.err.InvalidTargetPort` and nothing reaches the agent. If it arrives: no PoE on these switches, logged. With `CISCO_POWERCYCLE_BOUNCE=1` the link is bounced instead: `shutdown`, `CISCO_POWERCYCLE_PAUSE` seconds (default 5), `no shutdown`, each in its own session so a dropped session cannot leave the port down. Never on the uplink (`CISCO_UPLINK`, or the detected one; a channel's MACs count for its lowest member), a port that is already shut down, or before the first port table read, when the uplink is not known yet |
 | Restart | logged. With `CISCO_ALLOW_RELOAD=1`: `reload`, answering `no` to "System configuration has been modified. Save?" and Enter to `[confirm]`; once RESTCONF answers, the agent compares the controller's config with what the switch runs and pushes the difference |
 | Re-enable an err-disabled port (`port-recovery`, `port`) | only if `show interfaces status err-disabled` lists the port at that moment: `shutdown`, `no shutdown`, then the list is read again and the result logged; the port's state is read again at the next inform. Runs whatever `CISCO_APPLY` says, like locate. The controller sends it only in the case described under Alerts |
 | Reset stats (`clear-counters` with `port`, `clear-all-counters`) | `clear counters <port>` / `clear counters`, answering `[confirm]` with Enter. The RESTCONF counters follow at once (in-octets 0 on the next read) |
 | Cable test | none: no UniFi controller sends one (`docs/protocol.md`, "One-off messages"), so the 3850's TDR is not wired up. For a later controller: `test cable-diagnostics tdr interface <port>` starts it and `show cable-diagnostics tdr interface <port>` reads the result (per pair: length, status), on copper ports only. On the 12XS (SFP+ only) the show answers `% TDR test was never run on Te2/0/1`; the test itself was not run, and never on the 24T, which carries live traffic |
 | PoE modes, budget, readings | none: neither tested Catalyst has PoE. The backend names no PoE port (`backend.poe_ports()` is empty), so every port reports `port_poe: false` and `total_max_power` is 0, the controller sends no `switch.port.N.poe` line and offers no PoE mode or power cycle |
-| SSH console (`FAKE_CONSOLE=1` only) | the Catalyst's CLI through the agent, behind a banner that says what it is, with the agent's Catalyst account. Not the controller's debug console, which is a WebRTC session (`build-ssh-session`) the agent does not offer: off by default |
+| SSH console (`DEVICE_CONSOLE=1` only) | the Catalyst's CLI through the agent, behind a banner that says what it is, with the agent's Catalyst account. Not the controller's debug console, which is a WebRTC session (`build-ssh-session`) the agent does not offer: off by default |
 
 On the 3850 `hw-module beacon` exists only in config mode (exec-mode `hw-module` has no `beacon`), and takes
 `on|off` before `switch N`.
@@ -930,7 +930,7 @@ C3850-NM-2-10G uplink module only slots 3 and 4 are 10G (`Te1/1/3`, `Te1/1/4`); 
   agent then pushed and saved the controller's config once (its own reload, no second push). The controller showed
   the real STP state (server port forwarding as edge, uplink as root port), temperature and the uplink's module.
   Found there and fixed: the 20-character prompt cut, the reload confirmation, and storm-control pps forms.
-- Re-adopting under a new `FAKE_MAC` with applying paused: the new device's default config was blocked, the
+- Re-adopting under a new `DEVICE_MAC` with applying paused: the new device's default config was blocked, the
   port settings were restored in the controller, and the next config translated to "nothing to change". The
   agent now does this itself, with applying on (`docs/seed.md`).
 - MAC learn times and port rates on the live 3850-24T, read-only (the backend's port table read twice, 32 s apart,

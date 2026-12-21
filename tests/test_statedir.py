@@ -1,4 +1,4 @@
-"""What the agent keeps in STATE_DIR (docs/deploy.md, "State"): past configs only as many as FAKE_CFG_HISTORY says and
+"""What the agent keeps in STATE_DIR (docs/deploy.md, "State"): past configs only as many as DEVICE_CFG_HISTORY says and
 with their secrets redacted, a bounded private message log; and the heartbeat through a long wait."""
 import json
 import os
@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 import tests.util  # noqa: F401 (puts agent/ on the path)
-import fakeswitch
+import dragoman
 
 SECRET = "Rk4-radius-only-here"
 CFG = f"switch.radius.auth.1.ip=192.0.2.10\nswitch.radius.auth.1.secret={SECRET}\nusers.1.password=$6$hash\n"
@@ -19,15 +19,15 @@ class StateDirTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        p = mock.patch.object(fakeswitch, "STATE_DIR", self.tmp.name)
+        p = mock.patch.object(dragoman, "STATE_DIR", self.tmp.name)
         p.start()
         self.addCleanup(p.stop)
 
     def record(self, n=1, history=0):
-        with mock.patch.object(fakeswitch, "CFG_HISTORY", history):
+        with mock.patch.object(dragoman, "CFG_HISTORY", history):
             for i in range(n):
-                with mock.patch.object(fakeswitch.time, "strftime", return_value=f"20261221-10000{i}"):
-                    fakeswitch.record({"_type": "setparam", "system_cfg": CFG, "mgmt_cfg": "authkey=abc"},
+                with mock.patch.object(dragoman.time, "strftime", return_value=f"20261221-10000{i}"):
+                    dragoman.record({"_type": "setparam", "system_cfg": CFG, "mgmt_cfg": "authkey=abc"},
                                       {"cfgversion": "1"})
 
     def files(self):
@@ -64,17 +64,17 @@ class StateDirTest(unittest.TestCase):
         with open(log, "w") as fh:
             fh.write("{}\n")
         os.chmod(log, 0o644)
-        with mock.patch.object(fakeswitch, "CFG_HISTORY", 1):
-            fakeswitch.tidy_state()
+        with mock.patch.object(dragoman, "CFG_HISTORY", 1):
+            dragoman.tidy_state()
         self.assertEqual(sorted(os.listdir(os.path.join(self.tmp.name, "cfg"))), ["20261222-000000.txt"])
         self.assertNotIn(SECRET, self.files()["cfg/20261222-000000.txt"])
         self.assertEqual(stat.S_IMODE(os.stat(log).st_mode), 0o600)
-        with mock.patch.object(fakeswitch, "CFG_HISTORY", 0):
-            fakeswitch.tidy_state()
+        with mock.patch.object(dragoman, "CFG_HISTORY", 0):
+            dragoman.tidy_state()
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "cfg")))
 
     def test_the_message_log_is_bounded(self):
-        with mock.patch.object(fakeswitch, "MESSAGE_LOG_MAX", 200):
+        with mock.patch.object(dragoman, "MESSAGE_LOG_MAX", 200):
             self.record(10)
         sizes = {n: os.path.getsize(os.path.join(self.tmp.name, n)) for n in os.listdir(self.tmp.name)}
         self.assertEqual(sorted(sizes), ["messages.jsonl", "messages.jsonl.1"])
@@ -85,7 +85,7 @@ class StateDirTest(unittest.TestCase):
 
 class PauseTest(unittest.TestCase):
     def test_a_long_wait_keeps_the_heartbeat(self):
-        # The reviewed failure: an accepted upgrade's silence (FAKE_UPGRADE_SILENCE) longer than HEARTBEAT_MAX_AGE
+        # The reviewed failure: an accepted upgrade's silence (DEVICE_UPGRADE_SILENCE) longer than HEARTBEAT_MAX_AGE
         # turned the container unhealthy.
         waits, beats = [], []
 
@@ -93,7 +93,7 @@ class PauseTest(unittest.TestCase):
             def wait(self, timeout=None):
                 waits.append(timeout)
                 return False
-        fakeswitch.pause(95, Clock(), lambda: beats.append(1))
+        dragoman.pause(95, Clock(), lambda: beats.append(1))
         self.assertEqual(waits, [30, 30, 30, 5])
         self.assertEqual(len(beats), 3)
 
@@ -101,7 +101,7 @@ class PauseTest(unittest.TestCase):
         ev = threading.Event()
         ev.set()
         beats = []
-        fakeswitch.pause(600, ev, lambda: beats.append(1))
+        dragoman.pause(600, ev, lambda: beats.append(1))
         self.assertEqual(beats, [])
 
 

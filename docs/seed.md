@@ -208,7 +208,7 @@ When the address a device reports differs from the one its informs come from, th
 L3 inform, skip SSH adoption` and adopts it without SSH: the reply to a default-key inform carries `mgmt_cfg` with
 the authkey. It then requires the inform URL's host to be an IP literal: with a host name it logs `invalid
 inform_ip <name>` and answers every inform with HTTP 400. The agent tells its backend about an adoption either
-way (fakeswitch.py).
+way (dragoman.py).
 
 ## Reconciling against the running config
 

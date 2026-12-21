@@ -29,7 +29,7 @@ import asyncssh
 import cisco_portstate
 from backend import dispatch
 
-log = logging.getLogger("fakeswitch.cisco")
+log = logging.getLogger("dragoman.cisco")
 
 PROMPT = re.compile(r"[\r\n][\w.\-]+(\([\w\-]+\))?[#>] ?$")
 SAVE = re.compile(r"Save\? \[yes/no\]: ?$")

@@ -121,7 +121,7 @@ class BackendTest(unittest.TestCase):
         return b
 
     def dry_run(self, b, name):
-        with self.assertLogs("fakeswitch.cisco", logging.INFO) as logs:
+        with self.assertLogs("dragoman.cisco", logging.INFO) as logs:
             b.apply(fixture(name))
         return "\n".join(logs.output)
 

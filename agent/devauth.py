@@ -14,7 +14,7 @@ import threading
 
 from passlib.context import CryptContext
 
-log = logging.getLogger("fakeswitch.ssh")
+log = logging.getLogger("dragoman.ssh")
 FACTORY = ("ubnt", "ubnt")
 # Hashes a controller may send; "x" or "*" (a disabled account such as users.N.name=nobody) matches none.
 CRYPT = CryptContext(schemes=["sha512_crypt", "sha256_crypt", "md5_crypt"])

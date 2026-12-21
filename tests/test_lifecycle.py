@@ -1,4 +1,4 @@
-"""Inform lifecycle (lifecycle.py, mactimes.py, rates.py and their hooks in fakeswitch.py): cfgversion only after a
+"""Inform lifecycle (lifecycle.py, mactimes.py, rates.py and their hooks in dragoman.py): cfgversion only after a
 successful apply, the mgmt_cfg authkey gate, the missed Forget, URL checks, redirects, size caps, MAC learn times
 and port rates."""
 import http.server
@@ -15,7 +15,7 @@ from unittest import mock
 import tests.util  # noqa: F401  (puts agent/ on the path)
 import cisco
 import devauth
-import fakeswitch
+import dragoman
 import inform
 import lifecycle
 import mactimes
@@ -27,31 +27,31 @@ CFG = "switch.port.1.name=a\n"
 
 
 class AgentCase(unittest.TestCase):
-    """fakeswitch with its state in a temporary directory and fresh module-level trackers."""
+    """dragoman with its state in a temporary directory and fresh module-level trackers."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        patches = [mock.patch.object(fakeswitch, "STATE_DIR", self.tmp.name),
-                   mock.patch.object(fakeswitch, "STATE_FILE", os.path.join(self.tmp.name, "state.json")),
-                   mock.patch.object(fakeswitch, "AUTH", devauth.DeviceAuth()),
-                   mock.patch.object(fakeswitch, "DEVICE", oneoff.Device("8.0.8.17876")),
-                   mock.patch.object(fakeswitch, "LEARN", mactimes.LearnTimes()),
-                   mock.patch.object(fakeswitch, "RATES", rates.Rates()),
-                   mock.patch.object(fakeswitch, "REJECTED", lifecycle.RejectedKey())]
+        patches = [mock.patch.object(dragoman, "STATE_DIR", self.tmp.name),
+                   mock.patch.object(dragoman, "STATE_FILE", os.path.join(self.tmp.name, "state.json")),
+                   mock.patch.object(dragoman, "AUTH", devauth.DeviceAuth()),
+                   mock.patch.object(dragoman, "DEVICE", oneoff.Device("8.0.8.17876")),
+                   mock.patch.object(dragoman, "LEARN", mactimes.LearnTimes()),
+                   mock.patch.object(dragoman, "RATES", rates.Rates()),
+                   mock.patch.object(dragoman, "REJECTED", lifecycle.RejectedKey())]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
         self.state = {"authkey": KEY, "cfgversion": "v1", "adopted": True, "inform_url": "http://192.0.2.1:8080/inform"}
-        self.ports = fakeswitch.Ports()
+        self.ports = dragoman.Ports()
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def inform(self):
-        return fakeswitch.payload(self.state, self.ports, "192.0.2.10")
+        return dragoman.payload(self.state, self.ports, "192.0.2.10")
 
     def push(self, version, backend=None, cfg=CFG):
-        return fakeswitch.handle({"_type": "setparam", "cfgversion": version, "system_cfg": cfg,
+        return dragoman.handle({"_type": "setparam", "cfgversion": version, "system_cfg": cfg,
                                   "mgmt_cfg": f"cfgversion={version}\n"}, self.state, backend or self.ports)
 
 
@@ -85,7 +85,7 @@ class CfgversionTest(AgentCase):
                 self.assertEqual(msg["cfgversion"], "v1")
                 self.assertIn("v2", msg["commit_errors"])
                 self.assertIn(why, msg["commit_errors"])
-                self.assertEqual(fakeswitch.load_state()["pending_cfg"]["cfgversion"], "v2")
+                self.assertEqual(dragoman.load_state()["pending_cfg"]["cfgversion"], "v2")
 
     def test_the_same_failed_config_waits_for_its_pause(self):
         b = Backend(False, False, True)
@@ -122,33 +122,33 @@ class CfgversionTest(AgentCase):
         self.assertEqual(c.pending["next_try"], lifecycle.RETRY_MAX)
 
     def test_cfgversion_without_a_config(self):
-        fakeswitch.handle({"_type": "setparam", "mgmt_cfg": "cfgversion=v9\n"}, self.state, self.ports)
+        dragoman.handle({"_type": "setparam", "mgmt_cfg": "cfgversion=v9\n"}, self.state, self.ports)
         self.assertEqual(self.state["cfgversion"], "v9")
         # ... but not the version of a config that failed
         self.push("v10", Backend(False))
-        fakeswitch.handle({"_type": "setparam", "mgmt_cfg": "cfgversion=v10\n"}, self.state, self.ports)
+        dragoman.handle({"_type": "setparam", "mgmt_cfg": "cfgversion=v10\n"}, self.state, self.ports)
         self.assertEqual(self.state["cfgversion"], "v9")
 
     def test_setdefault_drops_what_is_owed(self):
         self.push("v2", Backend(False))
-        fakeswitch.handle({"_type": "setdefault"}, self.state, self.ports)
+        dragoman.handle({"_type": "setdefault"}, self.state, self.ports)
         self.assertNotIn("pending_cfg", self.state)
         self.assertNotIn("commit_errors", self.inform())
 
     def test_device_login_follows_even_a_failed_config(self):
         from tests.test_cmdssh import site_cfg, SITE_USER, SITE_PW
         self.push("v2", Backend(False), cfg=site_cfg())
-        self.assertEqual(fakeswitch.AUTH.check(SITE_USER, SITE_PW), "site")
+        self.assertEqual(dragoman.AUTH.check(SITE_USER, SITE_PW), "site")
 
     def test_simulated_backend_reports_success(self):
-        self.assertIs(fakeswitch.Ports().apply(CFG), True)
+        self.assertIs(dragoman.Ports().apply(CFG), True)
 
 
 class AuthkeyTest(AgentCase):
     NEW = "1" * 32
 
     def mgmt(self, backend=None, extra=""):
-        return fakeswitch.handle({"_type": "setparam", "mgmt_cfg": f"authkey={self.NEW}\ncfgversion=c1\n{extra}"},
+        return dragoman.handle({"_type": "setparam", "mgmt_cfg": f"authkey={self.NEW}\ncfgversion=c1\n{extra}"},
                                  self.state, backend or self.ports)
 
     def test_adopted_device_ignores_another_key(self):
@@ -227,7 +227,7 @@ class UrlTest(unittest.TestCase):
 
     def test_payload_reports_the_resolved_url(self):
         state = {"authkey": KEY, "cfgversion": "v1", "adopted": True, "inform_url": "http://localhost:8080/inform"}
-        self.assertEqual(fakeswitch.payload(state, fakeswitch.Ports(), "192.0.2.10")["inform_url"],
+        self.assertEqual(dragoman.payload(state, dragoman.Ports(), "192.0.2.10")["inform_url"],
                          "http://127.0.0.1:8080/inform")
 
 
@@ -256,7 +256,7 @@ class RejectedKeyTest(unittest.TestCase):
 
     def test_warn_only(self):
         r = lifecycle.RejectedKey(act=False)
-        with self.assertLogs("fakeswitch", "INFO") as logs:
+        with self.assertLogs("dragoman", "INFO") as logs:
             for t in range(0, 300, 10):
                 self.assertFalse(r.note(400, 0, True, now=t))
         self.assertEqual(sum("WARNING" in line for line in logs.output), 1)
@@ -268,9 +268,9 @@ class MissedForgetAgentTest(AgentCase):
         self.push("v2", cfg=site_cfg())
         with mock.patch("time.time", side_effect=[0, 60, 120] + [130] * 20):
             for _ in range(3):
-                fakeswitch.answered(400, 0, KEY, self.state, self.ports)
+                dragoman.answered(400, 0, KEY, self.state, self.ports)
         self.assertEqual((self.state["authkey"], self.state["adopted"]), (inform.DEFAULT_KEY, False))
-        self.assertEqual(fakeswitch.AUTH.check("ubnt", "ubnt"), "factory")
+        self.assertEqual(dragoman.AUTH.check("ubnt", "ubnt"), "factory")
         with open(os.path.join(self.tmp.name, "messages.jsonl")) as fh:
             self.assertIn("missed Forget", fh.read())
 
@@ -295,7 +295,7 @@ class RedirectTest(unittest.TestCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.shutdown)
         with self.assertRaises(urllib.error.HTTPError) as cm:
-            fakeswitch.post(f"http://127.0.0.1:{srv.server_port}/inform", b"x")
+            dragoman.post(f"http://127.0.0.1:{srv.server_port}/inform", b"x")
         self.assertEqual(cm.exception.code, 302)
         self.assertEqual(hits, ["/inform"])
 
@@ -377,18 +377,18 @@ class LearnTimesTest(unittest.TestCase):
             self.assertNotEqual(mtime, 0)
             with open(path, "w") as fh:
                 fh.write("{broken")
-            with self.assertLogs("fakeswitch", "INFO"):
+            with self.assertLogs("dragoman", "INFO"):
                 self.assertEqual(mactimes.LearnTimes(path).learned, {})
 
     def test_simulated_clients_reach_the_inform(self):
-        with mock.patch.object(fakeswitch, "CLIENTS", 3), mock.patch.object(fakeswitch, "LEARN",
+        with mock.patch.object(dragoman, "CLIENTS", 3), mock.patch.object(dragoman, "LEARN",
                                                                              mactimes.LearnTimes()):
-            ports = fakeswitch.Ports()
+            ports = dragoman.Ports()
             state = {"authkey": KEY, "cfgversion": "v1", "adopted": True, "inform_url": "http://192.0.2.1/inform"}
             with mock.patch("time.time", return_value=1000.0):
-                fakeswitch.payload(state, ports, "192.0.2.10")
+                dragoman.payload(state, ports, "192.0.2.10")
             with mock.patch("time.time", return_value=1060.0):
-                msg = fakeswitch.payload(state, ports, "192.0.2.10")
+                msg = dragoman.payload(state, ports, "192.0.2.10")
         entries = [e for p in msg["port_table"] for e in p["mac_table"]]
         self.assertEqual(len(entries), 3)
         self.assertTrue(all(e["uptime"] == 60 and e["age"] <= 60 for e in entries))
@@ -409,7 +409,7 @@ class CiscoMacTableTest(unittest.TestCase):
         def down(path):
             raise OSError("timeout")
         b.rc.get = down
-        with self.assertLogs("fakeswitch.cisco", "INFO"):
+        with self.assertLogs("dragoman.cisco", "INFO"):
             self.assertEqual(b._macs(), first)
 
 
@@ -435,8 +435,8 @@ class RatesTest(unittest.TestCase):
 
     def test_inform_carries_them(self):
         state = {"authkey": KEY, "cfgversion": "v1", "adopted": True, "inform_url": "http://192.0.2.1/inform"}
-        with mock.patch.object(fakeswitch, "RATES", rates.Rates()):
-            msg = fakeswitch.payload(state, fakeswitch.Ports(), "192.0.2.10")
+        with mock.patch.object(dragoman, "RATES", rates.Rates()):
+            msg = dragoman.payload(state, dragoman.Ports(), "192.0.2.10")
         self.assertTrue(all(isinstance(p["bytes-r"], float) for p in msg["port_table"]))
 
 

@@ -23,7 +23,7 @@ anomaly bits follow disunified's reading of the controller's table (MIT; NOTICE)
 import logging
 import re
 
-log = logging.getLogger("fakeswitch.cisco")
+log = logging.getLogger("dragoman.cisco")
 
 ERRDISABLED = "show interfaces status err-disabled"
 STORM = "show storm-control"

@@ -17,7 +17,7 @@ at least two minutes), reimplemented in agent/lifecycle.py (RejectedKey). Both c
 controller before use.
 
 Taken for the port alerts and aggregation state (no code): the port satisfaction rule (internal/device/tables.go:
-100, less 10 for drops, less 15 for errors), reimplemented in agent/fakeswitch.py; the meanings of the anomalies
+100, less 10 for drops, less 15 for errors), reimplemented in agent/dragoman.py; the meanings of the anomalies
 bits and of error_disabled_reason (internal/device/caps.go), used in agent/cisco_portstate.py; the aggregate fields
 of a real UniFi switch's port table (lag_member, aggregate_num_ports, lacp_state, partner_system_id), used in
 agent/cisco_lagmirror.py. Each checked against a Network 10.6 controller, and the satisfaction rule against a
@@ -56,7 +56,7 @@ Copyright (c) 2026 James Braid, MIT License (text below).
 
 Taken from its docs/PROTOCOL.md (no code): accepting a mgmt_cfg authkey only while on the default key, the
 top-level `commit_errors` key for a config that failed, the IP-literal rule for the reported inform_url, and the
-adoption-over-inform handshake; used in agent/lifecycle.py and agent/fakeswitch.py and checked against a Network
+adoption-over-inform handshake; used in agent/lifecycle.py and agent/dragoman.py and checked against a Network
 10.6 controller (docs/protocol.md).
 
 Taken for the capability claims (docs/protocol.md, "Capabilities"): the bit names and values of

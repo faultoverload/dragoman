@@ -53,7 +53,7 @@ import pin
 import cisco_portstate
 import lifecycle
 
-log = logging.getLogger("fakeswitch.cisco")
+log = logging.getLogger("dragoman.cisco")
 
 GE_CAPS, SFP_CAPS = 1048623, 1048928   # what a real US24PRO reports for a gigabit and an SFP+ port
 
@@ -422,7 +422,7 @@ class CiscoBackend(Backend):
         "isolation", "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "igmp-snooping-advanced",
         "vlan-access", "vlan-tagging", "overheating", "lldp-med", "egress-rate-limit", "loop-protection", "dot1x",
         "l3-routing", "acl-ip"})
-    # Features an operator may withhold (FAKE_FEATURES_OFF): render() then skips their translators, so the switch's
+    # Features an operator may withhold (DEVICE_FEATURES_OFF): render() then skips their translators, so the switch's
     # own setting for them is left alone (docs/cisco.md, "Withheld features").
     optional = frozenset({"lldp-med", "egress-rate-limit", "loop-protection", "dot1x", "l3-routing", "acl-ip",
                           "igmp-snooping", "igmp-snooping-advanced"})
@@ -771,7 +771,7 @@ class CiscoBackend(Backend):
         return self._own
 
     def blocked_sta(self, text, apply=True):
-        """The controller's blocked clients from a setparam (fakeswitch.py). A changed list is pushed at once with
+        """The controller's blocked clients from a setparam (dragoman.py). A changed list is pushed at once with
         the last config unless `apply` is False (a config that comes with it is about to be applied anyway)."""
         if self.blocklist.replace(text) and apply:
             self._blocked_changed()
@@ -942,7 +942,7 @@ class CiscoBackend(Backend):
         return record
 
     def adopted(self):
-        """The agent was just adopted (fakeswitch.py): hold the controller's first config (seed.py). The config
+        """The agent was just adopted (dragoman.py): hold the controller's first config (seed.py). The config
         kept from an earlier adoption is dropped: the switch usually runs it, so checked against the switch it
         would release the hold before the new controller's own (default) config arrives."""
         self._cfg = None

@@ -228,7 +228,7 @@ def compare(want_lines, have_lines):
 
 
 # Interface lines of the features whose key render() leaves out of the desired config when they are withheld
-# (FAKE_FEATURES_OFF, or routing on a switch managed in band): they stay on the switch as they are.
+# (DEVICE_FEATURES_OFF, or routing on a switch managed in band): they stay on the switch as they are.
 WITHHELD_LINES = (("acl", re.compile(r"ip access-group UNIFI-ACL in")),
                   ("@egress", re.compile(r"service-policy output unifi-egress-port\d+")),
                   (dot1x.BLOCK, re.compile(r"(authentication|dot1x|mab)\b.*")))

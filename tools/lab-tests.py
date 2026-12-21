@@ -3,16 +3,16 @@
 
 Environment: LAB_URL (the lab controller, https://host:8443), U and P (its admin login), LAB_SSH (user@host of the
 Docker host running the stack; sudo without a password there), STACK_DIR (the stack's compose directory on that
-host), STATE_DIR (the simulated switch's state directory there) and FAKE_CONTAINER (its container name).
+host), STATE_DIR (the simulated switch's state directory there) and SIM_CONTAINER (its container name).
     python3 -I tools/lab-tests.py models|actions|actions2|resilience [outdir]
     python3 -I tools/lab-tests.py adopt <model>
 
-models      adopt the fake switch as each candidate model and record what the controller makes of it
+models      adopt the simulated switch as each candidate model and record what the controller makes of it
 actions     on the current model, send every switch setting/command and record what reaches the switch
 resilience  switch offline and back, controller restart
 
 Results go to outdir (default ./lab-results) as JSON plus a summary on stdout. Only lab systems are touched.
-Never prints secrets: device records are reduced to chosen fields, messages come from the fake switch's
+Never prints secrets: device records are reduced to chosen fields, messages come from the simulated switch's
 redacted log, config diffs pass through redact_text.
 """
 
@@ -32,21 +32,22 @@ from redact import redact_text  # noqa: E402
 
 BASE = os.environ["LAB_URL"].rstrip("/")
 VM = os.environ["LAB_SSH"]
-MAC = os.environ.get("FAKE_MAC", "02:4e:49:43:00:01")   # the simulated switch
+MAC = os.environ.get("DEVICE_MAC", "02:4e:49:43:00:01")   # the simulated switch
 STACK = os.environ["STACK_DIR"]
 STATE = os.environ["STATE_DIR"]
-FAKE_CONTAINER = os.environ["FAKE_CONTAINER"]
+SIM_CONTAINER = os.environ["SIM_CONTAINER"]
 
-COPPER_25G = {"FAKE_COPPER_MEDIA": "2P5GE", "FAKE_COPPER_CAPS": "1048687", "FAKE_COPPER_SPEED": "2500"}
+COPPER_25G = {"DEVICE_COPPER_MEDIA": "2P5GE", "DEVICE_COPPER_CAPS": "1048687", "DEVICE_COPPER_SPEED": "2500"}
 MODELS = {
-    "pro-hd-24-poe": dict(FAKE_MODEL="USPH24P", FAKE_MODEL_DISPLAY="USW-Pro-HD-24-PoE", FAKE_SYSID="60786",
-                          FAKE_VERSION="7.4.12.1073", FAKE_COPPER_PORTS="24", FAKE_SFP_PORTS="2", **COPPER_25G),
-    "pro-hd-24-poe-28": dict(FAKE_MODEL="USPH24P", FAKE_MODEL_DISPLAY="USW-Pro-HD-24-PoE", FAKE_SYSID="60786",
-                             FAKE_VERSION="7.4.12.1073", FAKE_COPPER_PORTS="24", FAKE_SFP_PORTS="4", **COPPER_25G),
-    "pro-xg-24-poe": dict(FAKE_MODEL="USWPXG24P", FAKE_MODEL_DISPLAY="USW-Pro-XG-24-PoE", FAKE_SYSID="60740",
-                          FAKE_VERSION="7.4.12.1073", FAKE_COPPER_PORTS="24", FAKE_SFP_PORTS="2", **COPPER_25G),
-    "pro-max-24-poe": dict(FAKE_MODEL="USPM24P", FAKE_MODEL_DISPLAY="USW-Pro-Max-24-PoE", FAKE_SYSID="60763",
-                           FAKE_VERSION="7.4.12.1073", FAKE_COPPER_PORTS="24", FAKE_SFP_PORTS="2", **COPPER_25G),
+    "pro-hd-24-poe": dict(DEVICE_MODEL="USPH24P", DEVICE_MODEL_DISPLAY="USW-Pro-HD-24-PoE", DEVICE_SYSID="60786",
+                          DEVICE_VERSION="7.4.12.1073", DEVICE_COPPER_PORTS="24", DEVICE_SFP_PORTS="2", **COPPER_25G),
+    "pro-hd-24-poe-28": dict(DEVICE_MODEL="USPH24P", DEVICE_MODEL_DISPLAY="USW-Pro-HD-24-PoE",
+                             DEVICE_SYSID="60786",
+                             DEVICE_VERSION="7.4.12.1073", DEVICE_COPPER_PORTS="24", DEVICE_SFP_PORTS="4", **COPPER_25G),
+    "pro-xg-24-poe": dict(DEVICE_MODEL="USWPXG24P", DEVICE_MODEL_DISPLAY="USW-Pro-XG-24-PoE", DEVICE_SYSID="60740",
+                          DEVICE_VERSION="7.4.12.1073", DEVICE_COPPER_PORTS="24", DEVICE_SFP_PORTS="2", **COPPER_25G),
+    "pro-max-24-poe": dict(DEVICE_MODEL="USPM24P", DEVICE_MODEL_DISPLAY="USW-Pro-Max-24-PoE", DEVICE_SYSID="60763",
+                           DEVICE_VERSION="7.4.12.1073", DEVICE_COPPER_PORTS="24", DEVICE_SFP_PORTS="2", **COPPER_25G),
 }
 DEVICE_FIELDS = ("model", "name", "state", "adopted", "version", "upgradable", "upgrade_to_firmware",
                  "required_version", "model_in_lts", "model_in_eol", "unsupported", "unsupported_reason",
@@ -139,10 +140,10 @@ def cfg_diff(a, b):
 
 
 def reset_and_adopt(lab, env):
-    """Delete the device, restart the fake switch as `env`, adopt it, wait until connected."""
-    # Stop the old fake switch first: while it informs, a deleted device comes straight back, and an Adopt
+    """Delete the device, restart the simulated switch as `env`, adopt it, wait until connected."""
+    # Stop the old simulated switch first: while it informs, a deleted device comes straight back, and an Adopt
     # sent while the container restarts finds no SSH server and leaves the device ADOPT_FAILED.
-    ssh(f"cd {STACK} && sudo docker-compose stop fakeswitch >/dev/null 2>&1")
+    ssh(f"cd {STACK} && sudo docker-compose stop sim >/dev/null 2>&1")
     if lab.device():
         lab.call("/api/s/default/cmd/sitemgr", {"cmd": "delete-device", "mac": MAC})
         for _ in range(12):
@@ -150,10 +151,10 @@ def reset_and_adopt(lab, env):
             if not lab.device():
                 break
     text = "".join(f"{k}={v}\n" for k, v in env.items())
-    ssh(f"printf '%s' '{text}' | sudo tee {STACK}/fakeswitch.env >/dev/null; "
+    ssh(f"printf '%s' '{text}' | sudo tee {STACK}/sim.env >/dev/null; "
         f"sudo rm -rf {STATE}/state.json {STATE}/messages.jsonl {STATE}/cfg {STATE}/*_cfg.txt; "
-        f"cd {STACK} && sudo docker-compose up -d --force-recreate fakeswitch >/dev/null 2>&1; "
-        f"for i in $(seq 1 30); do sudo docker logs {FAKE_CONTAINER} 2>&1 | grep -q 'ssh listening' && break; "
+        f"cd {STACK} && sudo docker-compose up -d --force-recreate sim >/dev/null 2>&1; "
+        f"for i in $(seq 1 30); do sudo docker logs {SIM_CONTAINER} 2>&1 | grep -q 'ssh listening' && break; "
         f"sleep 2; done")
     t0 = time.time()
     while time.time() - t0 < 120:
@@ -280,13 +281,13 @@ def test_actions2(lab, out):
 def test_resilience(lab, out):
     recs = {}
     print("== switch offline 150 s", flush=True)
-    ssh(f"cd {STACK} && sudo docker-compose stop fakeswitch >/dev/null 2>&1")
+    ssh(f"cd {STACK} && sudo docker-compose stop sim >/dev/null 2>&1")
     states = []
     for _ in range(10):
         time.sleep(15)
         d = lab.device()
         states.append(d.get("state") if d else None)
-    ssh(f"cd {STACK} && sudo docker-compose start fakeswitch >/dev/null 2>&1")
+    ssh(f"cd {STACK} && sudo docker-compose start sim >/dev/null 2>&1")
     d, t = lab.wait_state(1, 180)
     recs["offline"] = {"states_every_15s": states, "reconnected_after_s": t}
     print(json.dumps(recs["offline"]), flush=True)
@@ -309,7 +310,7 @@ def test_resilience(lab, out):
 def main():
     what = sys.argv[1]
     lab = Lab()
-    if what == "adopt":   # adopt <model name from MODELS>: leave the fake switch as that model
+    if what == "adopt":   # adopt <model name from MODELS>: leave the simulated switch as that model
         r = reset_and_adopt(lab, MODELS[sys.argv[2]])
         print(json.dumps({k: r.get(k) for k in ("pending_after_s", "connected_after_s", "error")}))
         return

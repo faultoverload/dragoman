@@ -1,4 +1,4 @@
-"""Features an operator withholds (FAKE_FEATURES_OFF, docs/cisco.md "Withheld features"): not claimed, and the
+"""Features an operator withholds (DEVICE_FEATURES_OFF, docs/cisco.md "Withheld features"): not claimed, and the
 Catalyst's translator for them skipped, so the switch's own setting is left alone, whatever keys arrive."""
 
 import os
@@ -13,7 +13,7 @@ import cisco
 import cisco_drift as drift
 import cisco_l3
 import cisco_objects
-import fakeswitch
+import dragoman
 import settings
 from tests import test_dot1x
 
@@ -39,7 +39,7 @@ class ClaimsTest(unittest.TestCase):
     def test_withheld_features_are_not_claimed(self):
         b = self.backend()
         b.withhold(["loop-protection", "dot1x", "l3-routing", "acl-ip"])
-        f = fakeswitch.caps_fields(b)["switch_caps"]
+        f = dragoman.caps_fields(b)["switch_caps"]
         self.assertFalse(f["feature_caps"] & (caps.SW_KEEPALIVE_LOOP_PROTECTION | caps.SW_DOT1X | caps.SW_L3_ROUTING))
         self.assertTrue(f["feature_caps"] & caps.SW_LLDP_MED)
         for key in ("max_l3_intf", "max_static_routes", "max_custom_ip_acls"):
@@ -54,17 +54,17 @@ class ClaimsTest(unittest.TestCase):
         self.assertEqual(b.features, ALL)
 
     def test_the_simulated_switch_can_withhold_anything_it_claims(self):
-        p = fakeswitch.Ports()
+        p = dragoman.Ports()
         p.withhold(["stp", "lacp"])
         self.assertNotIn("stp", p.features)
 
     def test_settings_check_names_what_the_catalyst_cannot_withhold(self):
-        env = dict(ENV, FAKE_BACKEND="cisco", FAKE_MAC="74:83:c2:00:00:01", FAKE_FEATURES_OFF="dot1x,stp")
+        env = dict(ENV, DEVICE_BACKEND="cisco", DEVICE_MAC="74:83:c2:00:00:01", DEVICE_FEATURES_OFF="dot1x,stp")
         errs = settings.validate(env)[0]
         self.assertEqual(len(errs), 1)
         self.assertIn("cannot withhold stp", errs[0])
-        self.assertEqual(settings.validate(dict(env, FAKE_FEATURES_OFF="dot1x,acl-ip"))[0], [])
-        self.assertIn("unknown features", settings.validate(dict(env, FAKE_FEATURES_OFF="nope"))[0][0])
+        self.assertEqual(settings.validate(dict(env, DEVICE_FEATURES_OFF="dot1x,acl-ip"))[0], [])
+        self.assertIn("unknown features", settings.validate(dict(env, DEVICE_FEATURES_OFF="nope"))[0][0])
 
 
 class RenderTest(unittest.TestCase):
@@ -189,7 +189,7 @@ class IgmpWithheldTest(unittest.TestCase):
             b = cisco.CiscoBackend(d)
         b.withhold(["igmp-snooping"])
         self.assertFalse({"igmp-snooping", "igmp-snooping-advanced"} & b.features)
-        env = dict(ENV, FAKE_BACKEND="cisco", FAKE_MAC="74:83:c2:00:00:01", FAKE_FEATURES_OFF="igmp-snooping")
+        env = dict(ENV, DEVICE_BACKEND="cisco", DEVICE_MAC="74:83:c2:00:00:01", DEVICE_FEATURES_OFF="igmp-snooping")
         self.assertEqual(settings.validate(env)[0], [])
 
 

@@ -48,7 +48,7 @@ What the controller uses from them, as far as tested:
 Each `mac_table` entry of a real switch carries `age` (seconds since the last frame from that address) and
 `uptime` (seconds since it was learned on that port); in disunified's captures `uptime >= age` always, and `uptime`
 is near the switch's own. The controller takes a wired client's `assoc_time` (connected since) from the inform:
-the inform's time minus that entry's `uptime`. In the lab three simulated clients (`FAKE_CLIENTS=3`) showed
+the inform's time minus that entry's `uptime`. In the lab three simulated clients (`DEVICE_CLIENTS=3`) showed
 `assoc_time` equal to the agent's first sight of them, to the second, and `latest_assoc_time` did not move over
 seven minutes and two agent restarts. disunified found that an `uptime` of 0 moves `latest_assoc_time` on every
 inform and makes each controller restart look like every client reconnecting.
@@ -143,7 +143,7 @@ simulated switch, adopted over inform):
   device got 404 (pending) at once. So a device that misses the one setdefault, or never gets it, stays refused
   for good. The agent treats three or more empty-body 400s on its adopted key over at least two minutes as that
   setdefault (disunified's rule); seen: 13 informs over 120 s, then the default key, 404, and a new adoption
-  worked. `FAKE_FORGET_ON_REJECT=0` only logs a warning instead. A 400 with a body, a refused connection or a 503
+  worked. `DEVICE_FORGET_ON_REJECT=0` only logs a warning instead. A 400 with a body, a refused connection or a 503
   (a controller starting) do not count. The other empty-body 400 seen, `invalid inform_ip`, cannot reach an
   adopted key while the reported `inform_url` carries an IP literal. A device adopted over SSH (the 3850-12XS
   agent, twice) got its `setdefault` on the first inform after the Forget, 4 to 7 s later.
@@ -355,10 +355,10 @@ answers `api.err.NotFound`).
 - Upgrade: ignored by default, so the controller keeps offering the update. A scheduled one (the site's nightly
   auto-upgrade, `mgmt.auto_upgrade`) is worse: 10.6.109 sent `upgrade` again on every inform, showed the device as
   upgrading (state 4), sent it no config, and refused its device commands with `api.err.DeviceOffline`, until
-  auto-upgrade was turned off. Keep auto-upgrade off on a controller that runs these agents. With `FAKE_ACCEPT_UPGRADE=1` the agent
-  acts like a device that installed it: no informs for `FAKE_UPGRADE_SILENCE` seconds (default 90; three missed
+  auto-upgrade was turned off. Keep auto-upgrade off on a controller that runs these agents. With `DEVICE_ACCEPT_UPGRADE=1` the agent
+  acts like a device that installed it: no informs for `DEVICE_UPGRADE_SILENCE` seconds (default 90; three missed
   informs show it as disconnected, as during a real upgrade), then an uptime that starts again and the requested
-  version. Nothing is downloaded. The version is kept in `state.json` while `FAKE_VERSION` stays the same.
+  version. Nothing is downloaded. The version is kept in `state.json` while `DEVICE_VERSION` stays the same.
   Not yet watched against a controller: whether it clears the pending update without anything else.
 
 `cmd/devmgr` answers ok for a command name it does not know, so an ok proves nothing; only the device's message log
@@ -390,7 +390,7 @@ refused `passive24v` (an earlier build) still showed `pasv24` there.
 
 Power cycle: `api.err.InvalidTargetPort` for a port that is not powering a device, a port with PoE off included;
 for a powered port the device receives `{"cmd": "power-cycle", "port": N}` on its next inform. The simulated
-backend then reports the port with no power and its link down for `FAKE_POE_CYCLE` seconds, and the controller
+backend then reports the port with no power and its link down for `DEVICE_POE_CYCLE` seconds, and the controller
 showed it powered again once that was over.
 
 The poe_caps bits (unifi-emu's catalog, NOTICE): 1 802.3af, 2 802.3at, 4 passive 24 V, 8 passthrough, 16 fixed
@@ -399,7 +399,7 @@ passthrough, 32 802.3bt type 3, 64 802.3bt type 4.
 ## Backends
 
 `agent/backend.py` is the contract between the agent and a switch: an abstract class with docstrings, which the
-simulated switch (`fakeswitch.Ports`) and the Catalyst backend (`cisco.CiscoBackend`) subclass. A backend
+simulated switch (`dragoman.Ports`) and the Catalyst backend (`cisco.CiscoBackend`) subclass. A backend
 implements `tick()`, `table()` and `apply(system_cfg)`, and overrides what its hardware can do of the rest:
 
 | Method | What |
@@ -410,14 +410,14 @@ implements `tick()`, `table()` and `apply(system_cfg)`, and overrides what its h
 | `apply(system_cfg)` | configure the switch; True, False (refused lines) or None (broke off); the cfgversion is reported only after True. A PoE backend applies the `poe` lines with `apply_poe()` |
 | `adopted()`, `adopt_guard(login, url)`, `reboot(reply)`, `shell` | a new adoption; refusing one; the controller's Restart (None: nothing to restart, the agent restarts its uptime); the SSH console |
 | `features`, `limits`, `capabilities()` | the claims: the inform's capability fields are computed from these alone |
-| `optional`, `withhold(names)` | the features an operator may withhold (`FAKE_FEATURES_OFF`; None: any) and withholding them: not claimed, and the backend leaves the switch's own setting for them alone |
+| `optional`, `withhold(names)` | the features an operator may withhold (`DEVICE_FEATURES_OFF`; None: any) and withholding them: not claimed, and the backend leaves the switch's own setting for them alone |
 | `command(reply)` | a controller `cmd`, dispatched to `locate(on)`, `power_cycle(port)`, `port_recovery(port)`, `clear_counters(port or None)`, `block_client(mac, on)`; the rest is logged as not supported |
 | `blocked_sta(text, apply)` | the controller's blocked clients from every setparam ("Blocked clients"); the default ignores them |
 | `poe_ports()`, `poe_budget()`, `poe_status()`, `set_poe_mode(port, mode)` | which ports have PoE and their `poe_caps`, the budget in watts, per-port readings (mode, power on, class, W, V, mA), and setting a mode (`auto`, `off`, `pasv24`, `passthrough`) |
 
 A port not in `poe_ports()` reports `port_poe: false` and `poe_caps: 0`, so the controller offers no PoE controls
 and no power cycle for it; `total_max_power` is `poe_budget()` (0 without PoE). The Catalyst backend has no PoE.
-The simulated one has PoE on its copper ports (`FAKE_POE_PORTS`, `FAKE_POE_CAPS`, `FAKE_POE_BUDGET`): made-up
+The simulated one has PoE on its copper ports (`DEVICE_POE_PORTS`, `DEVICE_POE_CAPS`, `DEVICE_POE_BUDGET`): made-up
 powered devices on half its connected ports, a steady draw each, power given to the lowest port numbers first
 while the budget lasts, and a port whose device has no power (PoE off, a power cycle, over budget) reports its
 link down.
@@ -446,7 +446,7 @@ the checks under "Lifecycle" (the key is taken either way). One exception: the C
 made with the factory login while `CISCO_APPLY=1` (exit 1, logged), since before adoption, or after a Forget, that
 login is public and whoever adopts the agent would run the switch. It lets one through only when the first push is
 held and the new inform URL reaches the controller in `INFORM_URL` (`docs/seed.md`); otherwise adopt with applying
-paused, then turn it on. With `FAKE_CONSOLE=1`, an interactive session (an admin's `ssh`) gets the backend's
+paused, then turn it on. With `DEVICE_CONSOLE=1`, an interactive session (an admin's `ssh`) gets the backend's
 console, and only after a login with the site's credentials; the factory login gets a one-line refusal. It is off
 by default: the controller's debug console does not use SSH (the UI's terminal is a WebRTC session the controller
 asks the device to build, `cmd build-ssh-session`), the agent does not offer that, and it does not claim the
@@ -494,12 +494,12 @@ security with no MAC leaves the port open, advanced IGMP snooping's flood-unknow
 is advertised only on a port that tags nothing else, and LLDP-MED topology notification (SNMP) is logged. Not
 claimed and not honoured: MAC ACL rules, QoS profiles, OSPF, BGP, routed ports, VRRP, FEC, flooding known multicast
 protocols, per-port STP cost, SNMP, syslog, the touch screen and power port. The simulated switch claims the
-Catalyst's set without `overheating` (its temperature is made up), or `FAKE_FEATURES` (a comma list of
+Catalyst's set without `overheating` (its temperature is made up), or `DEVICE_FEATURES` (a comma list of
 `capabilities.FEATURES` names; `acl-mac` and `qos-profile` exist for captures like the ones below).
 
 ## Layer 3, ACL rules and QoS
 
-Captured on the lab controller (Network 10.6.109) with a scratch simulated switch posing as a USW Pro Max 24 PoE,
+Captured on the lab controller (Network 10.6.109) with a scratch simulated switch presented as a USW Pro Max 24 PoE,
 adopted over inform, that claimed `feature_caps` L3_ROUTING (1) with `max_l3_intf` 64 and `max_static_routes` 256,
 `max_custom_ip_acls` and `max_custom_mac_acls` 64, and PROAV_QOS (8388608) with `max_qos_profiles` 8 and
 `max_class_maps` 64. Every setting was made through the controller's API with the bodies below and removed again;

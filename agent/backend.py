@@ -1,7 +1,7 @@
 """The contract between the agent and a switch backend (README.md, docs/protocol.md "Backends").
 
-The agent (fakeswitch.py) speaks UniFi's protocol; a backend drives one switch. Two exist: the simulated switch
-(fakeswitch.Ports) and a Cisco Catalyst (cisco.CiscoBackend). A new one (an OpenWrt switch, say) subclasses
+The agent (dragoman.py) speaks UniFi's protocol; a backend drives one switch. Two exist: the simulated switch
+(dragoman.Ports) and a Cisco Catalyst (cisco.CiscoBackend). A new one (an OpenWrt switch, say) subclasses
 Backend, implements the three abstract methods, and overrides whichever of the others its hardware can do. A
 method left at its default here claims nothing and does nothing, and says so in the log.
 
@@ -16,8 +16,8 @@ What the controller is told the switch can do comes from the backend alone:
   poe_budget()   the PoE budget in watts (the inform's total_max_power)
 
 Controller commands ({"_type": "cmd", ...}) reach command(), which calls the hook named in COMMANDS. The ones no
-controller sends to a switch we pose as, or that need hardware the backend never claims, are in NOT_OFFERED with the
-reason, and are logged as such if they ever arrive.
+controller sends to the model a switch is presented as, or that need hardware the backend never claims, are in
+NOT_OFFERED with the reason, and are logged as such if they ever arrive.
 """
 
 import abc
@@ -25,7 +25,7 @@ import logging
 
 import capabilities
 
-log = logging.getLogger("fakeswitch")
+log = logging.getLogger("dragoman")
 
 # The device commands a switch receives (docs/protocol.md, "One-off messages"): cmd -> (hook, what it takes from the
 # command: None, "port" or "mac", extra arguments). Network 10.6.109's device manager has these switch commands (its command classes, read from the
@@ -44,7 +44,7 @@ COMMANDS = {
     "unblock-sta": ("block_client", "mac", (False,)),
 }
 
-# Commands that never reach a switch posing as a USW, or that need a capability no backend claims.
+# Commands that never reach a switch presented as a USW, or that need a capability no backend claims.
 NOT_OFFERED = {
     "cable-test": "no UniFi controller has a cable test (none in Network 10.6.109 or 11.2.51)",
     # Sent only to a device claiming Etherlighting with per-port locate: {"cmd": "set-port-locate", "ports":
@@ -129,7 +129,7 @@ class Backend(abc.ABC):
     which the SSH server calls from its own thread."""
 
     features = frozenset()     # capabilities.FEATURES names this backend honours
-    optional = None            # features an operator may withhold (FAKE_FEATURES_OFF); None: any of them
+    optional = None            # features an operator may withhold (DEVICE_FEATURES_OFF); None: any of them
     limits = {}                # switch_caps counts; 0 or absent leaves a count out
     table_stale = False        # True while table() repeats an old reading (rates then repeat instead of reading 0)
     shell = None               # an async callable(process) giving an SSH login the switch's CLI, or None
@@ -190,7 +190,7 @@ class Backend(abc.ABC):
         return None
 
     def withhold(self, names):
-        """Stop claiming these features (FAKE_FEATURES_OFF): the controller then sends nothing for them, and a
+        """Stop claiming these features (DEVICE_FEATURES_OFF): the controller then sends nothing for them, and a
         backend leaves the switch's own setting for them alone. Raises ValueError for a feature the backend does
         not claim or cannot leave alone (`optional`)."""
         names = set(names)
@@ -201,8 +201,8 @@ class Backend(abc.ABC):
         allowed = claims if self.optional is None else claims & self.optional
         bad = sorted(names - allowed)
         if bad:
-            raise ValueError(f"FAKE_FEATURES_OFF: {', '.join(bad)} cannot be withheld by this backend; it can withhold "
-                             f"{', '.join(sorted(allowed)) or 'nothing'}")
+            raise ValueError(f"DEVICE_FEATURES_OFF: {', '.join(bad)} cannot be withheld by this backend; it can "
+                             f"withhold {', '.join(sorted(allowed)) or 'nothing'}")
         self.features = frozenset(self.features - names)
 
     # --- controller commands -----------------------------------------------------------------------------------

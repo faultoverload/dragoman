@@ -19,7 +19,7 @@ from passlib.hash import sha512_crypt
 
 import cisco_cmd
 import devauth
-import fakeswitch
+import dragoman
 import oneoff
 import pin
 import sshd
@@ -221,7 +221,7 @@ class UpgradeTest(unittest.TestCase):
         self.assertEqual(dev.version(state), "7.6.11.17272")
         now = time.time()
         self.assertEqual(dev.uptime(86400, now + 65), 5)
-        self.assertEqual(oneoff.Device("8.1.0.1").version(state), "8.1.0.1")   # a new FAKE_VERSION wins
+        self.assertEqual(oneoff.Device("8.1.0.1").version(state), "8.1.0.1")   # a new DEVICE_VERSION wins
 
     def test_locate_flag(self):
         dev = oneoff.Device("1.0.0")
@@ -321,7 +321,7 @@ class CiscoCommandsTest(unittest.TestCase):
 
     def test_locate_on_a_switch_without_beacon_sends_no_config(self):
         self.ios.beacon = "*2        NOT SUPPORTED"
-        with self.assertLogs("fakeswitch.cisco", "INFO") as logs:
+        with self.assertLogs("dragoman.cisco", "INFO") as logs:
             self.cmd.command({"cmd": "set-locate"})
         self.assertEqual(self.ios.lines, ["terminal length 0", "show beacon all"])
         self.assertIn("no beacon LED", "\n".join(logs.output))
@@ -350,7 +350,7 @@ class CiscoCommandsTest(unittest.TestCase):
     def test_port_recovery_bounces_only_an_err_disabled_port(self):
         self.backend._stp_t = 1e12
         self.ios.errdisabled = {"Te2/0/1": "bpduguard"}
-        with self.assertLogs("fakeswitch.cisco", "INFO") as logs:
+        with self.assertLogs("dragoman.cisco", "INFO") as logs:
             self.cmd.command({"cmd": "port-recovery", "port": 1})
         sent = [l for l in self.ios.lines if l.startswith(("interface", "shutdown", "no shutdown"))]
         self.assertEqual(sent, ["interface TenGigabitEthernet2/0/1", "shutdown", "no shutdown"])
@@ -441,50 +441,50 @@ class CiscoCommandsTest(unittest.TestCase):
 
 
 class AgentLoopTest(unittest.TestCase):
-    """fakeswitch.handle() wiring: credentials follow setparam/setdefault, locate and upgrade reach the inform."""
+    """dragoman.handle() wiring: credentials follow setparam/setdefault, locate and upgrade reach the inform."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        patches = [mock.patch.object(fakeswitch, "STATE_DIR", self.tmp.name),
-                   mock.patch.object(fakeswitch, "STATE_FILE", os.path.join(self.tmp.name, "state.json")),
-                   mock.patch.object(fakeswitch, "AUTH", devauth.DeviceAuth()),
-                   mock.patch.object(fakeswitch, "DEVICE", oneoff.Device("8.0.8.17876"))]
+        patches = [mock.patch.object(dragoman, "STATE_DIR", self.tmp.name),
+                   mock.patch.object(dragoman, "STATE_FILE", os.path.join(self.tmp.name, "state.json")),
+                   mock.patch.object(dragoman, "AUTH", devauth.DeviceAuth()),
+                   mock.patch.object(dragoman, "DEVICE", oneoff.Device("8.0.8.17876"))]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
         self.state = {"authkey": "0" * 32, "cfgversion": "?", "adopted": True, "inform_url": "http://ctl/inform"}
-        self.ports = fakeswitch.Ports()
+        self.ports = dragoman.Ports()
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def inform(self):
-        return fakeswitch.payload(self.state, self.ports, "192.0.2.10")
+        return dragoman.payload(self.state, self.ports, "192.0.2.10")
 
     def test_credentials_follow_setparam_and_setdefault(self):
-        fakeswitch.handle({"_type": "setparam", "system_cfg": site_cfg()}, self.state, self.ports)
-        self.assertEqual(fakeswitch.AUTH.check(SITE_USER, SITE_PW), "site")
-        self.assertIsNone(fakeswitch.AUTH.check("ubnt", "ubnt"))
-        fakeswitch.handle({"_type": "setdefault"}, self.state, self.ports)
-        self.assertEqual(fakeswitch.AUTH.check("ubnt", "ubnt"), "factory")
+        dragoman.handle({"_type": "setparam", "system_cfg": site_cfg()}, self.state, self.ports)
+        self.assertEqual(dragoman.AUTH.check(SITE_USER, SITE_PW), "site")
+        self.assertIsNone(dragoman.AUTH.check("ubnt", "ubnt"))
+        dragoman.handle({"_type": "setdefault"}, self.state, self.ports)
+        self.assertEqual(dragoman.AUTH.check("ubnt", "ubnt"), "factory")
 
     def test_locate_survives_a_refused_restart(self):
         backend = mock.Mock(wraps=self.ports, table_stale=False, **{"reboot.return_value": False})
-        fakeswitch.handle({"_type": "cmd", "cmd": "set-locate"}, self.state, backend)
-        self.assertTrue(fakeswitch.payload(self.state, backend, "192.0.2.10")["locating"])
-        fakeswitch.handle({"_type": "reboot", "reboot_type": "soft"}, self.state, backend)
-        self.assertTrue(fakeswitch.payload(self.state, backend, "192.0.2.10")["locating"])
+        dragoman.handle({"_type": "cmd", "cmd": "set-locate"}, self.state, backend)
+        self.assertTrue(dragoman.payload(self.state, backend, "192.0.2.10")["locating"])
+        dragoman.handle({"_type": "reboot", "reboot_type": "soft"}, self.state, backend)
+        self.assertTrue(dragoman.payload(self.state, backend, "192.0.2.10")["locating"])
 
     def test_upgrade(self):
         upgrade = {"_type": "upgrade", "version": "7.6.11.17272"}
-        self.assertEqual(fakeswitch.handle(upgrade, self.state, self.ports), 10)
+        self.assertEqual(dragoman.handle(upgrade, self.state, self.ports), 10)
         self.assertEqual(self.inform()["version"], "8.0.8.17876")
         with mock.patch.object(oneoff, "ACCEPT_UPGRADE", True), mock.patch.object(oneoff, "UPGRADE_SILENCE", 0):
-            self.assertEqual(fakeswitch.handle(upgrade, self.state, self.ports), 0)
+            self.assertEqual(dragoman.handle(upgrade, self.state, self.ports), 0)
         msg = self.inform()
         self.assertEqual(msg["version"], "7.6.11.17272")
         self.assertLess(msg["uptime"], 5)
-        self.assertEqual(fakeswitch.load_state()["firmware"]["version"], "7.6.11.17272")
+        self.assertEqual(dragoman.load_state()["firmware"]["version"], "7.6.11.17272")
 
 
 if __name__ == "__main__":

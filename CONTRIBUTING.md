@@ -68,7 +68,7 @@ back, whoever or whatever wrote it.
 ## Reporting a bug
 
 Include the controller version and whether it is self-hosted or a UniFi OS console, the backend, the switch model
-and firmware, the `FAKE_MODEL` it poses as, and the agent's log around the problem. The agent removes secrets from
+and firmware, the `DEVICE_MODEL` it poses as, and the agent's log around the problem. The agent removes secrets from
 its message log, but its other output holds your addresses and MACs: scrub what you paste.
 
 Security problems go through `SECURITY.md`, not an issue.

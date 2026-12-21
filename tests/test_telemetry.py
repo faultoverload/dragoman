@@ -138,7 +138,7 @@ class BackendTest(unittest.TestCase):
         self.assertFalse(b.offline())
         self.assertIsNone(b.problem())
         b._stale_since -= cisco.STALE_MAX
-        with self.assertLogs("fakeswitch.cisco", "INFO") as logs:
+        with self.assertLogs("dragoman.cisco", "INFO") as logs:
             b.table()
         self.assertIn("not informing until a read works", "\n".join(logs.output))
         self.assertTrue(b.offline())
@@ -189,7 +189,7 @@ class BackendTest(unittest.TestCase):
         env = self.backend(rc_for()).environment()
         self.assertEqual((env["general_temperature"], env["has_fan"], env["overheating"]), (32, True, False))
         self.assertIsNone(env["fan_level"])
-        body = __import__("fakeswitch").with_environment({"fan_level": 40, "general_temperature": 41, "x": 1}, env)
+        body = __import__("dragoman").with_environment({"fan_level": 40, "general_temperature": 41, "x": 1}, env)
         self.assertEqual((body["general_temperature"], body["x"]), (32, 1))
         self.assertNotIn("fan_level", body)
 
@@ -222,9 +222,9 @@ class BackendTest(unittest.TestCase):
 
 class SimBackendTest(unittest.TestCase):
     def test_simulated_backend_keeps_its_own_values(self):
-        import fakeswitch
-        env = fakeswitch.Ports().environment()
-        body = fakeswitch.with_environment({"fan_level": 40}, env)
+        import dragoman
+        env = dragoman.Ports().environment()
+        body = dragoman.with_environment({"fan_level": 40}, env)
         self.assertEqual(body, {"fan_level": 40})
 
 

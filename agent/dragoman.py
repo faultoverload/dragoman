@@ -4,7 +4,7 @@
 It speaks the inform protocol (inform.py) like a real switch: it reports in with the default key until the
 controller adopts it, takes the authkey and config the controller sends (setparam), then keeps reporting what its
 backend reads: made-up but plausible port counters from the simulated switch here, a real switch's from
-cisco.py (FAKE_BACKEND=cisco). This module itself touches no hardware.
+cisco.py (DEVICE_BACKEND=cisco). This module itself touches no hardware.
 
 The payload copies the fields a real USW-Pro-24-PoE sends (captured from a live switch and decoded with
 tools/decode-pcap.py); every identifying value is invented. State (key, cfgversion, the controller's
@@ -44,43 +44,43 @@ from redact import redact, redact_text
 
 INFORM_URL = os.environ.get("INFORM_URL", "http://controller:8080/inform")
 STATE_DIR = os.environ.get("STATE_DIR", "/state")
-MAC = os.environ.get("FAKE_MAC", "02:4e:49:43:00:01").lower()     # locally administered, "NIC"
-MODEL = os.environ.get("FAKE_MODEL", "US24PRO")
-MODEL_DISPLAY = os.environ.get("FAKE_MODEL_DISPLAY", "USW-Pro-24-PoE")
-VERSION = os.environ.get("FAKE_VERSION", "8.0.8.17876")
-HOSTNAME = os.environ.get("FAKE_HOSTNAME", "lab-sw01")
-SYSID = int(os.environ.get("FAKE_SYSID", "0")) or None   # the catalog's systemIdHexadecimal, as a number
+MAC = os.environ.get("DEVICE_MAC", "02:4e:49:43:00:01").lower()     # locally administered, "NIC"
+MODEL = os.environ.get("DEVICE_MODEL", "US24PRO")
+MODEL_DISPLAY = os.environ.get("DEVICE_MODEL_DISPLAY", "USW-Pro-24-PoE")
+VERSION = os.environ.get("DEVICE_VERSION", "8.0.8.17876")
+HOSTNAME = os.environ.get("DEVICE_HOSTNAME", "lab-sw01")
+SYSID = int(os.environ.get("DEVICE_SYSID", "0")) or None   # the catalog's systemIdHexadecimal, as a number
 # Port layout: copper ports first, then SFP+ cages; the last cage is the uplink. The copper defaults are a
 # gigabit US24PRO port; a 2.5G port as a real USW Flex 2.5G reports it is media 2P5GE, caps 1048687, 2500.
-COPPER_PORTS = int(os.environ.get("FAKE_COPPER_PORTS", "24"))
-SFP_PORTS = int(os.environ.get("FAKE_SFP_PORTS", "2"))
-COPPER_MEDIA = os.environ.get("FAKE_COPPER_MEDIA", "GE")
-COPPER_CAPS = int(os.environ.get("FAKE_COPPER_CAPS", "1048623"))
-COPPER_SPEED = int(os.environ.get("FAKE_COPPER_SPEED", "1000"))
+COPPER_PORTS = int(os.environ.get("DEVICE_COPPER_PORTS", "24"))
+SFP_PORTS = int(os.environ.get("DEVICE_SFP_PORTS", "2"))
+COPPER_MEDIA = os.environ.get("DEVICE_COPPER_MEDIA", "GE")
+COPPER_CAPS = int(os.environ.get("DEVICE_COPPER_CAPS", "1048623"))
+COPPER_SPEED = int(os.environ.get("DEVICE_COPPER_SPEED", "1000"))
 NUM_PORTS = COPPER_PORTS + SFP_PORTS
-# PoE on the first FAKE_POE_PORTS copper ports (default all; 0 for none), each with the poe_caps bits FAKE_POE_CAPS
-# (default 35: 802.3af, at and bt type 3, as a USW Pro 24 PoE port), FAKE_POE_BUDGET watts in all (default 400), and
-# FAKE_POE_CYCLE seconds without power for a power-cycle (default 5).
-POE_PORTS = min(int(os.environ.get("FAKE_POE_PORTS", str(COPPER_PORTS))), COPPER_PORTS)
-POE_CAPS = int(os.environ.get("FAKE_POE_CAPS", "35"))
-POE_BUDGET = int(os.environ.get("FAKE_POE_BUDGET", "400"))
-POE_CYCLE = float(os.environ.get("FAKE_POE_CYCLE", "5"))
-CLIENTS = int(os.environ.get("FAKE_CLIENTS", "0"))   # made-up clients (02:00:00:...) on the simulated ports
+# PoE on the first DEVICE_POE_PORTS copper ports (default all; 0 for none), each with the poe_caps bits DEVICE_POE_CAPS
+# (default 35: 802.3af, at and bt type 3, as a USW Pro 24 PoE port), DEVICE_POE_BUDGET watts in all (default 400), and
+# DEVICE_POE_CYCLE seconds without power for a power-cycle (default 5).
+POE_PORTS = min(int(os.environ.get("DEVICE_POE_PORTS", str(COPPER_PORTS))), COPPER_PORTS)
+POE_CAPS = int(os.environ.get("DEVICE_POE_CAPS", "35"))
+POE_BUDGET = int(os.environ.get("DEVICE_POE_BUDGET", "400"))
+POE_CYCLE = float(os.environ.get("DEVICE_POE_CYCLE", "5"))
+CLIENTS = int(os.environ.get("DEVICE_CLIENTS", "0"))   # made-up clients (02:00:00:...) on the simulated ports
 # What the simulated switch claims (capabilities.FEATURES): by default what the Catalyst backend honours, so the
 # controller sends the lab the same settings it sends a Catalyst. It configures nothing either way.
-SIM_FEATURES = [f for f in os.environ.get("FAKE_FEATURES", ",".join(
+SIM_FEATURES = [f for f in os.environ.get("DEVICE_FEATURES", ",".join(
     ("device-ssh", "stp", "stp-bpdu-guard", "stp-auto-edge", "storm-control", "storm-control-percent", "isolation",
      "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "igmp-snooping-advanced", "vlan-access",
      "vlan-tagging", "lldp-med", "egress-rate-limit", "loop-protection", "dot1x", "l3-routing",
      "acl-ip"))).split(",") if f]
 FLAGS = inform.ENCRYPTED | inform.GCM | inform.ZLIB
 # A run of empty-body HTTP 400s on the adopted key means the controller forgot the device (lifecycle.py).
-FORGET_ON_REJECT = os.environ.get("FAKE_FORGET_ON_REJECT", "1") == "1"
-CFG_HISTORY = int(os.environ.get("FAKE_CFG_HISTORY", "0"))   # past config texts kept under cfg/, secrets redacted
+FORGET_ON_REJECT = os.environ.get("DEVICE_FORGET_ON_REJECT", "1") == "1"
+CFG_HISTORY = int(os.environ.get("DEVICE_CFG_HISTORY", "0"))   # past config texts kept under cfg/, secrets redacted
 MESSAGE_LOG_MAX = 4 << 20   # bytes: a fuller messages.jsonl becomes messages.jsonl.1, replacing the older one
 BEAT_EVERY = 30             # seconds between heartbeats while the loop waits (an accepted upgrade's silence)
 
-log = logging.getLogger("fakeswitch")
+log = logging.getLogger("dragoman")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 BOOT = time.time()
 DEVICE = oneoff.Device(VERSION)   # locate flag, pretended upgrades
@@ -126,7 +126,7 @@ def kv(text):
 class Ports(Backend):
     """The simulated backend: made-up traffic, a few ports 'connected', counters that only ever grow, and PoE on
     the copper ports with made-up powered devices (backend.py has the contract; cisco.CiscoBackend is the
-    real-hardware one, FAKE_BACKEND=cisco). It configures nothing but its PoE, whose effects it reports: a port
+    real-hardware one, DEVICE_BACKEND=cisco). It configures nothing but its PoE, whose effects it reports: a port
     whose powered device loses power goes down."""
 
     features = frozenset(SIM_FEATURES)
@@ -153,7 +153,7 @@ class Ports(Backend):
         self.counters = {i: [0, 0, 0, 0] for i in self.rate}  # rx_bytes, tx_bytes, rx_packets, tx_packets
         self.last = time.time()
         self.lags = {}
-        # FAKE_CLIENTS made-up client MACs, spread over the connected copper ports (learn times: mactimes.py).
+        # DEVICE_CLIENTS made-up client MACs, spread over the connected copper ports (learn times: mactimes.py).
         copper = sorted(p for p in self.up if p <= COPPER_PORTS) or [1]
         self.clients = {}
         for n in range(CLIENTS):
@@ -316,8 +316,8 @@ def caps_fields(ports):
 
 
 def local_ip():
-    if os.environ.get("FAKE_IP"):   # an address published for the agent, when the controller is outside Docker
-        return os.environ["FAKE_IP"]
+    if os.environ.get("DEVICE_IP"):   # an address published for the agent, when the controller is outside Docker
+        return os.environ["DEVICE_IP"]
     import socket
     host = INFORM_URL.split("//", 1)[1].split("/", 1)[0].split(":")[0]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -375,7 +375,7 @@ def take_mgmt(mgmt, state, backend):
 
 
 def record(reply, state):
-    """Keep every non-noop reply for reading: messages.jsonl (secrets redacted), and with FAKE_CFG_HISTORY=N the
+    """Keep every non-noop reply for reading: messages.jsonl (secrets redacted), and with DEVICE_CFG_HISTORY=N the
     last N system_cfg texts under cfg/ (secrets redacted too) so successive versions can be compared. Only the
     current config, system_cfg.txt, is kept whole: the agent applies it again at start."""
     entry = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "cfgversion_before": state["cfgversion"],
@@ -424,11 +424,11 @@ def prune_history(keep):
 
 
 def tidy_state():
-    """At start: the config copies beyond FAKE_CFG_HISTORY go (they hold old RADIUS secrets and login hashes), and
+    """At start: the config copies beyond DEVICE_CFG_HISTORY go (they hold old RADIUS secrets and login hashes), and
     the message log is made private."""
     gone = prune_history(CFG_HISTORY)
     if gone:
-        log.info("removed %d old config copies from %s/cfg (FAKE_CFG_HISTORY=%d)", gone, STATE_DIR, CFG_HISTORY)
+        log.info("removed %d old config copies from %s/cfg (DEVICE_CFG_HISTORY=%d)", gone, STATE_DIR, CFG_HISTORY)
     for name in ("messages.jsonl", "messages.jsonl.1"):
         try:
             os.chmod(os.path.join(STATE_DIR, name), 0o600)
@@ -562,10 +562,10 @@ def pause(seconds, wake, heartbeat):
 
 
 def console(backend):
-    """The backend's CLI for an SSH login with the site's credentials, only with FAKE_CONSOLE=1. Off by default: the
+    """The backend's CLI for an SSH login with the site's credentials, only with DEVICE_CONSOLE=1. Off by default: the
     controller's debug console does not use it (that is WebRTC, cmd build-ssh-session), so it would only be a second
     way in."""
-    return getattr(backend, "shell", None) if os.environ.get("FAKE_CONSOLE", "0") == "1" else None
+    return getattr(backend, "shell", None) if os.environ.get("DEVICE_CONSOLE", "0") == "1" else None
 
 
 def main():
@@ -574,15 +574,15 @@ def main():
     logging.getLogger("asyncssh").setLevel(logging.WARNING)
     os.makedirs(STATE_DIR, exist_ok=True)
     state = load_state()
-    if os.environ.get("FAKE_BACKEND", "sim") == "cisco":
+    if os.environ.get("DEVICE_BACKEND", "sim") == "cisco":
         from cisco import CiscoBackend
         ports = CiscoBackend(STATE_DIR, mac=MAC)
     else:
         ports = Ports()
-    off = [f for f in os.environ.get("FAKE_FEATURES_OFF", "").split(",") if f]
+    off = [f for f in os.environ.get("DEVICE_FEATURES_OFF", "").split(",") if f]
     if off:
         ports.withhold(off)   # settings.py checked the names against what this backend can withhold
-        log.info("not claimed (FAKE_FEATURES_OFF): %s", ", ".join(sorted(off)))
+        log.info("not claimed (DEVICE_FEATURES_OFF): %s", ", ".join(sorted(off)))
     lock = threading.Lock()
     adopt_now = threading.Event()
 
@@ -623,9 +623,9 @@ def main():
             if ok:
                 log.info("config %s applied at start; reporting it now", owed)
             save_state(state)
-    sshd.start(on_adopt, STATE_DIR, int(os.environ.get("FAKE_SSH_PORT", "22")), auth=AUTH, shell=console(ports),
+    sshd.start(on_adopt, STATE_DIR, int(os.environ.get("DEVICE_SSH_PORT", "22")), auth=AUTH, shell=console(ports),
                adopt_guard=getattr(ports, "adopt_guard", None))
-    log.info("fake %s %s at %s, adopted=%s", MODEL, MAC, INFORM_URL, state["adopted"])
+    log.info("device %s %s at %s, adopted=%s", MODEL, MAC, INFORM_URL, state["adopted"])
     wait, outcome, last_ok = 1, "starting", None
     while True:
         beat(outcome, last_ok, ports.problem())

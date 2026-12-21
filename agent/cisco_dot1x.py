@@ -30,7 +30,7 @@ UniFi's `multi_host` is IOS's multi-auth, not IOS's multi-host: the names cross.
 render writes only the lines that turn something on; undo() removes the port lines a new config no longer has, and
 block_commands() removes the agent's servers, group and authorization line, the same way as port policy.
 
-The RADIUS secret goes to the switch in `key 0 <secret>` and nowhere else: every log line of the fakeswitch loggers
+The RADIUS secret goes to the switch in `key 0 <secret>` and nowhere else: every log line of the dragoman loggers
 passes mask(), which hides each secret seen and every `key ...` line, whatever form IOS shows it in.
 """
 
@@ -106,7 +106,7 @@ class MaskFilter(logging.Filter):
 
 
 _FILTER = MaskFilter()
-for _name in ("fakeswitch", "fakeswitch.cisco"):
+for _name in ("dragoman", "dragoman.cisco"):
     # A logger's filters see only the records logged through it, so each logger the agent uses gets one.
     if _FILTER not in logging.getLogger(_name).filters:
         logging.getLogger(_name).addFilter(_FILTER)

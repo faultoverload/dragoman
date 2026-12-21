@@ -2,7 +2,7 @@
 """The image's HEALTHCHECK (docs/deploy.md, "Health"): healthy while the agent's inform loop runs and its switch is
 served.
 
-The loop writes STATE_DIR/heartbeat once per inform cycle (fakeswitch.beat), whatever the controller answers. This
+The loop writes STATE_DIR/heartbeat once per inform cycle (dragoman.beat), whatever the controller answers. This
 fails (exit 1) when the file is missing or older than HEARTBEAT_MAX_AGE seconds (default 300): the loop is stuck or
 the agent never got past its start; and when the heartbeat names a problem with the switch behind the agent (out of
 reach for longer than CISCO_STALE_MAX, its pinned identity refused). A controller that does not answer leaves the

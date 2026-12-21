@@ -23,7 +23,7 @@ import logging
 import os
 import time
 
-log = logging.getLogger("fakeswitch")
+log = logging.getLogger("dragoman")
 
 
 class LearnTimes:
