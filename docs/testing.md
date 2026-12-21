@@ -43,6 +43,16 @@ and the adoption SSH stay on the stack's own network, and only the controller's 
 
 `tools/lab-shots.js` screenshots the device list, the switch's panel, its port strip and Port Manager.
 
+## Scratch devices
+
+Lifecycle experiments (adoption, Forget, failed pushes; `docs/protocol.md`, "Lifecycle") ran without touching the
+lab's own agents: the branch's `agent/` copied into the simulated switch's container under `/tmp`, started there as
+a second process with its own `STATE_DIR`, a made-up `FAKE_MAC` (`02:…`) and `FAKE_IP` set to an address nobody
+answers on (a documentation address such as `192.0.2.80`). Its SSH server is left off, since port 22 belongs to the
+container's agent. Because the reported address is not the one its informs come from, the controller adopts it over
+inform, with no SSH step; the scratch device is then forgotten in the controller and the process stopped and
+deleted. A small wrapper made `apply()` fail while a flag file existed, to watch a push that does not go through.
+
 ## Which model to pose as
 
 Tested on Network 10.6.109 with 24 copper ports reported as 2.5G plus SFP+ cages. Every model adopted and drew

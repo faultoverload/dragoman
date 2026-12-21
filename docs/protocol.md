@@ -19,6 +19,11 @@ Flags: `0x01` encrypted, `0x02` zlib, `0x04` snappy, `0x08` AES-GCM. The key is 
 compression is applied before encryption. Observed: the USW-Pro-24-PoE sends GCM + snappy (`0x0d`), the Flex 2.5G
 GCM + zlib (`0x0b`), the controller answers GCM uncompressed (`0x09`). The agent sends GCM + zlib.
 
+Packet version: the real switches we captured send 0 and so does the agent. The lab controller answers a device
+that sends 1 just as well, and answers it with 1 (it echoes the device's version). The agent refuses an answer
+over 2 MB or one that would decompress to more than 8 MB (`agent/inform.py`), and never follows an HTTP redirect:
+a 30x is logged like any other error and the inform URL stays.
+
 `tools/decode-pcap.py` decodes a capture of this traffic taken on the controller (the pcap holds only ciphertext;
 the script fetches authkeys from the controller's API into memory and writes every message with secrets redacted).
 
@@ -38,24 +43,109 @@ What the controller uses from them, as far as tested:
   under that one, on `port_id`.
 - Missing three informs (about 45 s) shows the device as disconnected; it is Connected again on the next inform.
 
+### MAC table times
+
+Each `mac_table` entry of a real switch carries `age` (seconds since the last frame from that address) and
+`uptime` (seconds since it was learned on that port); in disunified's captures `uptime >= age` always, and `uptime`
+is near the switch's own. The controller takes a wired client's `assoc_time` (connected since) from the inform:
+the inform's time minus that entry's `uptime`. In the lab three simulated clients (`FAKE_CLIENTS=3`) showed
+`assoc_time` equal to the agent's first sight of them, to the second, and `latest_assoc_time` did not move over
+seven minutes and two agent restarts. disunified found that an `uptime` of 0 moves `latest_assoc_time` on every
+inform and makes each controller restart look like every client reconnecting.
+
+The agent keeps a learn time per (MAC, VLAN, port) for backends that have none (`agent/mactimes.py`): first
+sight, kept in `STATE_DIR/mac-learned.json` (mode 0600, rewritten only when the set of addresses changes) so a
+restart continues the times; an address that leaves the table, or moves port, starts again. `age` is 0 unless the
+backend knows better, and never above `uptime`.
+
+### Port rates
+
+Some real switch firmware sends `rx_bytes-r`, `tx_bytes-r` and `bytes-r` (bytes per second, floats) on every port
+(the USW-XG-16 and ECS Aggregation captures from 10.6.106; not the 10.6.109 or 11.0.99 ones). The agent sends them,
+worked out from the counters between two informs (`agent/rates.py`; 0.0 on the first and after a counter reset).
+The lab controller ignores them: it showed its own figures when the device sent a fixed 12345, and it works them
+out for a device that sends none. No captured switch sends `rx_rate` / `tx_rate`, so the agent does not.
+
 ## Adoption
 
-1. An unadopted device informs with the default key `ba86f2bbe107c7c57eb5f2690775c712`; the controller answers
-   HTTP 404 and lists it as pending (`state` 2 in its device API).
-2. On Adopt, the controller logs in over SSH with `ubnt` / `ubnt` and runs
+An unadopted device informs with the default key `ba86f2bbe107c7c57eb5f2690775c712`; the controller answers HTTP
+404 and lists it as pending (`state` 2 in its device API). What happens on Adopt depends on whether the controller thinks it can reach
+the device directly. In the lab (Network 10.6.109), a device whose reported `ip` is the address its informs come
+from was adopted over SSH; three devices that reported another address (one outside the controller's networks,
+one unused address on its own subnet) were adopted over inform alone, the controller logging "discovered via L3
+inform, skip SSH adoption". Both paths work with the agent; SSH is the one proven on the live UDM (Network 11.2),
+where inform-only adoption is untested.
+
+Over SSH:
+
+1. On Adopt, the controller logs in over SSH with `ubnt` / `ubnt` and runs
    `/usr/bin/syswrapper.sh set-adopt <inform-url> <authkey>`. Its SSH client offers no ed25519 host keys (the
    agent's server has RSA and ECDSA keys) and needs older key exchanges. If this step fails the device is marked
    ADOPT_FAILED and its default-key informs are rejected until the device is deleted in the controller, which then
    answers the next inform with `setdefault`.
-3. The next inform, under the new key, gets `setparam` with `mgmt_cfg` (cfgversion, STUN and management URLs) and
+2. The next inform, under the new key, gets `setparam` with `mgmt_cfg` (cfgversion, STUN and management URLs) and
    `system_cfg`. The device reports the cfgversion it has applied; from then on it is Connected (`state` 1 in the
    device API). In the agents' message logs the first `setparam` from the lab's 10.6.109 carried no `authkey` in
    `mgmt_cfg` (the key came only over SSH), the UDM's 11.2.51 sent one with `authkey` and no `system_cfg`, and
    neither carried an inform URL. `tests/fixtures/replay/` holds the lab's adoption, a config change and a
    forget, scrubbed (docs/testing.md).
 
+Over inform (no SSH step at all):
+
+1. The next default-key inform after Adopt gets `setparam` with only `mgmt_cfg`, encrypted with the default key;
+   it carries `authkey=<new key>` and a cfgversion. The agent takes the key (only while it holds the default key,
+   below) and reports that cfgversion.
+2. The next inform, under the new key, gets `setparam` with `system_cfg`; once its cfgversion is reported the
+   device is Connected (`state` 1), two seconds after the first answer.
+
+The payload needs nothing extra for this: adoption over inform worked with and without unifi-emu's `x_authkey`,
+`_default_key` and `default` fields. It does need an IP-literal host in the reported `inform_url`: with
+`http://controller:8080/inform` the controller logged `invalid inform_ip controller` and answered HTTP 400 (empty
+body) until the device reported an address; the agent always reports the URL with its host resolved
+(`agent/lifecycle.py`). A Catalyst agent refuses an adoption over inform while `CISCO_APPLY=1`, as it refuses the
+factory login over SSH (below): a new adoption brings default port settings.
+
+The `state` the device itself reports in its inform once adopted (not the device API's): every real inform we have says 2 (USW-XG-16, ECS Aggregation and USP-PDU-Pro on
+10.6.106 and 10.6.109, USW Aggregation on 11.0.99; disunified's captures); unifi-emu sends 4. A device in
+the lab sending 4 stayed Connected with nothing in the controller's log, so the value is not checked; the agent
+sends 2 (1 while pending).
+
 The controller accepted locally administered MACs (`02:…`) in these tests; Protect has started refusing
 non-Ubiquiti MACs, so use a Ubiquiti OUI.
+
+## Lifecycle
+
+What keeps a device adopted and its config honest (`agent/lifecycle.py`), each watched in the lab on Network
+10.6.109 with scratch devices (made-up `02:` MACs, the branch's agent run as a separate process next to the
+simulated switch, adopted over inform):
+
+- **cfgversion only after apply.** The agent reports a pushed config's cfgversion once the backend has applied it.
+  Until then it reports the old one plus `commit_errors` (a short text). The controller then shows the device as
+  Provisioning (state 5, uptime shown as 0 or 1) and answers every inform with the same `setparam` again. The agent
+  does not push it again on every answer: it retries after 30 s, 60, 120, ... up to 10 minutes, and keeps or logs
+  the repeats only when it retries. Seen: a config that failed twice and was applied on the third try (120 s
+  later) brought the device back to Connected with its real uptime; an agent restarted while a config was owed
+  applied it at start and reported it at once. `commit_errors` changes nothing for a switch: the controller reads
+  it only from gateways (its inform handler checks the gateway feature first), so the only signal is
+  Provisioning. A new config (a new cfgversion) is applied at once, whatever is owed.
+- **authkey gate.** `mgmt_cfg.authkey` is taken only while the device still holds the default key. An adopted
+  device ignores another one: taking a stray or replayed key is unifi-emu's "stuck-adopt" bug. The controller
+  sent no authkey in `mgmt_cfg` to an adopted device in any test, and it can only answer an inform it could
+  decrypt, so an adopted device it answers already holds the key it knows. `set-adopt` over SSH is not gated.
+- **Forget.** Forgetting an adopted device in the controller, four trials: in three the next inform got
+  `setdefault` once, and a device told to ignore it got HTTP 400 with an empty body on every later inform; in the
+  first (the device's process restarted seconds before the Forget) no setdefault came at all, only the 400s, 51 of
+  them over 8 minutes until stopped. Back on the default key the
+  device got 404 (pending) at once. So a device that misses the one setdefault, or never gets it, stays refused
+  for good. The agent treats three or more empty-body 400s on its adopted key over at least two minutes as that
+  setdefault (disunified's rule); seen: 13 informs over 120 s, then the default key, 404, and a new adoption
+  worked. `FAKE_FORGET_ON_REJECT=0` only logs a warning instead. A 400 with a body, a refused connection or a 503
+  (a controller starting) do not count. The other empty-body 400 seen, `invalid inform_ip`, cannot reach an
+  adopted key while the reported `inform_url` carries an IP literal.
+- **URLs from the controller.** An inform URL in `mgmt_cfg` (`mgmt.servers.1.url`) or `set-adopt` is taken only if
+  it is `http` or `https` with an IP-literal host, a valid port, no credentials, query or fragment and at most 2048
+  characters; otherwise it is logged and the current URL kept. `INFORM_URL` itself may name a host; the agent
+  resolves it for the `inform_url` it reports.
 
 ## What arrives for each change
 
@@ -183,7 +273,8 @@ enabled accounts with a real crypt hash and a login shell are accepted (the hash
 `sshd.auth.passwd=disabled` refuses passwords. `setdefault` brings the factory login back. A `system_cfg` with no
 `users.` lines leaves the factory login in place.
 
-Commands are parsed for `set-adopt` / `set-inform` and answered with exit 0. One exception: the Catalyst backend
+Commands are parsed for `set-adopt` / `set-inform` and answered with exit 0; their URL is taken only if it passes
+the checks under "Lifecycle" (the key is taken either way). One exception: the Catalyst backend
 refuses an adoption made with the factory login while `CISCO_APPLY=1` (exit 1, logged), since before adoption, or
 after a Forget, that login is public and whoever adopts the agent would run the switch. Adopt with applying paused,
 then turn it on. An interactive session (a shell request, as from the controller's debug console or an admin's

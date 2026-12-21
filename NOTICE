@@ -10,7 +10,22 @@ reimplemented in tests/replay.py; the scrubbing rules for recorded controller da
 mapped consistently into documentation ranges, secrets and names replaced, cfgversion kept) and its id patterns
 (scripts/sanitize-controller.py), reimplemented in tools/sanitize-replies.py.
 
-The MIT License text:
+Taken for the inform lifecycle (docs/protocol.md, "Lifecycle"): the MAC learn-time tracker
+(internal/informloop/learntimes.go), ported to Python in agent/mactimes.py, with its file format and rules; the
+missed-Forget rule (internal/informloop/rejectedkey.go: a run of empty-body HTTP 400s on an adopted key, three over
+at least two minutes), reimplemented in agent/lifecycle.py (RejectedKey). Both checked against a Network 10.6
+controller before use.
+
+unifi-emu (https://github.com/oddparts/unifi-emu)
+-------------------------------------------------
+Copyright (c) 2026 James Braid, MIT License (text below).
+
+Taken from its docs/PROTOCOL.md (no code): accepting a mgmt_cfg authkey only while on the default key, the
+top-level `commit_errors` key for a config that failed, the IP-literal rule for the reported inform_url, and the
+adoption-over-inform handshake; used in agent/lifecycle.py and agent/fakeswitch.py and checked against a Network
+10.6 controller (docs/protocol.md).
+
+The MIT License text, for both:
 
     MIT License
 

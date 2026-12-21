@@ -20,8 +20,10 @@ allow; keep it off anything public.
    the same packet format and with the same fields a real switch sends (`docs/protocol.md`).
 2. **Adoption.** An unadopted device reports with the well-known default key. When an admin presses Adopt, the
    controller logs in to the device over SSH with the factory login and runs `syswrapper.sh set-adopt <url>
-   <key>`; the agent runs a small SSH server that accepts exactly that. Once adopted it takes the site's device
-   credentials instead, and gives that login the switch's own CLI as its console.
+   <key>`; the agent runs a small SSH server that accepts exactly that. A controller that sees the device behind
+   another address skips SSH and sends the key in its answer to the next inform; the agent takes that too
+   (`docs/protocol.md`, "Adoption"). Once adopted it takes the site's device credentials instead, and gives that
+   login the switch's own CLI as its console.
 3. **Configuration.** The controller answers informs with `setparam` messages carrying `system_cfg`, about 400
    lines of `key=value` settings. A backend translates what it understands and applies the difference to the
    switch (`docs/cisco.md` for the Catalyst backend).
@@ -32,7 +34,7 @@ allow; keep it off anything public.
 
 | Path | What |
 |---|---|
-| `agent/` | The agent and its Dockerfile: `inform.py` (packet format), `sshd.py` and `devauth.py` (adoption, device SSH), `fakeswitch.py` (main loop, simulated backend), `oneoff.py` (locate, restart, upgrade), `cisco.py` (Catalyst backend) with its feature modules `cisco_*.py` (`docs/cisco.md`), `pin.py` (the switch's certificate and host key, pinned on first use), `redact.py` |
+| `agent/` | The agent and its Dockerfile: `inform.py` (packet format), `sshd.py` and `devauth.py` (adoption, device SSH), `fakeswitch.py` (main loop, simulated backend), `lifecycle.py` (cfgversion after apply, authkey gate, missed Forget, URL checks), `mactimes.py` (MAC learn times), `rates.py` (port byte rates), `oneoff.py` (locate, restart, upgrade), `cisco.py` (Catalyst backend) with its feature modules `cisco_*.py` (`docs/cisco.md`), `pin.py` (the switch's certificate and host key, pinned on first use), `redact.py` |
 | `cisco/` | Bootstrapping a Catalyst over its console: `base-config.txt`, `console.py`, `setup-switch.sh` |
 | `tools/` | `decode-pcap.py` (decode captured inform traffic, secrets removed), `lab-tests.py` and `lab-shots.js` (tests against a lab controller), `sanitize-replies.py` (scrub recorded controller replies into fixtures) |
 | `tests/` | unit tests, the replay harness `replay.py` with recorded controller sequences in `fixtures/replay/` (`docs/testing.md`) |
@@ -63,11 +65,14 @@ settings are environment variables:
 | `CISCO_ALLOW_RELOAD` | `1` lets the controller's Restart reload the switch (default: logged only) |
 | `CISCO_POWERCYCLE_BOUNCE`, `CISCO_POWERCYCLE_PAUSE` | `1` turns a PoE power-cycle into a link bounce on switches without PoE, down for the pause in seconds (default 5) |
 | `FAKE_CONSOLE` | `0` turns off the SSH console (the Catalyst's CLI for a login with the site's device credentials); default `1` |
+| `FAKE_FORGET_ON_REJECT` | `1` (default): a run of empty-body HTTP 400s on the adopted key (a Forget whose setdefault never arrived) puts the agent back on the default key, pending; `0` only logs a warning (`docs/protocol.md`, "Lifecycle") |
+| `FAKE_CLIENTS` | simulated backend only: this many made-up clients on its connected ports (default 0) |
 | `FAKE_ACCEPT_UPGRADE`, `FAKE_UPGRADE_SILENCE` | `1` makes a firmware upgrade look done: silent for the given seconds (default 90), then the new version (`docs/protocol.md`) |
 
 The container needs `net.ipv4.ip_unprivileged_port_start=0` (its SSH server listens on 22 as a normal user).
 
 Changing `FAKE_MAC` makes a new device: the controller must adopt it again and starts it from default port
 settings. Adoption needs applying paused (`CISCO_APPLY=0`): the agent refuses an adoption with the factory login
-while it applies, because that login is public. Pause applying while re-adopting a switch that carries traffic, restore its port
+while it applies, because that login is public, and an adoption over inform, because it brings default port
+settings. Pause applying while re-adopting a switch that carries traffic, restore its port
 settings in the controller, check the log says "nothing to change", then turn applying back on.
