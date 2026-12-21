@@ -390,6 +390,7 @@ class BackendTest(unittest.TestCase):
         b = self.backend(FakeIOS())
         b.apply(lab_cfg())
         self.assertTrue(os.path.exists(b.applied_file))
+        os.utime(b.applied_file, (time.time() - 3600, time.time() - 3600))   # pushed an hour ago
         b.boot.observe(7200, time.time() - 600)
         sysdata = {"current-time": "2026-12-21T03:00:00+00:00", "boot-time": "2026-12-21T02:56:00+00:00"}
         b.rc.get = lambda path: {"Cisco-IOS-XE-device-hardware-oper:device-system-data": sysdata}
@@ -400,6 +401,18 @@ class BackendTest(unittest.TestCase):
         b._connect = self.backend(fake)._connect
         b.tick()
         self.assertEqual(sum(c.startswith("interface") for c in fake.typed), 12)
+        self.assertFalse(b._reapply)
+
+    def test_record_written_after_the_boot_is_kept(self):
+        # The agent pushed after the boot already (its own reload, cisco_cmd.py): no second full push.
+        b = self.backend(FakeIOS())
+        b.boot.observe(7200, time.time() - 600)
+        b.apply(lab_cfg())
+        sysdata = {"current-time": "2026-12-21T03:00:00+00:00", "boot-time": "2026-12-21T02:56:00+00:00"}
+        b.rc.get = lambda path: {"Cisco-IOS-XE-device-hardware-oper:device-system-data": sysdata}
+        b._read_lldp = lambda: []
+        b.system()
+        self.assertTrue(os.path.exists(b.applied_file))
         self.assertFalse(b._reapply)
 
     def test_verify_pushes_only_the_drifted_port(self):

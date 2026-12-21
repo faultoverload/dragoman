@@ -81,9 +81,9 @@ VLAN membership: each `switch.vlan.N` has a default `mode` for every port (VLAN 
 and `switch.port.P.pvid` sets the native VLAN.
 
 One-off actions arrive as their own messages: PoE power-cycle `{"_type":"cmd","cmd":"power-cycle","port":6}`,
-locate `set-locate` / `unset-locate`, restart `{"_type":"reboot","reboot_type":"soft"}`, firmware upgrade
-`{"_type":"upgrade","version":…,"md5sum":…,"url":…}` (the agent ignores it). Force-provision sends nothing when the
-config is unchanged.
+locate `{"_type":"cmd","cmd":"set-locate"}` / `unset-locate`, restart `{"_type":"reboot","reboot_type":"soft"}`,
+firmware upgrade `{"_type":"upgrade","version":"7.6.11.17272","md5sum":…,"url":…}`. Force-provision sends nothing
+when the config is unchanged.
 
 Spanning tree on 10.6.109: a device-level `stp_version` change is refused (`api.err.SpanningTreeChangeNotAllowed`),
 and the override fields `stp_root_guard` and `stp_loopback_detection` (present in the web app) are dropped on save
@@ -146,3 +146,39 @@ A cage reports `sfp_found`. A port with a module adds `sfp_vendor`, `sfp_part`, 
 inform captures decoded so far (no module with diagnostics among them) only show `sfp_found`, so the other names
 are from the API and unconfirmed in an inform. Top level: `has_temperature`, `general_temperature` (whole degrees C),
 `overheating`, `has_fan`, `fan_level`; a switch without a fan or sensor omits them.
+
+## One-off messages
+
+What the agent does with them (`agent/oneoff.py`; the backend does the hardware part, `docs/cisco.md`):
+
+- Locate: the inform reports `locating: true` from `set-locate` until `unset-locate` or a restart.
+- Restart: the simulated backend resets its uptime; the Catalyst backend reloads only when allowed.
+- Upgrade: ignored by default, so the controller keeps offering the update. With `FAKE_ACCEPT_UPGRADE=1` the agent
+  acts like a device that installed it: no informs for `FAKE_UPGRADE_SILENCE` seconds (default 90; three missed
+  informs show it as disconnected, as during a real upgrade), then an uptime that starts again and the requested
+  version. Nothing is downloaded. The version is kept in `state.json` while `FAKE_VERSION` stays the same.
+  Not yet watched against a controller: whether it clears the pending update without anything else.
+
+## Device SSH
+
+A real device takes the factory login `ubnt` / `ubnt` until it is adopted. The site's device credentials then
+arrive in `system_cfg` and replace it:
+
+    users.status=enabled
+    users.1.name=<site user>
+    users.1.password=$6$...        (SHA-512 crypt)
+    users.1.status=enabled
+    users.2.name=nobody
+    users.2.password=x
+    users.2.shell=/bin/false
+    sshd.auth.passwd=enabled
+
+The agent does the same (`agent/devauth.py`): once a `system_cfg` with a `users.` section has arrived, only its
+enabled accounts with a real crypt hash and a login shell are accepted (the hash is verified with passlib), and
+`sshd.auth.passwd=disabled` refuses passwords. `setdefault` brings the factory login back. A `system_cfg` with no
+`users.` lines leaves the factory login in place.
+
+Commands are parsed for `set-adopt` / `set-inform` and answered with exit 0, whatever the login. An interactive
+session (a shell request, as from the controller's debug console or an admin's `ssh`) gets the backend's console,
+and only after a login with the site's credentials; the factory login gets a one-line refusal. The simulated
+backend has no console. Not yet watched: what the controller's debug console sends once connected.

@@ -68,7 +68,7 @@ blocks that went through are recorded. `CISCO_APPLY=0` logs the commands instead
 | IGMP snooping per VLAN | `ip igmp snooping vlan N` / `no ip igmp snooping vlan N`, `... immediate-leave`, `... querier address <ip>` |
 | (always) | `lldp run`; `switchport nonegotiate` on every port (no DTP toward UniFi switches) |
 
-Logged, not translated yet: locate and power-cycle, DHCP guard server addresses (IOS trusts ports, not servers;
+Logged, not translated yet: DHCP guard server addresses (IOS trusts ports, not servers;
 snooping with the uplink trusted is the nearest match), 802.1X (needs a RADIUS server, a key the agent would have
 to print to log, and per-port modes that can lock clients out), and IGMP report suppression / unknown-multicast
 flooding.
@@ -76,6 +76,15 @@ flooding.
 Not saved by default: saving is the operator's decision. With `CISCO_SAVE=1` the agent runs `write memory` after
 every push IOS took without an error, never after a partial one. Unsaved, a reboot returns the switch to its
 startup config; the agent notices and pushes everything again (Drift, below).
+
+On a switch whose uplink is a UniFi switch, turn off `lldp transmit` and `cdp enable` on the uplink: otherwise the
+UniFi switch lists the Catalyst's chassis MAC as an unknown neighbour. The agent still reads the UniFi switch from
+LLDP (receive stays on). One port MAC remains visible to the controller as a client without an IP: the source of
+the Catalyst's spanning-tree frames on the uplink.
+
+Under rapid-PVST the Catalyst agrees with UniFi's RSTP only on VLAN 1 and is its own root for every other VLAN;
+harmless on a single link, wrong with two. Use `CISCO_STP_MODE=mst` on a Catalyst with more than one path to UniFi
+switches.
 
 ## Aggregation and mirroring
 
@@ -124,15 +133,6 @@ option`, `ip dhcp snooping trust`, `no ip dhcp snooping vlan 1-4094`, `ip igmp s
 `ip igmp snooping vlan N querier address <ip>`. `ip igmp snooping vlan N querier` without an address is accepted
 but does not appear in the running config, so it is not sent.
 
-
-On a switch whose uplink is a UniFi switch, turn off `lldp transmit` and `cdp enable` on the uplink: otherwise the
-UniFi switch lists the Catalyst's chassis MAC as an unknown neighbour. The agent still reads the UniFi switch from
-LLDP (receive stays on). One port MAC remains visible to the controller as a client without an IP: the source of
-the Catalyst's spanning-tree frames on the uplink.
-
-Under rapid-PVST the Catalyst agrees with UniFi's RSTP only on VLAN 1 and is its own root for every other VLAN;
-harmless on a single link, wrong with two. Use `CISCO_STP_MODE=mst` on a Catalyst with more than one path to UniFi
-switches.
 
 ## Port policy
 
@@ -242,6 +242,28 @@ UniFi's: FWD forwarding, LRN learning, BLK/LIS/BKN discarding (the only state Un
 rapid-PVST a port has one entry per VLAN; the port table shows the one that forwards least, then the lowest
 VLAN. A down port is `disabled`.
 
+## One-off commands
+
+`agent/cisco_cmd.py`, proven on the 3850-12XS (16.12.07) with the agent's own code:
+
+| Controller | Catalyst |
+|---|---|
+| Locate on / off | `hw-module beacon on switch N` / `... off switch N` in config mode, for each stack member that holds a mapped port. Not part of the running config, so nothing to undo. `show beacon all` reads the state; the 3850-24T answers `NOT SUPPORTED` (no beacon LED), and the agent then only logs |
+| PoE power-cycle | no PoE on these switches: logged. With `CISCO_POWERCYCLE_BOUNCE=1` the link is bounced instead: `shutdown`, `CISCO_POWERCYCLE_PAUSE` seconds (default 5), `no shutdown`, each in its own session so a dropped session cannot leave the port down. Never on the uplink or a port that is already shut down |
+| Restart | logged. With `CISCO_ALLOW_RELOAD=1`: `reload`, answering `no` to "System configuration has been modified. Save?" and Enter to `[confirm]`; the agent forgets its applied record and pushes the controller's config again once RESTCONF answers |
+| SSH console (device debug console) | the Catalyst's CLI through the agent, behind a banner that says what it is, with the agent's Catalyst account |
+
+On the 3850 `hw-module beacon` exists only in config mode (exec-mode `hw-module` has no `beacon`), and takes
+`on|off` before `switch N`.
+
+The reload dialog is from IOS documentation and the unit tests' fake CLI, not the hardware: reloading either lab
+switch was off limits. Allow it only on a switch whose startup config brings its management address back, or the
+agent cannot reach it afterwards.
+
+The console passes keystrokes through raw, so `?` help, completion and line editing are IOS's own. IOS ignores
+window-size changes; the size the session started with stays. The account is the agent's, at full privilege: the
+console is offered only to a login with the site's device credentials (`docs/protocol.md`, "Device SSH").
+
 ## Kinks
 
 - PoE: the tested Catalysts have none, so `poe=…` lines are ignored. A PoE-powered UniFi switch cannot sit behind
@@ -286,8 +308,8 @@ error with the next command. Behaviour proven on the 3850-12XS (16.12.07):
   over several `allowed vlan add` lines. `spanning-tree mode` is always shown, even after `no spanning-tree mode`.
   In VTP server mode (the default) VLANs are not in the running config at all, so VLANs are checked against
   `show vlan brief`. Lines are compared per setting (one value per family, such as the mode or the native VLAN),
-  so order and IOS's own spelling do not matter. A line the agent never writes (`no cdp enable` on an uplink, a
-  hand-made `shutdown`) is not drift.
+  so order and IOS's own spelling do not matter. A line the agent never writes (`no cdp enable` on an uplink) is
+  not drift; a hand-made `shutdown` is, since the agent writes `no shutdown` on every port UniFi has enabled.
 - **No loops.** If a block shows the same difference again right after a clean re-push, IOS writes that line
   differently from the agent, or keeps refusing it. The block is logged once and left alone until its desired
   lines change.

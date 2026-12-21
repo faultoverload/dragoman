@@ -9,8 +9,8 @@ make them differ: a reboot of a switch whose config was never saved, and a chang
     family, with what the controller's config renders to. IOS leaves defaults out (`speed auto`, `switchport
     access vlan 1`, priority 32768) and rewrites VLAN lists (`1,20-22`, `allowed vlan add`), so both sides are
     normalised first. Only blocks that differ are pushed again.
-Only what the translator renders is compared: a line the agent never writes (`no cdp enable` on an uplink, a
-hand-made `shutdown`) is not drift.
+Only what the translator renders is compared: a line the agent never writes (`no cdp enable` on an uplink) is not
+drift.
 """
 
 import datetime

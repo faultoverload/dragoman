@@ -31,6 +31,7 @@ import cisco_portpolicy as policy
 import cisco_lagmirror as lagmirror
 import cisco_site
 import cisco_telemetry
+import cisco_cmd
 
 log = logging.getLogger("fakeswitch.cisco")
 
@@ -254,12 +255,14 @@ class CiscoBackend:
         self._rows = None
         self._psu = {}
         self.tel = cisco_telemetry.Telemetry(self.rc)
+        self.cmd = cisco_cmd.Commands(self)   # locate, power-cycle, reload, console
         log.info("cisco backend: %s, %d ports mapped, apply %s, spanning tree %s", self.host, len(self.ports),
                  "ON" if self.apply_enabled else "off (dry run)", self.stp_mode)
 
     # --- read side -------------------------------------------------------------------------------------
     def tick(self):
         # Between informs, not inside one: the main loop does not catch exceptions from tick().
+        self.cmd.tick()
         try:
             if self._reapply and self._cfg:
                 # Retried each tick while the session breaks (the switch may still be coming up); lines IOS refuses
@@ -444,7 +447,7 @@ class CiscoBackend:
 
     def apply(self, system_cfg):
         """Push what changed since the last apply. Returns what _send returns, or True when nothing was sent."""
-        self._cfg = system_cfg
+        self._cfg = self.cmd.last_cfg = system_cfg
         desired, notes = self._render(system_cfg)
         for n in notes:
             log.info("translator: %s", n)
@@ -485,6 +488,13 @@ class CiscoBackend:
         return not failed
 
     def _rebooted(self, uptime):
+        try:
+            if os.path.getmtime(self.applied_file) > self.boot.boot:
+                # The agent pushed after that boot already (a reload it ran itself, cisco_cmd.py): the record holds.
+                log.info("drift: %s booted %d s ago and has been pushed to since", self.host, uptime)
+                return
+        except OSError:
+            pass
         log.info("drift: %s booted %d s ago; it runs its startup config now, so the applied record is dropped and "
                  "the whole config is pushed again", self.host, uptime)
         try:
@@ -557,4 +567,10 @@ class CiscoBackend:
             return results, failed, saved
 
     def command(self, reply):
-        log.info("cmd %s: not translated for Cisco yet", reply.get("cmd"))
+        self.cmd.command(reply)
+
+    def reboot(self, reply):
+        return self.cmd.reboot(reply)
+
+    async def shell(self, process):
+        await self.cmd.console(process)

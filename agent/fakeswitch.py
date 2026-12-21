@@ -22,7 +22,9 @@ import urllib.request
 
 import cisco_lagmirror as lagmirror
 import inform
+import oneoff
 import sshd
+from devauth import DeviceAuth
 from redact import redact
 
 INFORM_URL = os.environ.get("INFORM_URL", "http://controller:8080/inform")
@@ -46,6 +48,8 @@ FLAGS = inform.ENCRYPTED | inform.GCM | inform.ZLIB
 log = logging.getLogger("fakeswitch")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 BOOT = time.time()
+DEVICE = oneoff.Device(VERSION)   # locate flag, pretended upgrades
+AUTH = DeviceAuth()               # the SSH login: factory until the controller's config names the site's
 
 
 def load_state():
@@ -167,13 +171,14 @@ def payload(state, ports, ip):
     now = time.time()
     table = ports.table()
     real = ports.system()
-    uptime = real.get("uptime", int(now - BOOT))
+    uptime = DEVICE.uptime(real.get("uptime", int(now - BOOT)), now)
     mem_total, mem_used = real.get("mem_total", 134217728), real.get("mem_used", 52428800)
     poe_used = sum(float(p.get("poe_power", 0)) for p in table)
     adopted = state["adopted"]
     serial = MAC.replace(":", "").upper()
     return with_environment({
-        "mac": MAC, "serial": serial, "model": MODEL, "model_display": MODEL_DISPLAY, "version": VERSION,
+        "mac": MAC, "serial": serial, "model": MODEL, "model_display": MODEL_DISPLAY,
+        "version": DEVICE.version(state),
         "hostname": HOSTNAME, "ip": ip, "netmask": "255.255.255.0", "inform_url": state["inform_url"],
         "default": not adopted, "state": 2 if adopted else 1, "discovery_response": False,
         "cfgversion": state["cfgversion"], "cfgversion_effective": state["cfgversion"],
@@ -184,7 +189,8 @@ def payload(state, ports, ip):
         "uptime": uptime, "time": int(now), "time_ms": int((now % 1) * 1000),
         "inform_min_interval": 15, "uplink": "eth0", "isolated": False, "internet": True,
         "has_fan": True, "fan_level": 40, "has_temperature": True, "general_temperature": 41,
-        "has_speaker": False, "has_eth1": False, "overheating": False, "locating": False, "dualboot": True,
+        "has_speaker": False, "has_eth1": False, "overheating": False, "locating": DEVICE.locating,
+        "dualboot": True,
         "total_max_power": 400, "poe_power_used": f"{poe_used:.2f}", "stp_priority": 32768,
         "root_switch": MAC, "port_table": table, "lldp_table": ports.lldp(), "mac_table": [],
         "if_table": [{"name": "eth0", "mac": MAC, "ip": ip, "netmask": "255.255.255.0", "up": True,
@@ -257,6 +263,7 @@ def handle(reply, state, backend):
                 save_text(f"{key}.txt", reply[key])
                 log.info("saved %s (%d lines)", key, reply[key].count("\n") + 1)
         if isinstance(reply.get("system_cfg"), str):
+            AUTH.configure(reply["system_cfg"])
             try:
                 backend.apply(reply["system_cfg"])
             except Exception as exc:   # a failed push must not stop the informs
@@ -268,17 +275,26 @@ def handle(reply, state, backend):
         log.info("controller asked for factory defaults: forgetting the adoption")
         state.update({"authkey": inform.DEFAULT_KEY, "cfgversion": "?", "adopted": False, "inform_url": INFORM_URL})
         save_state(state)
+        AUTH.reset()
+        DEVICE.note_restart()
         return 5
     if kind == "upgrade":
-        log.info("upgrade to %s requested: ignored (fake firmware)", reply.get("version"))
-        return 10
+        wait = DEVICE.upgrade(reply, state)
+        save_state(state)
+        return wait
     if kind == "reboot":
         global BOOT
-        log.info("reboot requested: uptime reset")
-        BOOT = time.time()
+        if hasattr(backend, "reboot"):   # real hardware decides for itself (cisco: CISCO_ALLOW_RELOAD)
+            if backend.reboot(reply):
+                DEVICE.note_restart()
+        else:
+            log.info("reboot requested: uptime reset")
+            BOOT = time.time()
+            DEVICE.note_restart()
         return 10
     if kind == "cmd":
         log.info("cmd %s received", reply.get("cmd"))
+        DEVICE.note_cmd(reply)
         backend.command(reply)
         return 5
     log.info("unhandled reply type %r (keys %s)", kind, sorted(reply))
@@ -316,10 +332,12 @@ def main():
         # apply was off until now, gets the controller's settings without waiting for the next change).
         try:
             with open(saved) as fh:
-                ports.apply(fh.read())
+                text = fh.read()
+            AUTH.configure(text)
+            ports.apply(text)
         except Exception as exc:
             log.info("backend apply at start failed: %s", exc)
-    sshd.start(on_adopt, STATE_DIR)
+    sshd.start(on_adopt, STATE_DIR, auth=AUTH, shell=getattr(ports, "shell", None))
     log.info("fake %s %s at %s, adopted=%s", MODEL, MAC, INFORM_URL, state["adopted"])
     wait = 1
     while True:
