@@ -1,0 +1,62 @@
+# unifi-switch-bridge
+
+Run a non-Ubiquiti switch from a UniFi Network controller, as if it were a UniFi switch.
+
+An agent speaks UniFi's device protocol to the controller (inform, adoption, configuration) and drives the real
+switch behind it: it reports the switch's ports, counters, MAC table and LLDP neighbours, and turns the
+controller's configuration into the switch's own commands. The controller adopts it, shows it in its device list
+and topology, and pushes VLAN, port and spanning-tree changes to it like to any of its own switches.
+
+Status: working against a UniFi Network 10.6 lab controller and a UDM Pro on Network 11.2, with two Cisco
+Catalyst 3850s behind it (a 3850-24T posing as a USW Pro 24, a 3850-12XS as a USW Pro Aggregation), including
+production traffic through the 24T. An OpenWrt backend for Realtek RTL930x switches is the next target.
+
+This is private work. The agent impersonates Ubiquiti devices to Ubiquiti's software, which their terms may not
+allow; keep it off anything public.
+
+## How it works
+
+1. **Inform.** The agent POSTs an encrypted status report to the controller's `:8080/inform` every few seconds, in
+   the same packet format and with the same fields a real switch sends (`docs/protocol.md`).
+2. **Adoption.** An unadopted device reports with the well-known default key. When an admin presses Adopt, the
+   controller logs in to the device over SSH with the factory login and runs `syswrapper.sh set-adopt <url>
+   <key>`; the agent runs a small SSH server that accepts exactly that.
+3. **Configuration.** The controller answers informs with `setparam` messages carrying `system_cfg`, about 400
+   lines of `key=value` settings. A backend translates what it understands and applies the difference to the
+   switch (`docs/cisco.md` for the Catalyst backend).
+4. **State.** The backend reads the switch on every inform: link, speed, counters, MAC table, LLDP neighbours,
+   uptime, CPU, memory. The controller shows them as the device's own.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `agent/` | The agent and its Dockerfile: `inform.py` (packet format), `sshd.py` (adoption), `fakeswitch.py` (main loop, simulated backend), `cisco.py` (Catalyst backend), `redact.py` |
+| `cisco/` | Bootstrapping a Catalyst over its console: `base-config.txt`, `console.py`, `setup-switch.sh` |
+| `tools/` | `decode-pcap.py` (decode captured inform traffic, secrets removed), `lab-tests.py` and `lab-shots.js` (tests against a lab controller) |
+| `docs/` | `protocol.md`, `cisco.md`, `testing.md` |
+
+## Running the agent
+
+Build `agent/` as an image and run one container per switch next to (or with a route to) the controller. All
+settings are environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `INFORM_URL` | `http://<controller>:8080/inform` |
+| `STATE_DIR` | where the agent keeps its key, the controller's config texts and its message log (mount a volume) |
+| `FAKE_MAC` | the device's identity. Use a Ubiquiti OUI: recent Protect releases refuse other prefixes and Network may follow. Derive the low three bytes from something stable, e.g. a hash of the switch's serial |
+| `FAKE_MODEL`, `FAKE_MODEL_DISPLAY`, `FAKE_SYSID`, `FAKE_VERSION` | which UniFi model it poses as (`docs/testing.md` has tested choices) |
+| `FAKE_HOSTNAME` | initial name |
+| `FAKE_IP` | the address to report, when the controller cannot reach the container's own (publish the SSH port 22 there for adoption) |
+| `FAKE_BACKEND` | `sim` (made-up traffic) or `cisco` |
+| `CISCO_HOST`, `CISCO_USER`, `CISCO_PW` | the Catalyst's management address and login (keep the password in a secrets file) |
+| `CISCO_PORTS` | port map, UniFi port 1 first, e.g. `Gi1/0/1-24,Te1/1/3-4` |
+| `CISCO_UPLINK` | UniFi port number of the uplink (optional; default: the up port with the most learned MACs) |
+| `CISCO_APPLY` | `1` applies translated config, `0` only logs the commands it would send |
+
+The container needs `net.ipv4.ip_unprivileged_port_start=0` (its SSH server listens on 22 as a normal user).
+
+Changing `FAKE_MAC` makes a new device: the controller must adopt it again and starts it from default port
+settings. Pause applying (`CISCO_APPLY=0`) while re-adopting a switch that carries traffic, restore its port
+settings in the controller, check the log says "nothing to change", then turn applying back on.

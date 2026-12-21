@@ -1,0 +1,35 @@
+! Base config for a Catalyst 3850 driven by the agent (docs/cisco.md). Sent over the console by console.py with
+! the placeholders filled in by setup-switch.sh. It is not saved ("write memory" is left to the operator), so a
+! power-cycle returns the switch to its startup config. {MGMT} goes on the management port Gi0/0 (Mgmt-vrf, the
+! agent's path to the switch), {DATA} on Vlan1 (optional test traffic). After "aaa new-model" the console asks
+! for a login too; console.py answers it.
+enable
+terminal length 0
+configure terminal
+hostname {HOST}
+ip domain name lab.invalid
+no ip domain lookup
+username {USER} privilege 15 algorithm-type scrypt secret {PASSWORD}
+aaa new-model
+aaa authentication login default local
+aaa authorization exec default local
+interface GigabitEthernet0/0
+ vrf forwarding Mgmt-vrf
+ ip address {MGMT} 255.255.255.0
+ no shutdown
+interface Vlan1
+ ip address {DATA} 255.255.255.0
+ no shutdown
+crypto key generate rsa modulus 2048 label lab-ssh
+ip ssh version 2
+ip ssh rsa keypair-name lab-ssh
+line vty 0 15
+ transport input ssh
+ip http secure-server
+ip http authentication local
+no ip http server
+netconf-yang
+restconf
+end
+show ip interface brief | include Gig.*0/0|Vlan1
+show netconf-yang status
