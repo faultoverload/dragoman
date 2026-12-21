@@ -352,6 +352,18 @@ class BackendHoldTest(unittest.TestCase):
         b.adopted()
         self.assertTrue(b.first.held)
 
+    def test_config_of_the_earlier_adoption_is_not_checked_after_a_new_one(self):
+        # The switch runs the config it had before a Forget: checked against the switch it would release the hold
+        # (found on the 12XS: the held check ran on it a second after set-adopt and decided not to seed the name).
+        b = self.backend(running=RUNNING)
+        b._cfg = SEEDED
+        b.first.release()
+        b.adopted()
+        b._reconcile = mock.Mock()
+        b.tick()
+        b._reconcile.assert_not_called()
+        self.assertTrue(b.first.held)
+
     def test_unreadable_switch_sends_nothing(self):
         b = self.backend()
 
@@ -430,6 +442,16 @@ class AgentAdoptionHookTest(unittest.TestCase):
         backend.adopted.assert_called_once_with()
         fakeswitch.handle(reply, state, backend)   # already adopted: a new key alone is no adoption
         backend.adopted.assert_called_once_with()
+
+    def test_a_new_adoption_drops_the_earlier_config(self):
+        saved = os.path.join(self.tmp.name, "system_cfg.txt")
+        with open(saved, "w") as fh:
+            fh.write("switch.port.1.name=from the forgotten adoption\n")
+        state = {"authkey": "1" * 32, "cfgversion": "old", "adopted": True, "pending_cfg": {"cfgversion": "old"}}
+        fakeswitch.adopted(mock.Mock(), state)
+        self.assertFalse(os.path.exists(saved))
+        self.assertEqual(state["cfgversion"], "?")
+        self.assertNotIn("pending_cfg", state)
 
 
 if __name__ == "__main__":

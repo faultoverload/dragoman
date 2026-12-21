@@ -342,15 +342,16 @@ class CiscoBackend:
         # Between informs, not inside one: the main loop does not catch exceptions from tick().
         self.cmd.tick()
         try:
+            cfg = self._cfg   # read once: an adoption on the SSH thread clears it
             if self.first.held:
                 # The held config is checked again once a minute: the switch or the controller may have changed.
-                if self._cfg and time.time() - self._held_t >= HELD_RECHECK:
-                    self._reconcile(self._render(self._cfg)[0])
-            elif self._reapply and self._cfg:
+                if cfg and time.time() - self._held_t >= HELD_RECHECK:
+                    self._reconcile(self._render(cfg)[0])
+            elif self._reapply and cfg:
                 # Retried each tick while the session breaks (the switch may still be coming up); lines IOS refuses
                 # are left to the next verification.
-                self._reapply = self.apply(self._cfg) is None
-            elif self.verify_every and self._cfg and time.time() - self._verify_t >= self.verify_every:
+                self._reapply = self.apply(cfg) is None
+            elif self.verify_every and cfg and time.time() - self._verify_t >= self.verify_every:
                 self.verify()
         except Exception as exc:
             log.info("drift check failed: %s", exc)
@@ -645,7 +646,10 @@ class CiscoBackend:
         self._lags = lagmirror.members_from_record(record, self.ports)
 
     def adopted(self):
-        """The agent was just adopted (fakeswitch.py): hold the controller's first config (seed.py)."""
+        """The agent was just adopted (fakeswitch.py): hold the controller's first config (seed.py). The config
+        kept from an earlier adoption is dropped: the switch usually runs it, so checked against the switch it
+        would release the hold before the new controller's own (default) config arrives."""
+        self._cfg = None
         self.first.adopted()
         self._held_seen, self._held_t = None, 0
         if self.seeder:

@@ -33,6 +33,11 @@ lines are pushed; from then on the controller's configs are applied as always.
 
 A state directory without `first-push.json` counts as held only if it has no applied record either, so an agent
 that ran before this existed is not held when it is upgraded. A Forget followed by a new adoption holds again.
+An adoption also drops the config kept from the earlier one (`system_cfg.txt` and the backend's copy) and reports
+no cfgversion until the new controller's config arrives: the switch usually runs that old config, so the
+once-a-minute check would otherwise find it matching and end the hold before the new controller's defaults came
+in. Found on the 3850-12XS: the first check ran on the old config a second after `set-adopt`, held it only because
+of ports changed by hand, and skipped seeding the device name because the old config had one.
 
 ## Seeding
 

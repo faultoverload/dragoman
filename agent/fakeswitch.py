@@ -297,7 +297,7 @@ def take_mgmt(mgmt, state, backend):
                 log.info("adoption over inform refused: %s", reason)
                 return False
             state["authkey"], state["adopted"] = key, True
-            adopted(backend)
+            adopted(backend, state)
             log.info("adoption over inform: new key received")
         else:
             log.info("mgmt_cfg carries another authkey while this device is adopted: ignored (only a device on the "
@@ -334,9 +334,16 @@ def answered(status, body_len, sent_key, state, backend):
         handle({"_type": "setdefault", "_reason": "missed Forget: HTTP 400 run on the adopted key"}, state, backend)
 
 
-def adopted(backend):
-    """Tell the backend about a new adoption: one that drives a real switch holds the controller's first config
-    until it matches the switch (seed.py)."""
+def adopted(backend, state):
+    """A new adoption. The config kept from an earlier one is not this controller's: it is deleted, so a restart
+    does not apply it, and the device reports no cfgversion until the new controller's config arrives. A backend
+    that drives a real switch then holds that first config until it matches the switch (seed.py)."""
+    try:
+        os.remove(os.path.join(STATE_DIR, "system_cfg.txt"))
+    except FileNotFoundError:
+        pass
+    state["cfgversion"] = "?"
+    state.pop("pending_cfg", None)
     hook = getattr(backend, "adopted", None)
     if hook:
         hook()
@@ -447,7 +454,7 @@ def main():
             if key:
                 state["authkey"] = key
                 state["adopted"] = True
-                adopted(ports)
+                adopted(ports, state)
             save_state(state)
         log.info("adoption over SSH: inform url set, new key %s", "received" if key else "not sent")
         adopt_now.set()
