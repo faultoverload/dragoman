@@ -10,7 +10,8 @@ control, MTU and every counter of each mapped port. Also `Cisco-IOS-XE-matm-oper
 long, `GigabitEthernet1/0/11`), and once a minute `Cisco-IOS-XE-lldp-oper` (neighbours from
 `lldp-intf-details`, which has the neighbour's chassis MAC; `lldp-entry` does not), `device-hardware-oper` (uptime, as
 `current-time` minus `boot-time`: both are on the switch's clock, which is often wrong), `process-cpu-oper`,
-`memory-oper`. Spanning-tree state per port, once a minute (below).
+`memory-oper`. Spanning-tree state per port, err-disabled ports, storm-control and port-security state and the
+port-channels, once a minute in one SSH session (below).
 
 A MAC entry carries no learn time on a Catalyst: it is reported with `age` 0 and the agent's tracker adds
 `uptime`, the time since it first saw the address on that port (`docs/protocol.md`, "MAC table times"). A failed
@@ -40,7 +41,17 @@ fitted.
 
 Still not read, so still made up: `autoneg` (the oper
 `auto-negotiate` leaf says `false` for a gigabit port that `show interfaces status` shows as `a-full a-1000`, so it
-is not trusted), `satisfaction`, `anomalies`, the capability masks, and `dot1x`.
+is not trusted) and `dot1x`. `satisfaction` is computed from the counters, `anomalies` and `error_disabled` come from
+the CLI (Alerts and aggregation state, below), and the capability masks from what the translator honours
+(`docs/protocol.md`, "Capabilities": the Catalyst claims `fw_caps` 1025, `feature_caps` 533452, `stp_caps` 3,
+`storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 for its sensor-backed `overheating`, and channels up to half
+its mapped ports).
+
+Found while checking counters, not fixed here: on IOS-XE 16.12 the oper model's `in-unicast-pkts` is the total of
+packets received (it equals the CLI's "packets input"), and `in-broadcast-pkts` includes the multicasts (CLI:
+"Received 1291 broadcasts (639 multicasts)"); the same holds for output. The agent adds the three, so `rx_packets`
+and `tx_packets` are too high by the broadcasts and multicasts, and `rx_broadcast` / `tx_broadcast` include the
+multicasts. Seen on both switches.
 
 The inform is built from reads that are cached or run in about two seconds, so a slow or failed read costs one
 poll's data, not the inform: a failed interface read re-sends the previous table, and a failed environment or
@@ -121,11 +132,17 @@ switches.
   mirror whose source is not a mapped port (logged), and more sessions than the switch allows (IOS refuses; the
   agent retries).
 
-Reporting: the port table is read back from the last applied config, no extra state. The aggregation master carries
-`aggregate_num_ports` and `lag_idx`, each other member `aggregated_by` (the master's port number) and `lag_idx`.
-These are the fields the controller's own web code reads (`aggregated_by`, `aggregate_num_ports`, `lag_idx`); they
-were found there, not captured from a real switch, and the simulated switch reports them too (not yet seen on a
-running controller). Link state is still each port's own.
+Reporting: from `show etherchannel summary` and `show lacp neighbor`, once a minute (below); until the first read,
+from the last applied config. Every member carries `lag_member` and `lag_idx`, each member but the lowest
+`aggregated_by` (the lowest member's port number), and the lowest member `aggregate_num_ports`, `lacp_state` (per
+member: `member_port`, `speed`, `active` = IOS bundled it, flag `P`) and `partner_system_id` when a partner answered.
+A channel made by hand on the switch is reported too: it is what the switch does. Link state is each port's own.
+Seen on the lab controller (Network 10.6.109) with a scratch agent on the 3850-12XS and a channel on two ports
+without links (`Po7(SD)`, members `(D)`): it stored `lag_member`, `aggregate_num_ports` 2 and both `lacp_state`
+rows (`active: false`, speed 0), and replaced `aggregated_by` with `false`: the controller computes that field from
+its own port overrides, so it only shows an aggregation that UniFi configured. No LACP partner was available, so
+`partner_system_id` and an `active: true` row are tested against the documented `show lacp neighbor` layout only.
+The simulated switch reports the config-side fields, without `lacp_state`.
 
 ## Port disable and site settings
 
@@ -232,9 +249,11 @@ Decisions:
   makes a trunk an edge. UniFi's default port profile allows all VLANs, which the translator renders as a trunk:
   such a port still waits about 30 s after link-up (listening, learning) unless the port is set to edge or its
   tagged VLANs are blocked.
-- **BPDU guard recovery.** A guarded port that hears a BPDU goes err-disabled, and UniFi has no control to bring
-  it back, so IOS re-enables it after its recovery interval (300 s by default) and the guard trips again if the
-  BPDUs persist. The recovery line is on while any port has the guard and off otherwise.
+- **BPDU guard recovery.** A guarded port that hears a BPDU goes err-disabled. The controller shows that as an
+  alert with a Re-enable action, but on 10.6.109 it lets Re-enable through only for a switch that claims loop
+  protection, which the agent does not (Alerts and aggregation state, below). So IOS re-enables the port after its
+  recovery interval (300 s by default) and the guard trips again if the BPDUs persist. The recovery line is on
+  while any port has the guard and off otherwise.
 - **STP off on a port** becomes BPDU filter: the port neither sends nor listens to BPDUs and forwards at once.
   Caveat: a loop through such a port is never detected, exactly as on a UniFi switch with STP off on the port.
 - **Priority** is sent only if IOS takes it (multiples of 4096 up to 61440); anything else is logged.
@@ -270,7 +289,9 @@ VLAN. A down port is `disabled`.
 | Locate on / off | `hw-module beacon on switch N` / `... off switch N` in config mode, for each stack member that holds a mapped port. Not part of the running config, so nothing to undo. `show beacon all` reads the state; the 3850-24T answers `NOT SUPPORTED` (no beacon LED), and the agent then only logs |
 | PoE power-cycle | the controller sends it only for a port that reports PoE: posing as a USW Pro Aggregation, the lab controller refuses it with `api.err.InvalidTargetPort` and nothing reaches the agent. If it arrives: no PoE on these switches, logged. With `CISCO_POWERCYCLE_BOUNCE=1` the link is bounced instead: `shutdown`, `CISCO_POWERCYCLE_PAUSE` seconds (default 5), `no shutdown`, each in its own session so a dropped session cannot leave the port down. Never on the uplink (`CISCO_UPLINK`, or the detected one; a channel's MACs count for its lowest member), a port that is already shut down, or before the first port table read, when the uplink is not known yet |
 | Restart | logged. With `CISCO_ALLOW_RELOAD=1`: `reload`, answering `no` to "System configuration has been modified. Save?" and Enter to `[confirm]`; the agent forgets its applied record and pushes the controller's config again once RESTCONF answers |
-| SSH console (device debug console) | the Catalyst's CLI through the agent, behind a banner that says what it is, with the agent's Catalyst account |
+| Re-enable an err-disabled port (`port-recovery`, `port`) | only if `show interfaces status err-disabled` lists the port at that moment: `shutdown`, `no shutdown`, then the list is read again and the result logged; the port's state is read again at the next inform. Runs whatever `CISCO_APPLY` says, like locate. The controller sends it only in the case described under Alerts |
+| Reset stats (`clear-counters` with `port`, `clear-all-counters`) | `clear counters <port>` / `clear counters`, answering `[confirm]` with Enter. The RESTCONF counters follow at once (in-octets 0 on the next read) |
+| SSH console (`FAKE_CONSOLE=1` only) | the Catalyst's CLI through the agent, behind a banner that says what it is, with the agent's Catalyst account. Not the controller's debug console, which is a WebRTC session (`build-ssh-session`) the agent does not offer: off by default |
 
 On the 3850 `hw-module beacon` exists only in config mode (exec-mode `hw-module` has no `beacon`), and takes
 `on|off` before `switch N`.
@@ -286,6 +307,45 @@ only on a switch whose startup config brings its management address back, or the
 The console passes keystrokes through raw, so `?` help, completion and line editing are IOS's own. IOS ignores
 window-size changes; the size the session started with stays. The account is the agent's, at full privilege: the
 console is offered only to a login with the site's device credentials (`docs/protocol.md`, "Device SSH").
+
+## Alerts and aggregation state
+
+`agent/cisco_portstate.py`. The once-a-minute SSH session that reads `show spanning-tree` (Spanning tree, above)
+also runs `show interfaces status err-disabled`, `show storm-control`, `show port-security`, `show etherchannel
+summary` and `show lacp neighbor`. A command IOS refuses keeps the last reading of its part; before the first read
+nothing is reported.
+
+| Port table | Source | Rule |
+|---|---|---|
+| `error_disabled`, `error_disabled_reason` | `show interfaces status err-disabled` | Only for cause `bpduguard` (2) and `loopback` (1, IOS's keepalive loop detection). Any other cause (storm-control, psecure-violation, link-flap, ...) is logged and not sent |
+| `anomalies` 1, 2 (4) | `show storm-control` | While the Filter State of the port's broadcast (B) or multicast (M) row reads `Blocking`, i.e. IOS is filtering a storm right now. 4 for an unknown-unicast (UU) row, which the agent never configures; IOS's `U` (all unicast) is not mapped |
+| `anomalies` 256 | `show port-security` | When the port's SecurityViolation count grew since the last read (`violation restrict` drops and counts). A first read or a count that went down sets nothing |
+| `satisfaction`, `satisfaction_reason` | counters | 100, less 10 (bit 1) once the port has dropped packets, less 15 (bit 2) once it has counted errors, up or down; as a USW-Pro-24-PoE scores its ports (`docs/protocol.md`) |
+| aggregation fields | `show etherchannel summary`, `show lacp neighbor` | Aggregation and mirroring, above |
+
+Why only two causes: the lab controller (10.6.109) turns `error_disabled` into an alert by `error_disabled_reason`:
+2 raised "BPDU_GUARD_TRIGGERED" (`custom_anomalies` 2048), 1 raised "Loop Protection Triggered" (512), and a port
+with `error_disabled` and no reason also raised "Loop Protection Triggered". A storm-control err-disable reported
+that way would be a false loop alert. When the port is no longer err-disabled the alert goes to `STALED` by itself.
+
+Re-enable (`port-recovery`): on 10.6.109 the controller answers the UI's Re-enable (`cmd/devmgr port-recovery`
+with `port_idx`) with `api.err.NotSupported` unless the device claims `KEEPALIVE_LOOP_PROTECTION` in
+`feature_caps`, and with `api.err.InvalidTargetPort` for a port that does not report `error_disabled`. The agent
+does not claim loop protection (it does not translate `switch.port.N.keepalive`), so today the Re-enable button
+does not reach it and IOS's errdisable recovery brings a BPDU-guarded port back. The handler is there for when it
+does: proven end to end on the lab controller with a scratch agent on the 3850-12XS that claimed the loop-protection
+bit and reported the 12XS's one err-disabled port (Te2/0/1, err-disabled by storm-control from an earlier link) as
+BPDU guard, both only in that scratch copy. Re-enable arrived as `{"cmd": "port-recovery", "port": 1}`, the agent
+found the port in the err-disabled list, sent `shutdown` / `no shutdown`, and the port read `notconnect` with its
+running config unchanged; on the next read the controller dropped `error_disabled` and the alert went to `STALED`.
+No port on the 12XS could be err-disabled again for a BPDU-guard capture (no links), so the BPDU-guard and
+loopback mappings are tested against IOS's documented cause names only.
+
+Reset stats: the UI's per-port and whole-switch Reset Stats are `cmd/devmgr clear-switch-port-counters`
+(`port_idx`) and `clear-switch-counters`; the device receives `{"cmd": "clear-counters", "port": N}` and
+`{"cmd": "clear-all-counters"}` (captured on 10.6.109). Proven on the 12XS through the lab controller: Te2/0/1's
+counters (111255 octets in) read 0 on RESTCONF and in the controller's port table after the first, and "Last
+clearing of show interface counters" moved on every port after the second.
 
 ## Sessions
 

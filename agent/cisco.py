@@ -33,6 +33,7 @@ import cisco_site
 import cisco_telemetry
 import cisco_cmd
 import pin
+import cisco_portstate
 
 log = logging.getLogger("fakeswitch.cisco")
 
@@ -267,6 +268,13 @@ def mbps(speed_bps):
 
 
 class CiscoBackend:
+    # What the translator honours (capabilities.py); each is in docs/cisco.md with its IOS form. Partly: storm
+    # control (unknown unicast is logged, not sent) and port security (an empty MAC list leaves the port open).
+    features = frozenset({
+        "device-ssh", "stp", "stp-bpdu-guard", "stp-auto-edge", "storm-control", "storm-control-percent",
+        "isolation", "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "vlan-access",
+        "vlan-tagging", "overheating"})
+
     def __init__(self, state_dir):
         self.host = os.environ["CISCO_HOST"]
         self.user = os.environ["CISCO_USER"]
@@ -278,6 +286,9 @@ class CiscoBackend:
             log.info("CISCO_UPLINK=%d is not a port in CISCO_PORTS (1-%d); ignored: no uplink is fixed and DHCP "
                      "snooping stays off", self.uplink, len(self.ports))
             self.uplink = None
+        # A channel takes at least two ports; one SPAN session is all the agent was proven with.
+        self.limits = {"max_aggregate_sessions": min(len(self.ports) // 2, lagmirror.MAX_CHANNEL),
+                       "max_mirror_sessions": 1, "max_vlan_count": 1000}
         self.save = os.environ.get("CISCO_SAVE", "0") == "1"
         self.ssh_timeout = 15   # seconds to wait for any answer from the switch's CLI
         self.boot = drift.BootWatch(state_dir)
@@ -293,6 +304,7 @@ class CiscoBackend:
         self._lags = lagmirror.members_from_record(self._applied(), self.ports)
         self._rows, self.table_stale, self._mac_last, self._mac_failed = None, False, {}, False
         self._psu = {}
+        self.portstate = cisco_portstate.PortState()
         self.tel = cisco_telemetry.Telemetry(self.rc)
         self.cmd = cisco_cmd.Commands(self)   # locate, power-cycle, reload, console
         log.info("cisco backend: %s, %d ports mapped, apply %s, spanning tree %s", self.host, len(self.ports),
@@ -341,7 +353,7 @@ class CiscoBackend:
                 "speed_caps": SFP_CAPS if sfp else GE_CAPS,
                 "port_caps": 0, "is_uplink": False, "flowctrl_rx": bool(i and i["flowctrl"]),
                 "flowctrl_tx": bool(i and i["flowctrl"]), "jumbo": bool(i and i["mtu"] > 1500),
-                "anomalies": 0, "dot1x_mode": "unknown", "dot1x_status": "disabled",
+                "dot1x_mode": "unknown", "dot1x_status": "disabled",
                 "link_down_count": self.tel.links.update(name, up, i["last_change"], i["flaps"]) if i else 0,
                 "rx_bytes": cap("in-octets"), "tx_bytes": cap("out-octets"),
                 "rx_packets": cap("in-unicast-pkts") + cap("in-broadcast-pkts") + cap("in-multicast-pkts"),
@@ -350,7 +362,7 @@ class CiscoBackend:
                 "rx_multicast": cap("in-multicast-pkts"), "tx_multicast": cap("out-multicast-pkts"),
                 "rx_dropped": cap("in-discards"), "tx_dropped": cap("out-discards"),
                 "rx_errors": cap("in-errors"), "tx_errors": cap("out-errors"),
-                "satisfaction": 100 if up else 0, "satisfaction_reason": 0,
+                **self.portstate.port_fields(name),   # anomalies, error_disabled (once a minute, CLI)
                 **cisco_stp.port_fields(stp.get(name), up, any(l.startswith("spanning-tree portfast")
                                                                 for l in applied.get(name, []))),
                 "stp_state_change_count": [{"change_count": 0, "mst": 0}],
@@ -366,25 +378,37 @@ class CiscoBackend:
             max(live, key=lambda r: r["mac_table_count"], default=None)
         if up:
             up["is_uplink"] = True
-        lagmirror.annotate(rows, self._lags)
+        # Channels as IOS reports them (members, bundled, LACP partner); the applied record until the first read.
+        groups = self.portstate.lag_groups(self.ports)
+        if groups is None:
+            lagmirror.annotate(rows, self._lags)
+        else:
+            lagmirror.annotate(rows, {g: v["members"] for g, v in groups.items()}, groups)
         self._rows = rows
         return rows
 
     def _stp_ports(self):
-        """Per-port spanning-tree state, read once a minute: the oper model if the switch fills it in, else
-        `show spanning-tree` over SSH. A failed read keeps the last one."""
+        """The once-a-minute read: per-port spanning-tree state (the oper model if the switch fills it in, else
+        `show spanning-tree`) and, in the same SSH session, the port alerts and channel state (cisco_portstate.py).
+        A failed read keeps the last one."""
         if time.time() - self._stp_t < 60:
             return self._stp
         self._stp_t = time.time()
         try:
-            self._stp = cisco_stp.parse_oper(self.rc.get("Cisco-IOS-XE-spanning-tree-oper:stp-details"))
+            oper = cisco_stp.parse_oper(self.rc.get("Cisco-IOS-XE-spanning-tree-oper:stp-details"))
         except (OSError, ValueError):   # 404, or 204 with no body: the model is empty on this platform
-            self._stp = {}
-        if not self._stp:
-            try:
-                self._stp = cisco_stp.parse_show(asyncio.run(self._show(["show spanning-tree"]))[0])
-            except Exception as exc:
-                log.info("spanning tree read failed (%s); keeping the last reading", exc)
+            oper = {}
+        cmds = ([] if oper else ["show spanning-tree"]) + cisco_portstate.SHOWS
+        try:
+            outputs = dict(zip(cmds, asyncio.run(self._show(cmds))))
+        except Exception as exc:
+            log.info("spanning tree and port state read failed (%s); keeping the last reading", exc)
+            outputs = {}
+        if oper:
+            self._stp = oper
+        elif "show spanning-tree" in outputs:
+            self._stp = cisco_stp.parse_show(outputs["show spanning-tree"])
+        self.portstate.update(outputs)
         return self._stp
 
     def _macs(self):

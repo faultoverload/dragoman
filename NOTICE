@@ -16,6 +16,13 @@ missed-Forget rule (internal/informloop/rejectedkey.go: a run of empty-body HTTP
 at least two minutes), reimplemented in agent/lifecycle.py (RejectedKey). Both checked against a Network 10.6
 controller before use.
 
+Taken for the port alerts and aggregation state (no code): the port satisfaction rule (internal/device/tables.go:
+100, less 10 for drops, less 15 for errors), reimplemented in agent/fakeswitch.py; the meanings of the anomalies
+bits and of error_disabled_reason (internal/device/caps.go), used in agent/cisco_portstate.py; the aggregate fields
+of a real UniFi switch's port table (lag_member, aggregate_num_ports, lacp_state, partner_system_id), used in
+agent/cisco_lagmirror.py. Each checked against a Network 10.6 controller, and the satisfaction rule against a
+USW-Pro-24-PoE, before use.
+
 unifi-emu (https://github.com/oddparts/unifi-emu)
 -------------------------------------------------
 Copyright (c) 2026 James Braid, MIT License (text below).
@@ -24,6 +31,12 @@ Taken from its docs/PROTOCOL.md (no code): accepting a mgmt_cfg authkey only whi
 top-level `commit_errors` key for a config that failed, the IP-literal rule for the reported inform_url, and the
 adoption-over-inform handshake; used in agent/lifecycle.py and agent/fakeswitch.py and checked against a Network
 10.6 controller (docs/protocol.md).
+
+Taken for the capability claims (docs/protocol.md, "Capabilities"): the bit names and values of
+catalog/capability_bits.json (fw_caps, hw_caps, sys_error_caps and the switch_caps families feature_caps,
+feature_caps2, stp_caps, storm_control_caps, vlan_caps, igmp_snoop_caps), ported to Python constants in
+agent/capabilities.py. From its docs/PROTOCOL.md (no code): the device command names port-recovery, clear-counters
+and clear-all-counters. Each checked against a Network 10.6 controller before use.
 
 The MIT License text, for both:
 

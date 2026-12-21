@@ -61,6 +61,8 @@ class FakeIOS:
     def __init__(self, beacon="*2        OFF"):
         self.beacon, self.lines, self.reloaded, self.term, self.sizes = beacon, [], False, None, []
         self.refuse_reload = False
+        self.errdisabled = {}   # short port name -> cause, cleared by no shutdown on the port
+        self.cleared = []       # what "clear counters" was confirmed for
 
     async def start(self):
         self.server = await asyncssh.listen(
@@ -88,7 +90,7 @@ class FakeIOS:
 
     async def handle(self, process):
         self.term = (process.get_terminal_type(), process.get_terminal_size()[:2])
-        mode = ""
+        mode, intf = "", None
         process.stdout.write("\r\nsw#")
         while (line := await self.readline(process)) is not None:
             if not line:
@@ -103,7 +105,20 @@ class FakeIOS:
             elif line == "configure terminal":
                 out, mode = "Enter configuration commands, one per line.  End with CNTL/Z.", "(config)"
             elif line.startswith("interface "):
-                mode = "(config-if)"
+                mode, intf = "(config-if)", line.split()[1].replace("TenGigabitEthernet", "Te")
+            elif line == "no shutdown" and intf:
+                self.errdisabled.pop(intf, None)
+            elif line == "show interfaces status err-disabled":
+                out = "\r\nPort         Name         Status       Reason               Err-disabled Vlans\r\n\r\n" + \
+                    "".join(f"{p:<13}             err-disabled {c}\r\n" for p, c in self.errdisabled.items())
+            elif line.startswith("clear counters"):
+                what = line[len("clear counters"):].strip()
+                process.stdout.write(line + '\r\nClear "show interface" counters on ' +
+                                     ("this interface" if what else "all interfaces") + " [confirm]")
+                if await self.key(process) == "\r":
+                    self.cleared.append(what or "all")
+                process.stdout.write(f"\r\nsw{mode}#")
+                continue
             elif line == "end":
                 mode = ""
             elif line.startswith("hw-module beacon") and "NOT" in self.beacon:
@@ -323,6 +338,28 @@ class CiscoCommandsTest(unittest.TestCase):
         self.cmd.command({"cmd": "power-cycle", "port": 1})
         self.assertEqual(self.ios.lines, [])
 
+    def test_port_recovery_bounces_only_an_err_disabled_port(self):
+        self.backend._stp_t = 1e12
+        self.ios.errdisabled = {"Te2/0/1": "bpduguard"}
+        with self.assertLogs("fakeswitch.cisco", "INFO") as logs:
+            self.cmd.command({"cmd": "port-recovery", "port": 1})
+        sent = [l for l in self.ios.lines if l.startswith(("interface", "shutdown", "no shutdown"))]
+        self.assertEqual(sent, ["interface TenGigabitEthernet2/0/1", "shutdown", "no shutdown"])
+        self.assertEqual(self.ios.errdisabled, {})
+        self.assertIn("re-enabled (was err-disabled by bpduguard)", "\n".join(logs.output))
+        self.assertEqual(self.backend._stp_t, 0)   # the port's state is read again at the next inform
+
+    def test_port_recovery_leaves_a_working_port_alone(self):
+        self.cmd.command({"cmd": "port-recovery", "port": 2})
+        self.cmd.command({"cmd": "port-recovery", "port": 9})
+        self.assertFalse([l for l in self.ios.lines if "shutdown" in l])
+
+    def test_clear_counters_one_port_and_all(self):
+        self.cmd.command({"cmd": "clear-counters", "port": 2})
+        self.cmd.command({"cmd": "clear-all-counters"})
+        self.cmd.command({"cmd": "clear-counters", "port": 7})   # not mapped: nothing sent
+        self.assertEqual(self.ios.cleared, ["TenGigabitEthernet2/0/2", "all"])
+
     def test_restart_is_only_logged_by_default(self):
         self.assertFalse(self.cmd.reboot({"reboot_type": "soft"}))
         self.assertEqual(self.ios.lines, [])
@@ -425,7 +462,7 @@ class AgentLoopTest(unittest.TestCase):
     def test_locate_survives_a_refused_restart(self):
         backend = mock.Mock(**{"reboot.return_value": False})
         backend.table, backend.system, backend.lldp = self.ports.table, self.ports.system, self.ports.lldp
-        backend.environment = self.ports.environment
+        backend.environment, backend.features, backend.limits = self.ports.environment, frozenset(), {}
         fakeswitch.handle({"_type": "cmd", "cmd": "set-locate"}, self.state, backend)
         self.assertTrue(fakeswitch.payload(self.state, backend, "192.0.2.10")["locating"])
         fakeswitch.handle({"_type": "reboot", "reboot_type": "soft"}, self.state, backend)

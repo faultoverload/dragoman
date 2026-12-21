@@ -108,15 +108,28 @@ def members_from_record(record, port_names):
     return out
 
 
-def annotate(rows, by_lag):
-    """Mark aggregated ports in a port table the way the controller's own UI reads it: the master carries
-    `aggregate_num_ports`, every member `aggregated_by` (the master's port number), all of them `lag_idx`."""
+def annotate(rows, by_lag, live=None):
+    """Mark aggregated ports in a port table. Every member: `lag_member` and `lag_idx`; the lowest member (the
+    master) `aggregate_num_ports`, each other member `aggregated_by` (the master's port number). These are what
+    the controller's own web code reads; `lag_member` and `aggregate_num_ports` are also on a real UniFi switch's
+    aggregate (an ECS Aggregation's inform, disunified's fixtures). With `live` ({lag: {"bundled": {port idx},
+    "partner": system id or None}}, read from the switch) the master also carries `lacp_state` (each member's
+    port, speed and whether LACP bundled it) and `partner_system_id` when a partner answered."""
     byidx = {r["port_idx"]: r for r in rows}
     for lag, idxs in by_lag.items():
         idxs = sorted(i for i in idxs if i in byidx)
         if not idxs:
             continue
-        byidx[idxs[0]].update({"aggregate_num_ports": len(idxs), "lag_idx": lag})
+        for i in idxs:
+            byidx[i].update({"lag_member": True, "lag_idx": lag})
+        master = byidx[idxs[0]]
+        master["aggregate_num_ports"] = len(idxs)
         for i in idxs[1:]:
-            byidx[i].update({"aggregated_by": idxs[0], "lag_idx": lag})
+            byidx[i]["aggregated_by"] = idxs[0]
+        state = (live or {}).get(lag)
+        if state is not None:
+            master["lacp_state"] = [{"active": i in state["bundled"], "member_port": i,
+                                     "speed": byidx[i].get("speed", 0)} for i in idxs]
+            if state.get("partner"):
+                master["partner_system_id"] = state["partner"]
     return rows

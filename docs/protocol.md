@@ -32,7 +32,7 @@ the script fetches authkeys from the controller's API into memory and writes eve
 A switch informs about every 28 s; the normal answer is `{"_type": "noop", "interval": 28}`. A 26-port switch's
 inform is about 10 KB of JSON: identity (`mac`, `serial`, `model`, `model_display`, `version`, `sysid`),
 `port_table` (per port: `up`, `speed`, `media`, `speed_caps`, PoE, STP, counters, its MAC table, `is_uplink`),
-`lldp_table`, `if_table`, `sys_stats`, `system-stats`, `switch_caps`, capability bitmasks.
+`lldp_table`, `if_table`, `sys_stats`, `system-stats`, `switch_caps` and the other capability bitmasks (Capabilities, below).
 
 What the controller uses from them, as far as tested:
 - The model decides the drawing (faceplate, port rows); port types and speeds come from the report itself.
@@ -246,7 +246,16 @@ are from the API and unconfirmed in an inform. Top level: `has_temperature`, `ge
 
 What the agent does with them (`agent/oneoff.py`; the backend does the hardware part, `docs/cisco.md`):
 
-- Locate: the inform reports `locating: true` from `set-locate` until `unset-locate` or a restart.
+- Locate: the inform reports `locating: true` from `set-locate` until `unset-locate` or a restart (the lab
+  controller's device record follows: `locating` true after `set-locate`, false after `unset-locate`).
+- Reset stats: the UI's per-port and whole-switch Reset Stats (`cmd/devmgr clear-switch-port-counters` with
+  `port_idx`, `clear-switch-counters`) reach the device as `{"cmd": "clear-counters", "port": N}` and
+  `{"cmd": "clear-all-counters"}`. A `cmd/devmgr` with `clear-counters` itself answers ok and sends nothing. The
+  Catalyst backend clears the switch's counters; the simulated backend ignores both.
+- Re-enable: `{"cmd": "port-recovery", "port": N}` (the UI posts `port_idx`), only under the conditions in "Port
+  alerts" below. The Catalyst backend bounces the port if IOS holds it err-disabled.
+- Per-port locate: `set-port-locate` posted to `cmd/devmgr` with `port_idx` answered ok on 10.6.109 and nothing
+  reached the device. The UI posts it to `cmd/devmgr/port-locate` with `port_idx_list`; not tried.
 - Restart: the simulated backend resets its uptime; the Catalyst backend reloads only when allowed.
 - Upgrade: ignored by default, so the controller keeps offering the update. With `FAKE_ACCEPT_UPGRADE=1` the agent
   acts like a device that installed it: no informs for `FAKE_UPGRADE_SILENCE` seconds (default 90; three missed
@@ -277,6 +286,68 @@ Commands are parsed for `set-adopt` / `set-inform` and answered with exit 0; the
 the checks under "Lifecycle" (the key is taken either way). One exception: the Catalyst backend
 refuses an adoption made with the factory login while `CISCO_APPLY=1` (exit 1, logged), since before adoption, or
 after a Forget, that login is public and whoever adopts the agent would run the switch. Adopt with applying paused,
-then turn it on. An interactive session (a shell request, as from the controller's debug console or an admin's
-`ssh`) gets the backend's console, and only after a login with the site's credentials; the factory login gets a
-one-line refusal. `FAKE_CONSOLE=0` turns the console off. The simulated backend has no console. Not yet watched: what the controller's debug console sends once connected.
+then turn it on. With `FAKE_CONSOLE=1`, an interactive session (an admin's `ssh`) gets the backend's console, and
+only after a login with the site's credentials; the factory login gets a one-line refusal. It is off by default:
+the controller's debug console does not use SSH (the UI's terminal is a WebRTC session the controller asks the
+device to build, `cmd build-ssh-session`), the agent does not offer that, and it does not claim the terminal
+(`fw_caps` UTERM). The simulated backend has no console.
+
+## Capabilities
+
+The inform's `fw_caps`, `hw_caps`, `fw2_caps`, `fw3_caps`, `sys_error_caps` and `switch_caps` (`feature_caps`,
+`feature_caps2`, `stp_caps`, `storm_control_caps`, `vlan_caps`, `igmp_snoop_caps` and the limits
+`max_aggregate_sessions`, `max_mirror_sessions`, `max_vlan_count`) are computed by `agent/capabilities.py` from the
+backend's `features`: only what it honours. Bit names are unifi-emu's (NOTICE). Before this the agent sent the
+values of a real USW-Pro-24-PoE (`feature_caps` 79211519, `fw_caps` 2806578725, `hw_caps` 24, ...), which claim a
+touch screen, a redundant power port, 802.1X, LLDP-MED, loop protection, SNMP, firmware updates, remote syslog and
+the debug terminal.
+
+Checked on the lab controller (Network 10.6.109) with scratch agents (a simulated switch and one on the 3850-12XS):
+
+- **The claims are stored and used without `udapi_version`.** A pending device has no caps in its record; once
+  adopted the record holds exactly what the inform claims, and a later inform with other claims replaces them. Sending
+  `udapi_version` + `udapi_caps` changed nothing, and `udapi_caps` alone (without `udapi_version`) did not drop the
+  claims, unlike unifi-emu's notes. The agent sends neither: it runs no UDAPI config plane.
+- **The controller writes `system_cfg` for the claims.** Compared with the old claims, the honest ones dropped
+  `lcm.*` (touch screen), `rps.*` (power port), `switch.dot1x.status`, every port's `keepalive` (loop protection),
+  `link_debounce`, `lldpmed.*`, `switch.trusted_port.status`, `switch.qos.status`, `switch.poe.delay.msec`, and the
+  remote `syslog.*`, `netconsole.*` and `pathmon.*` blocks. With fewer claims on the same device: no `stp.edge`
+  without `stp_caps` AUTO_EDGE, no `isolation` line although the override asked for it without PORT_ISOLATION, no
+  `port-security` lines without PORT_SECURITY, storm control sent as `type=rate` (a percentage set in the override
+  ignored) without `storm_control_caps` IN_PERCENTAGE, and an aggregation refused by the API
+  (`api.err.TooManyAggregate`, `max_aggregate: 0`) without LACP.
+- `vlan_caps` 6 (access and tagging, no VLAN QoS) is what a real USW Flex 2.5G claims; the controller assumes 7 for a
+  device that sends none.
+- A firmware update is still offered (`upgradable: true`) without `fw_caps` FWUPDATE.
+
+The Catalyst backend claims `fw_caps` 1025 (SSH with SHA-512 passwords: the site's device login, `devauth.py`),
+`feature_caps` 533452 (STP, storm control, isolation, port security, LACP, jumbo frames, DHCP snooping, IGMP
+snooping), `stp_caps` 3 (BPDU guard, auto edge), `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 (its
+`overheating` comes from the switch's sensors), one mirror session and channels up to half its mapped ports.
+Partly honoured, noted in `docs/cisco.md`: unknown-unicast storm control is logged, and port security with no MAC
+leaves the port open. Not claimed and not honoured: L3 routing, 802.1X, LLDP-MED, egress rate limits, loop
+protection, FEC, advanced IGMP snooping, per-port STP cost, SNMP, syslog, the touch screen and power port. The
+simulated switch claims the Catalyst's set without `overheating` (its temperature is made up), or `FAKE_FEATURES`
+(a comma list of `capabilities.FEATURES` names).
+
+## Port alerts
+
+What the port table reports about trouble, and what the lab controller (10.6.109) does with it:
+
+- `anomalies`: what the switch itself detected (1 broadcast, 2 multicast, 4 unknown-unicast storm, 32 DHCP rate,
+  64 rogue DHCP, 128 802.1X failure, 256 MAC locking, 512 loop protection, 1024 DoS, 2048 PHY, 4096 PoE; disunified's
+  reading of the controller, NOTICE). Each bit raises its alert, so a bit is set only for a detection the backend
+  really makes; the simulated switch always sends 0. The controller keeps its own `custom_anomalies` (computed,
+  not sent).
+- `error_disabled` + `error_disabled_reason`: 2 raised `BPDU_GUARD_TRIGGERED` ("Loop Protection Disabled a Port",
+  `custom_anomalies` 2048), 1 raised `NETWORK_LOOP_DETECTED_BY_KEEPALIVE` ("Loop Protection Triggered", 512), and
+  `error_disabled` with no reason raised the loop-protection alert too, so it is never sent without one. The alert
+  went to `STALED` once the port stopped reporting `error_disabled`.
+- Re-enable: the UI's action on those alerts is `cmd/devmgr port-recovery` with `port_idx`. The controller answers
+  `api.err.NotSupported` unless the device claims `KEEPALIVE_LOOP_PROTECTION` in `feature_caps`, and
+  `api.err.InvalidTargetPort` for a port without `error_disabled`; otherwise the device receives
+  `{"cmd": "port-recovery", "port": N}`.
+- `satisfaction`, `satisfaction_reason`: 100, less 10 (bit 1) once the port has dropped packets, less 15 (bit 2)
+  once it has counted errors, for every port, up or down. disunified's rule; confirmed on a USW-Pro-24-PoE (8.0.8) on
+  Network 11.2.51: 9 down ports 100/0, a down port with drops 90/1, up ports 100/0, 90/1 (drops) and 75/3 (drops
+  and errors). The agent used to send 0 for a down port.
