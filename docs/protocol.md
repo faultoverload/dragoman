@@ -293,7 +293,7 @@ sent them with snooping on VLAN 30, this switch its querier at 192.0.2.30, and r
 - Router ports: listed only for a port that carries the network (native, tagged, or Allow All) and only on a
   snooping VLAN. The config generator reads that from the override's `native_networkconf_id`,
   `tagged_networkconf_ids` and `tagged_vlan_mgmt` (Allow All is `auto`): an override that says Allow All only with
-  the older `forward: all` lists no router port (seen at the round 3 deploy), and a changed override reached the
+  the older `forward: all` lists no router port (seen on the lab controller, December 2026), and a changed override reached the
   device only with a force-provision; the `K` run from 1 in port order; an aggregation is listed once, by its lag id, and its members
   not at all.
 - `forward_unknown_multicast` was `true` with `auto_unknown_traffic_handling` on, and `false` with it off whether
@@ -580,7 +580,7 @@ What the port table reports about trouble, and what the lab controller (10.6.109
   a network loop"), STALED once the port stopped reporting it.
 - Re-enable: the UI's action on those alerts is `cmd/devmgr port-recovery` with `port_idx`. The controller answers
   `api.err.NotSupported` unless the device claims `KEEPALIVE_LOOP_PROTECTION` in `feature_caps` (the Catalyst
-  backend does since round 3), and
+  backend does), and
   `api.err.InvalidTargetPort` for a port without `error_disabled`; otherwise the device receives
   `{"cmd": "port-recovery", "port": N}`. Network 11.2.51 the same (NotSupported without the loop-protection claim;
   with it, the command reached the device on its next inform).

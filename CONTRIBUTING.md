@@ -1,0 +1,74 @@
+# Contributing
+
+Bug reports, fixes and new backends are all welcome. This page is what a change needs to be merged.
+
+## Setting up
+
+Python 3.13, from the repository root:
+
+    python3 -m venv .venv && . .venv/bin/activate
+    pip install -r requirements-dev.txt
+    python -W ignore -m unittest discover -s tests -t .
+    python tools/env-table.py --check
+
+That is what CI runs, and it needs no switch and no controller (`docs/testing.md`). To try the agent against a
+controller, use a throwaway one in Docker (`docs/testing.md`, "Lab controller"), never the one that runs your
+network.
+
+## What a change needs
+
+- **Tests.** Translators are pure functions from `system_cfg` to the switch's commands; test them with fixtures,
+  not hardware. A change to the inform loop or adoption needs a replay test (`tests/replay.py`).
+- **The docs, in the same change.** The docs describe what is true now: edit the paragraph that is wrong, don't
+  add a note below it. A new setting goes in `agent/settings.py` and then `python tools/env-table.py` regenerates
+  the table in `docs/deploy.md`.
+- **What you ran it on.** For anything that touches a switch or a controller, the pull request says which switch
+  and firmware, which controller and version, and what you saw. The backend's doc records it the same way. If you
+  could not test something on hardware, say so: it can still be merged, marked as not proven.
+- **Honest claims.** A backend claims a feature to the controller (`features` in its class) only when the switch
+  really does it, including undoing it when the setting goes back to default. Claiming something so that a
+  control appears in the UI, when it does nothing on the switch, will not be merged.
+
+Commit subjects follow Conventional Commits, `type(scope): summary`, as the history does: types `feat`, `fix`,
+`docs`, `test`; scopes such as `agent`, `cisco`, `openwrt`, `image`, `tests`.
+
+## Fixtures and captures
+
+Nothing from your own network goes in the repository. Before you commit a fixture:
+
+- Controller replies and `system_cfg` files: run `tools/sanitize-replies.py`. It maps MACs to `02:00:00:00:00:NN`,
+  addresses to `192.0.2.N`, ids to zero-based ones, and replaces secrets, names and the time zone.
+- Switch output (running configs, RESTCONF answers): replace addresses, MACs, serial numbers, host names and
+  descriptions by hand, using documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`,
+  `198.18.0.0/15`) and locally administered MACs.
+- Inform traffic: `tools/decode-pcap.py` removes keys and passwords, but not addresses or names.
+
+The tools miss fields they do not know, so read every file before you commit it. Also don't commit firmware,
+controller code or anything else copied from Ubiquiti. Field names and how the controller behaves are fine:
+they are what the protocol docs record.
+
+## Adding a backend
+
+`docs/backends.md` is the checklist. The agent around the backend (inform, adoption, capability claims) stays the
+same, so a backend is mostly translators plus a way to read the switch's state. Backends we would like:
+
+- **MikroTik RouterOS 7**, through its REST API.
+- **OpenWrt on Realtek RTL930x switches**: the VLAN and port-state translators exist and are untested on
+  hardware (`docs/openwrt.md`).
+
+Open an issue before you start a large one, so two people don't build the same thing.
+
+## Code written with AI
+
+This repository was written by Claude (see the README), so AI-assisted contributions are fine. They meet the
+same bar as any other: you have read the change, you have run it, and the pull request describes in your own
+words what you checked. Say that a tool wrote it. A change nobody has run against anything real will be sent
+back, whoever or whatever wrote it.
+
+## Reporting a bug
+
+Include the controller version and whether it is self-hosted or a UniFi OS console, the backend, the switch model
+and firmware, the `FAKE_MODEL` it poses as, and the agent's log around the problem. The agent removes secrets from
+its message log, but its other output holds your addresses and MACs: scrub what you paste.
+
+Security problems go through `SECURITY.md`, not an issue.

@@ -86,7 +86,7 @@ class CapabilitiesTest(unittest.TestCase):
             b = cisco.CiscoBackend(d)
         f = fakeswitch.caps_fields(b)
         # What the lab controller stored for a scratch agent on the 12XS (docs/protocol.md, "Capabilities"), with
-        # round 3's claims added: advanced IGMP snooping, LLDP-MED, egress rate limit, loop protection, 802.1X, L3
+        # the later claims added: advanced IGMP snooping, LLDP-MED, egress rate limit, loop protection, 802.1X, L3
         # routing (max_l3_intf, max_static_routes) and IPv4 ACL rules (max_custom_ip_acls), as the lab controller
         # stored them for scratch agents claiming them; no max_custom_mac_acls: MAC rules are not honoured.
         self.assertEqual(f["fw_caps"], 1025)

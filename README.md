@@ -16,8 +16,25 @@ Status: working against a UniFi Network 10.6 lab controller and a UDM Pro on Net
 Catalyst 3850s behind it (a 3850-24T posing as a USW Pro 24, a 3850-12XS as a USW Pro Aggregation), including
 production traffic through the 24T. An OpenWrt backend for Realtek RTL930x switches is the next target.
 
-This is private work. The agent impersonates Ubiquiti devices to Ubiquiti's software, which their terms may not
-allow; keep it off anything public.
+## Before you run it
+
+Ubiquiti has nothing to do with this. The agent tells a UniFi controller it is one of their switches, which their
+software terms may not allow, and any controller update can break it without notice. Turn off automatic updates
+of the Network application and check that the agent still works after each update you install by hand. If the
+controller stops accepting it or forgets it, the agent leaves the switch's configuration as it is and the switch
+keeps forwarding (with `CISCO_SAVE=0`, until its next reload): you lose management, not the network.
+
+The agent holds the keys to your network: a full-privilege login on the switch and, with `CONTROLLER_URL` set, an
+API key that can change anything on the controller. Run it on a host only you can reach. Start with
+`CISCO_APPLY=0`: the agent then logs the commands it would send instead of sending them.
+
+## How it was written
+
+The code, tests and docs were written by Claude, Anthropic's model, working in Claude Code. A person chose what to
+build, reviewed the work and ran it on real equipment; every commit is authored as Claude. What the docs call
+proven was run against a Catalyst 3850 and a real controller, with the IOS version and controller version given.
+What could not be tested (802.1X with a real supplicant, LACP with a partner, optics with DOM) is marked as not
+proven. Treat it as you would any code from a stranger: read what it will send before you let it send it.
 
 ## How it works
 
@@ -47,6 +64,7 @@ allow; keep it off anything public.
 | `examples/` | a compose stack for two switches, with settings files |
 | `.github/workflows/ci.yml` | unit tests and the image (amd64, arm64) on every push; a `v*.*.*` tag publishes the image |
 | `NOTICE` | material taken from other projects, with their licences |
+| `CONTRIBUTING.md`, `SECURITY.md` | how to contribute; how to report a vulnerability |
 
 ## Running the agent
 
@@ -64,3 +82,13 @@ the switch's port settings into the controller so that it does (`docs/seed.md`);
 controller by hand and the hold ends by itself. While applying, the agent refuses an adoption with the factory
 login (it is public) or over inform unless the first push is held and the adoption keeps it on the controller in
 `INFORM_URL`.
+
+## Contributing
+
+`CONTRIBUTING.md` covers setting up, the tests, what a change needs and how to add a switch backend
+(`docs/backends.md`). Report security problems privately (`SECURITY.md`), not in an issue.
+
+## Licence
+
+GPL-3.0 (`LICENSE`): you may use, change and share it, and if you distribute a changed version you share its source
+under the same terms. Material taken from MIT-licensed projects is listed in `NOTICE` with their licence.

@@ -5,7 +5,7 @@
 A newly adopted device has nothing in the controller but defaults, so the controller's first config says "every
 port at its defaults": every port a trunk of every network, edge auto, names "SFP+ N", no storm control, no
 isolation, priority 32768. Applied to a switch that already carries traffic, it would strip its access VLANs,
-native VLANs, names, shut-down ports and spanning-tree settings in one push. Round 1 avoided this by hand (adopt
+native VLANs, names, shut-down ports and spanning-tree settings in one push. The first version avoided this by hand (adopt
 with `CISCO_APPLY=0`, set the ports in the controller, wait for "nothing to change", turn applying on). Now the
 agent does it.
 
@@ -142,7 +142,7 @@ Without `CONTROLLER_URL` the log names every difference and says to set those po
 
 ## Adoption with applying on
 
-Round 1 refused an adoption with the factory login while `CISCO_APPLY=1`: that login is public, and whoever adopts
+The first version refused an adoption with the factory login while `CISCO_APPLY=1`: that login is public, and whoever adopts
 the agent runs the switch. It is now let through when both hold: the first push is held (`FIRST_PUSH=hold`), and
 the new inform URL reaches the same controller as `INFORM_URL` (same port, host names resolving to a common
 address). An adoption into any other controller is still refused. An adoption over the inform alone (below) needs
@@ -212,7 +212,7 @@ way (fakeswitch.py).
 
 ## Reconciling against the running config
 
-Round 1 turned a new config into commands by comparing it with the applied record (`cisco-applied.json`), what
+The first version turned a new config into commands by comparing it with the applied record (`cisco-applied.json`), what
 the agent last pushed; the running config was read only by the drift check every `CISCO_VERIFY_MIN` minutes, and a
 reboot dropped the record so that everything was pushed again. Now every config is compared with the running
 config (`show running-config` and `show vlan brief`, one SSH session, 1-2 s) and only what the switch lacks is

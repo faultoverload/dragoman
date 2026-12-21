@@ -187,7 +187,7 @@ Read at start on both test Catalysts (December 2026): `management: ... is manage
   channel. A member that moves to another lag is released first, because IOS keeps the old group until told.
   Since every config is compared with the running config (`docs/seed.md`), a `channel-group` on a port the
   controller does not aggregate counts as a difference of that port, so the member is written, led by
-  `no channel-group`, before the channel goes. Without that, the first lab run of the merged round 2 code sent
+  `no channel-group`, before the channel goes. Without that, an early lab run sent
   `no interface Port-channel1` alone (the members' blocks looked unchanged) and IOS shut both members. A channel
   made by hand on mapped ports is therefore undone by the drift check: its members leave it, the channel stays.
 - SPAN: `source interface X both` is the default direction and `show running-config` prints it as
@@ -591,7 +591,7 @@ Decisions:
   OSPF and BGP need their own bits and a routing daemon config the agent would have to translate, routed ports
   `no switchport` on a mapped port, VRRP a second switch), `switch.netconf.public.*` (unused).
 
-Round 3 deploy (lab controller, 12XS applying through the controller, December 2026): a routed network with a DHCP
+Lab deploy (lab controller, 12XS applying through the controller, December 2026): a routed network with a DHCP
 server, a next-hop route and a TCP ACL rule went out as SVI, pool with excluded addresses, `ip route` and
 `UNIFI-ACL` on every port, and deleting them in UniFi removed every line again. One artefact stays: IOS adds each
 VLAN that ever had a per-VLAN setting (the agent's `no ip igmp snooping vlan N` is one) to an empty
@@ -604,7 +604,7 @@ IOS behaviour this relies on, proven on the 3850-12XS (16.12.07), each with its 
 next-hop route is installed only once the next hop is reachable); `ip dhcp excluded-address` (shown as typed) and
 `ip dhcp pool` (`default-router` and `dns-server` shown with a trailing space, trailing zero fields of `lease` left out, `lease 0 1 0` as `lease 0 1` and `lease 2 0` as `lease 2`, and one day,
 the default, not shown at all: the first version wrote `lease 1 0` for UniFi's default of 86400 s, and every drift
-check found it missing, seen at the round 3 deploy);
+check found it missing, seen on the lab deploy);
 `no ip helper-address <ip>` removes that one server; `no interface Vlan<id>`, `no ip dhcp pool`, `no ip routing`.
 The agent's own render and push, through the controller's three captured configs on two spare interfaces of the 12XS
 (`Te2/1/1-2`, no module fitted, not in `CISCO_PORTS`): routed network with DHCP server, then relay with isolation
@@ -689,7 +689,7 @@ Decisions:
   tagged VLANs are blocked.
 - **BPDU guard recovery.** A guarded port that hears a BPDU goes err-disabled. The controller shows that as an
   alert with a Re-enable action, which it lets through only for a switch that claims loop protection; the agent
-  does since round 3 (Edge ports), so Re-enable bounces the port at once (Alerts and aggregation state, below).
+  does (Edge ports), so Re-enable bounces the port at once (Alerts and aggregation state, below).
   Otherwise IOS re-enables it after its recovery interval (300 s by default), and the guard trips again if the
   BPDUs persist. The recovery line is on while any port has the guard and off otherwise.
 - **STP off on a port** becomes BPDU filter: the port neither sends nor listens to BPDUs and forwards at once.
