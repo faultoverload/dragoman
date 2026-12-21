@@ -56,6 +56,7 @@ settings are environment variables:
 | `CISCO_APPLY` | `1` applies translated config, `0` only logs the commands it would send |
 | `CISCO_SAVE` | `1` runs `write memory` after every push that IOS took without an error (default `0`: running config only) |
 | `CISCO_VERIFY_MIN` | minutes between drift checks of the running config (default `10`, `0` turns them off) |
+| `CISCO_STP_MODE` | `rapid-pvst` (default) or `mst`: MST runs one tree with UniFi's RSTP switches (`docs/cisco.md`) |
 
 The container needs `net.ipv4.ip_unprivileged_port_start=0` (its SSH server listens on 22 as a normal user).
 

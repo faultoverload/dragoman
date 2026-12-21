@@ -69,6 +69,9 @@ Settings arrive as a whole new `system_cfg` in `setparam`. Lines that changed, p
 | Mirror port 12 to 11 | `switch.port.11.opmode=mirror`, `.mirror_port=12` |
 | Broadcast storm control, isolation | `switch.port.13.stormctrl.status=enabled`, `.type=rate`, `.bcast=100`, `.isolation=enabled` |
 | STP priority | `switch.stp.priority=4096` |
+| Port STP edge on / off / auto | `switch.port.2.stp.edge=enabled` / `disabled` / `auto` (override `stp_edge_state`) |
+| Port BPDU guard | `switch.port.6.stp.bpdu_guard=enabled` (override `stp_bpdu_guard_enabled: true`) |
+| Port STP off | `switch.port.1.stp.port_mode=disabled`, and its `stp.edge` and `stp.bpdu_guard` lines disappear (override `stp_port_mode: false`) |
 | Jumbo frames (site setting) | `switch.jumboframes=enabled` |
 
 VLAN membership: each `switch.vlan.N` has a default `mode` for every port (VLAN 1 `untagged`, other networks
@@ -79,6 +82,11 @@ One-off actions arrive as their own messages: PoE power-cycle `{"_type":"cmd","c
 locate `set-locate` / `unset-locate`, restart `{"_type":"reboot","reboot_type":"soft"}`, firmware upgrade
 `{"_type":"upgrade","version":…,"md5sum":…,"url":…}` (the agent ignores it). Force-provision sends nothing when the
 config is unchanged.
+
+Spanning tree on 10.6.109: a device-level `stp_version` change is refused (`api.err.SpanningTreeChangeNotAllowed`),
+and the override fields `stp_root_guard` and `stp_loopback_detection` (present in the web app) are dropped on save
+for a USW Pro Aggregation, so nothing reaches the device. In the port table the web app knows three `stp_state`
+values, `forwarding`, `discarding` (drawn as Blocked) and `disabled`.
 
 Not found yet: how 10.6 disables a port. A port override with `forward: disabled` (with or without
 `enable: false`) is stored as `forward: all` and nothing reaches the device.

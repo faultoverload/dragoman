@@ -10,7 +10,7 @@ port. Also `Cisco-IOS-XE-matm-oper` (dynamic MAC entries; it names ports short, 
 long, `GigabitEthernet1/0/11`), and once a minute `Cisco-IOS-XE-lldp-oper` (neighbours from
 `lldp-intf-details`, which has the neighbour's chassis MAC; `lldp-entry` does not), `device-hardware-oper` (uptime, as
 `current-time` minus `boot-time`: both are on the switch's clock, which is often wrong), `process-cpu-oper`,
-`memory-oper`.
+`memory-oper`. Spanning-tree state per port, once a minute (below).
 
 The uplink is `CISCO_UPLINK`, or else the up port with the most learned MACs.
 
@@ -28,7 +28,7 @@ blocks that went through are recorded. `CISCO_APPLY=0` logs the commands instead
 | Port with tagged VLANs | `switchport mode trunk`, `switchport trunk native vlan <native>`, `switchport trunk allowed vlan <native,tagged>`, access VLAN cleared |
 | Port name | `description` (UniFi's defaults "Port N" / "SFP+ N" become `no description`) |
 | Forced speed and duplex (gigabit ports) | `speed 10/100/1000`, `duplex full/half`; anything else logged, port left on auto |
-| STP on, RSTP | `spanning-tree mode rapid-pvst`, `spanning-tree vlan 1-4094 priority <n>` |
+| Spanning tree | global mode and priority, per-port portfast, BPDU guard and filter (below) |
 | (always) | `lldp run`; `switchport nonegotiate` on every port (no DTP toward UniFi switches) |
 
 Logged, not translated yet: link aggregation, mirroring, storm control, isolation, the device name, locate and
@@ -43,6 +43,10 @@ UniFi switch lists the Catalyst's chassis MAC as an unknown neighbour. The agent
 LLDP (receive stays on). One port MAC remains visible to the controller as a client without an IP: the source of
 the Catalyst's spanning-tree frames on the uplink.
 
+Under rapid-PVST the Catalyst agrees with UniFi's RSTP only on VLAN 1 and is its own root for every other VLAN;
+harmless on a single link, wrong with two. Use `CISCO_STP_MODE=mst` on a Catalyst with more than one path to UniFi
+switches.
+
 ## Results
 
 - First push to a fresh 3850-24T: 207 lines in 8.5 s, no IOS errors. A change in the controller (port name, an
@@ -54,12 +58,59 @@ the Catalyst's spanning-tree frames on the uplink.
 - Re-adopting under a new `FAKE_MAC` with applying paused: the new device's default config was blocked, the
   port settings were restored in the controller, and the next config translated to "nothing to change".
 
+## Spanning tree
+
+`agent/cisco_stp.py`. The global lines are one block (`@stp` in the applied record), sent whole when any of them
+changes, because the MST region is a sub-mode whose lines cannot be sent on their own.
+
+| UniFi `system_cfg` | IOS |
+|---|---|
+| `switch.stp.status=enabled`, `CISCO_STP_MODE=rapid-pvst` (default) | `spanning-tree mode rapid-pvst`, `spanning-tree vlan 1-4094 priority <n>` |
+| the same with `CISCO_STP_MODE=mst` | `spanning-tree mst configuration` / `name unifi` / `revision 1`, `spanning-tree mode mst`, `spanning-tree mst 0 priority <n>` |
+| `switch.stp.status=disabled` | nothing: spanning tree stays on (turning it off on a switch with two links loops it) |
+| `stp.edge=enabled` | `spanning-tree portfast` (access port) or `spanning-tree portfast trunk` (trunk) |
+| `stp.edge=auto` | `spanning-tree portfast` on an access port; `no spanning-tree portfast` on a trunk |
+| `stp.edge=disabled` | `no spanning-tree portfast` (clears `portfast trunk` too) |
+| `stp.bpdu_guard=enabled` | `spanning-tree bpduguard enable`, and globally `errdisable recovery cause bpduguard` |
+| `stp.port_mode=disabled` | `spanning-tree bpdufilter enable` plus portfast, `no spanning-tree bpduguard` |
+
+Decisions:
+- **auto.** IOS has no RSTP auto-edge. An access port that hears a BPDU loses its edge status at once, so
+  portfast there costs at most a hello interval of exposure; a trunk is likely another switch, so auto never
+  makes a trunk an edge. UniFi's default port profile allows all VLANs, which the translator renders as a trunk:
+  such a port still waits about 30 s after link-up (listening, learning) unless the port is set to edge or its
+  tagged VLANs are blocked.
+- **BPDU guard recovery.** A guarded port that hears a BPDU goes err-disabled, and UniFi has no control to bring
+  it back, so IOS re-enables it after its recovery interval (300 s by default) and the guard trips again if the
+  BPDUs persist. The recovery line is on while any port has the guard and off otherwise.
+- **STP off on a port** becomes BPDU filter: the port neither sends nor listens to BPDUs and forwards at once.
+  Caveat: a loop through such a port is never detected, exactly as on a UniFi switch with STP off on the port.
+- **Priority** is sent only if IOS takes it (multiples of 4096 up to 61440); anything else is logged.
+- **MST** puts every VLAN in instance 0 (no instance lines), so the Catalyst and UniFi's RSTP switches form one
+  common tree, and IOS computes MST path costs with the long method that UniFi uses (2000 for 10G, 20000 for 1G;
+  from Cisco's documentation, not yet seen with a port up). Rapid-PVST talks to RSTP only on VLAN 1 and keeps the
+  short method (2 and 4, as read from a 3850-24T). Changing the mode reconverges every port. The mode
+  switch leaves the other mode's priority line cleared and the region config in place (inactive under rapid-PVST).
+
+Proven on the 3850-12XS (16.12.07), commands rendered by the agent and pushed: both modes, the move between them,
+portfast and portfast trunk, BPDU guard with its recovery, BPDU filter, and their removal. IOS answers portfast
+with two notices that start with `%` (`%Warning: portfast should only be enabled ...` and `%Portfast has been
+configured on <if> but will only have effect when the interface is in a non-trunking mode`, the second also on a
+down access port); the push does not count those two as errors. A priority that is not a multiple of 4096 is
+refused (`% Bridge Priority must be in increments of 4096`).
+
+Read: `role`, `state`, path cost and edge status of each port go into the port table (`stp_role`, `stp_state`,
+`stp_pathcost`, `stp_edge_port`). The agent asks `Cisco-IOS-XE-spanning-tree-oper:stp-details` first, but a 3850
+on 16.12 leaves it empty (`stp-detail` answers 204 with no body, `stp-global` 404, with STP running on several
+VLANs), and `openconfig-spanning-tree:stp` holds only the global config. So on a 3850 the values come from
+`show spanning-tree` over SSH (one login a minute), whose table also marks edge ports (`P2p Edge`); the oper
+model, where a switch fills it in, has no edge leaf, and the configured portfast stands in. IOS states map to
+UniFi's: FWD forwarding, LRN learning, BLK/LIS/BKN discarding (the only state UniFi draws as blocked). Under
+rapid-PVST a port has one entry per VLAN; the port table shows the one that forwards least, then the lowest
+VLAN. A down port is `disabled`.
+
 ## Kinks
 
-- A newly linked port waits about 30 s (rapid-PVST listening and learning): UniFi's `stp.edge` should map to
-  `spanning-tree portfast` / `portfast trunk`.
-- UniFi runs RSTP with untagged BPDUs, the Catalyst rapid-PVST, so for VLANs other than 1 the Catalyst considers
-  itself root. Harmless on a single link; wrong with two. MST is likely the better match.
 - PoE: the tested Catalysts have none, so `poe=…` lines are ignored. A PoE-powered UniFi switch cannot sit behind
   a non-PoE Catalyst port.
 

@@ -279,7 +279,8 @@ class CompareTest(unittest.TestCase):
                 shown.append(l)
             blocks[name] = shown
         vlans = "\n".join(f"{l.split()[1]}   VLAN   active" for l in desired["global"] if l.startswith("vlan "))
-        top = [l for l in desired["global"] if not l.startswith("vlan ")] + ["spanning-tree extend system-id"]
+        top = [l for k, ls in desired.items() if not drift.is_interface(k) for l in ls
+               if not l.startswith(("vlan ", "no "))] + ["spanning-tree extend system-id"]
         self.assertEqual(drift.diff(desired, running_config(blocks, top=top), vlans + "\n1 default active"), {})
 
 
