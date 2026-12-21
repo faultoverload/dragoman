@@ -1,0 +1,184 @@
+# system_cfg from a UniFi Network 10.6 lab controller for a USW Pro Aggregation (12 ports mapped), one extra VLAN
+# Sanitised: credentials, controller identity, names and addresses removed; addresses -> 192.0.2.x.
+# unifi
+# system
+system.timezone=UTC0
+locale.timezone=EST5EDT,M3.2.0,M11.1.0
+# users
+# vlan
+vlan.status=disabled
+# bridge
+bridge.status=disabled
+# netconf
+# dhcpc
+dhcpc.status=enabled
+dhcpc.1.status=enabled
+dhcpc.1.devname=eth0
+# route
+route.status=enabled
+# resolv
+resolv.status=enabled
+# switch
+switch.power_source.status=disabled
+switch.poe.delay.msec=200
+switch.managementvlan=1
+switch.jumboframes=disabled
+switch.mtu=9216
+switch.stp.version=rstp
+switch.stp.priority=32768
+switch.stp.status=enabled
+switch.dot1x.status=disabled
+switch.trusted_port.status=disabled
+switch.vlan.1.id=1
+switch.vlan.1.mode=untagged
+switch.vlan.1.status=enabled
+switch.vlan.2.id=30
+switch.vlan.2.mode=tagged
+switch.vlan.2.status=enabled
+switch.dhcp_snoop.status=enabled
+# QoS Profile
+switch.qos.status=true
+# QoS Policy-Map
+switch.routing_enabled=false
+switch.port.1.name=SFP+ 1
+switch.port.1.lldpmed.opmode=enabled
+switch.port.1.lldpmed.topology_notify=disabled
+switch.port.1.stp.port_mode=enabled
+switch.port.1.stp.edge=auto
+switch.port.1.stp.bpdu_guard=disabled
+switch.port.1.keepalive=disabled
+switch.port.1.link_debounce=300
+switch.port.1.opmode=switch
+switch.port.1.port-security=disabled
+switch.port.2.name=SFP+ 2
+switch.port.2.lldpmed.opmode=enabled
+switch.port.2.lldpmed.topology_notify=disabled
+switch.port.2.stp.port_mode=enabled
+switch.port.2.stp.edge=auto
+switch.port.2.stp.bpdu_guard=disabled
+switch.port.2.keepalive=disabled
+switch.port.2.link_debounce=300
+switch.port.2.opmode=switch
+switch.port.2.port-security=disabled
+switch.port.3.name=SFP+ 3
+switch.port.3.lldpmed.opmode=enabled
+switch.port.3.lldpmed.topology_notify=disabled
+switch.port.3.stp.port_mode=enabled
+switch.port.3.stp.edge=auto
+switch.port.3.stp.bpdu_guard=disabled
+switch.port.3.keepalive=disabled
+switch.port.3.link_debounce=300
+switch.port.3.opmode=switch
+switch.port.3.port-security=disabled
+switch.port.4.name=SFP+ 4
+switch.port.4.lldpmed.opmode=enabled
+switch.port.4.lldpmed.topology_notify=disabled
+switch.port.4.stp.port_mode=enabled
+switch.port.4.stp.edge=auto
+switch.port.4.stp.bpdu_guard=disabled
+switch.port.4.keepalive=disabled
+switch.port.4.link_debounce=300
+switch.port.4.opmode=switch
+switch.port.4.port-security=disabled
+switch.port.5.name=SFP+ 5
+switch.port.5.lldpmed.opmode=enabled
+switch.port.5.lldpmed.topology_notify=disabled
+switch.port.5.stp.port_mode=enabled
+switch.port.5.stp.edge=auto
+switch.port.5.stp.bpdu_guard=disabled
+switch.port.5.keepalive=disabled
+switch.port.5.link_debounce=300
+switch.port.5.opmode=switch
+switch.port.5.port-security=disabled
+switch.port.6.name=SFP+ 6
+switch.port.6.lldpmed.opmode=enabled
+switch.port.6.lldpmed.topology_notify=disabled
+switch.port.6.stp.port_mode=enabled
+switch.port.6.stp.edge=auto
+switch.port.6.stp.bpdu_guard=disabled
+switch.port.6.keepalive=disabled
+switch.port.6.link_debounce=300
+switch.port.6.opmode=switch
+switch.port.6.port-security=disabled
+switch.port.7.name=SFP+ 7
+switch.port.7.lldpmed.opmode=enabled
+switch.port.7.lldpmed.topology_notify=disabled
+switch.port.7.stp.port_mode=enabled
+switch.port.7.stp.edge=auto
+switch.port.7.stp.bpdu_guard=disabled
+switch.port.7.keepalive=disabled
+switch.port.7.link_debounce=300
+switch.port.7.opmode=switch
+switch.port.7.port-security=disabled
+switch.port.8.name=SFP+ 8
+switch.port.8.lldpmed.opmode=enabled
+switch.port.8.lldpmed.topology_notify=disabled
+switch.port.8.stp.port_mode=enabled
+switch.port.8.stp.edge=auto
+switch.port.8.stp.bpdu_guard=disabled
+switch.port.8.keepalive=disabled
+switch.port.8.link_debounce=300
+switch.port.8.opmode=switch
+switch.port.8.port-security=disabled
+switch.port.9.name=SFP+ 9
+switch.port.9.lldpmed.opmode=enabled
+switch.port.9.lldpmed.topology_notify=disabled
+switch.port.9.stp.port_mode=enabled
+switch.port.9.stp.edge=auto
+switch.port.9.stp.bpdu_guard=disabled
+switch.port.9.keepalive=disabled
+switch.port.9.link_debounce=300
+switch.port.9.opmode=switch
+switch.port.9.port-security=disabled
+switch.port.10.name=SFP+ 10
+switch.port.10.lldpmed.opmode=enabled
+switch.port.10.lldpmed.topology_notify=disabled
+switch.port.10.stp.port_mode=enabled
+switch.port.10.stp.edge=auto
+switch.port.10.stp.bpdu_guard=disabled
+switch.port.10.keepalive=disabled
+switch.port.10.link_debounce=300
+switch.port.10.opmode=switch
+switch.port.10.port-security=disabled
+switch.port.11.name=SFP+ 11
+switch.port.11.lldpmed.opmode=enabled
+switch.port.11.lldpmed.topology_notify=disabled
+switch.port.11.stp.port_mode=enabled
+switch.port.11.stp.edge=auto
+switch.port.11.stp.bpdu_guard=disabled
+switch.port.11.keepalive=disabled
+switch.port.11.link_debounce=300
+switch.port.11.opmode=switch
+switch.port.11.port-security=disabled
+switch.port.12.name=SFP+ 12
+switch.port.12.lldpmed.opmode=enabled
+switch.port.12.lldpmed.topology_notify=disabled
+switch.port.12.stp.port_mode=enabled
+switch.port.12.stp.edge=auto
+switch.port.12.stp.bpdu_guard=disabled
+switch.port.12.keepalive=disabled
+switch.port.12.link_debounce=300
+switch.port.12.opmode=switch
+switch.port.12.port-security=disabled
+# rps
+rps.status=enabled
+rps.power_management_mode=dynamic
+rps.port.1.name=Port 1
+rps.port.1.mode=auto
+# syslog
+netconsole.host=192.0.2.237
+netconsole.port=5514
+netconsole.status=enabled
+# sshd
+# ntpclient
+# lcm
+lcm.sync=true
+lcm.status=true
+lcm.brightness=80
+lcm.idle_timeout=300
+lcm.touch_event=true
+lcm.night_mode_begins=22:00
+lcm.night_mode_ends=08:00
+lcm.orientation=0
+# pathmon
+# misc
