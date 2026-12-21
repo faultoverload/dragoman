@@ -30,7 +30,8 @@ DISABLED = {"forward": "disabled", "port_security_enabled": True, "port_security
             "native_networkconf_id": "", "tagged_vlan_mgmt": "block_all"}
 
 # The override keys a seed owns: set from the switch, or removed when the switch has nothing for them. Anything
-# else in an override (PoE mode, 802.1X, a voice network) is left as it is.
+# else in an override (PoE mode, 802.1X) is left as it is. The edge-port keys (loop protection, LLDP-MED, egress
+# limit, voice network) are written only by a backend that reads them (port_state's None: not known).
 OWNED = ("name", "forward", "native_networkconf_id", "tagged_vlan_mgmt", "excluded_networkconf_ids", "portconf_id",
          "port_security_enabled", "port_security_mac_address", "autoneg", "speed", "full_duplex", "stp_edge_state",
          "stp_bpdu_guard_enabled", "stp_port_mode", "isolation", "stormctrl_type", "stormctrl_bcast_enabled",
@@ -81,14 +82,18 @@ class FirstPush:
 
 
 def port_state(enabled=True, name=None, native=1, tagged=frozenset(), speed=None, full_duplex=True, edge="disabled",
-               bpdu_guard=False, stp=True, isolation=False, storm=None, secure_macs=None):
+               bpdu_guard=False, stp=True, isolation=False, storm=None, secure_macs=None, keepalive=None,
+               lldpmed=None, egress_kbps=None, voice=None):
     """A port as the switch runs it, in the terms seeding needs: `tagged` is a set of VLAN ids or ALL; `speed` a
     forced speed in Mbit/s (None: auto); `edge` "enabled" or "disabled"; `stp` False for a port that neither sends
     nor heeds BPDUs; `storm` {"type": "rate" or "level", "bcast": n, "mcast": n} or None; `secure_macs` the
-    allowed MACs (aa:bb:..) or None."""
+    allowed MACs (aa:bb:..) or None. Edge-port settings, each None when the backend does not read it: `keepalive`
+    and `lldpmed` booleans, `egress_kbps` the egress limit in kbit/s (0: none), `voice` the voice VLAN id (0: none,
+    which must be tagged on the port)."""
     return {"enabled": enabled, "name": name, "native": native, "tagged": tagged, "speed": speed,
             "full_duplex": full_duplex, "edge": edge, "bpdu_guard": bpdu_guard, "stp": stp, "isolation": isolation,
-            "storm": storm, "secure_macs": secure_macs}
+            "storm": storm, "secure_macs": secure_macs, "keepalive": keepalive, "lldpmed": lldpmed,
+            "egress_kbps": egress_kbps, "voice": voice}
 
 
 def override(state, networks):
@@ -136,6 +141,26 @@ def override(state, networks):
         fields.update(stormctrl_bcast_enabled=False, stormctrl_mcast_enabled=False)
     macs = state["secure_macs"]
     fields.update(port_security_enabled=bool(macs), port_security_mac_address=list(macs or []))
+    return edge_fields(fields, state, networks)
+
+
+def edge_fields(fields, state, networks):
+    """`fields` with the edge-port settings the state carries (keys missing from a state built before them count
+    as not known): (fields, None), or (None, why)."""
+    if state.get("keepalive") is not None:
+        fields["port_keepalive_enabled"] = bool(state["keepalive"])
+    if state.get("lldpmed") is not None:
+        fields["lldpmed_enabled"] = bool(state["lldpmed"])
+    kbps = state.get("egress_kbps")
+    if kbps is not None:
+        fields["egress_rate_limit_kbps_enabled"] = bool(kbps)
+        if kbps:
+            fields["egress_rate_limit_kbps"] = kbps
+    voice = state.get("voice")
+    if voice is not None:
+        if voice and voice not in networks:
+            return None, f"voice VLAN {voice} is not a network in the controller"
+        fields["voice_networkconf_id"] = networks[voice] if voice else ""
     return fields, None
 
 

@@ -5,7 +5,7 @@ claims it; a claim the backend cannot honour shows a control that silently does 
 only for a feature in the backend's `features` set (see FEATURES), and a bit with no feature behind it is never
 sent. Never claimed: fw_caps UTERM (the UI's debug console is a WebRTC session the controller asks the device to
 build, cmd build-ssh-session, not the device's SSH server), firmware updates (nothing is installed), SNMP, 802.1X,
-loop protection, L3 routing.
+L3 routing.
 
 Bit names and values are from unifi-emu's catalog/capability_bits.json (MIT; NOTICE), which reads them
 out of the Network application (10.4.57 and 10.6.106). Only the families a switch uses are carried over.
@@ -89,6 +89,9 @@ FEATURES = {
     "vlan-access": ("vlan_caps", VLAN_ACCESS),
     "vlan-tagging": ("vlan_caps", VLAN_TAGGING),
     "overheating": ("sys_error_caps", SYSERR_OVERHEATING),   # the inform's `overheating` comes from real sensors
+    "lldp-med": ("feature_caps", SW_LLDP_MED),               # switch.port.N.lldpmed.*, and the Voice VLAN with it
+    "egress-rate-limit": ("feature_caps", SW_EGRESS_RATE_LIMIT),   # switch.port.N.egress_rate_limit_kbps
+    "loop-protection": ("feature_caps", SW_KEEPALIVE_LOOP_PROTECTION),   # switch.port.N.keepalive; Re-enable
 }
 
 SWITCH_FIELDS = ("feature_caps", "feature_caps2", "stp_caps", "storm_control_caps", "vlan_caps", "igmp_snoop_caps")

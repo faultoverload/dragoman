@@ -122,7 +122,16 @@ class OverrideTest(unittest.TestCase):
             fields, why = seed.override(st, NETS)
             self.assertIsNone(why)
             seeds[o["port_idx"]] = fields
-        self.assertEqual(seed.merged(STORED["port_overrides"], seeds)[1], [])
+        # The fixture predates the edge-port keys; the lab controller (10.6.109) stores those as written, so the
+        # first seed adds them to every enabled port once and the next one changes nothing.
+        first, changed = seed.merged(STORED["port_overrides"], seeds)
+        edge = {"port_keepalive_enabled": False, "lldpmed_enabled": True, "egress_rate_limit_kbps_enabled": False,
+                "voice_networkconf_id": ""}
+        self.assertEqual(changed, [o["port_idx"] for o in STORED["port_overrides"] if o.get("forward") != "disabled"])
+        for o in first:
+            if o.get("forward") != "disabled":
+                self.assertEqual({k: o[k] for k in edge}, edge)
+        self.assertEqual(seed.merged(first, seeds)[1], [])
 
     def test_disabled_port_is_the_web_uis_combination(self):
         fields, _ = seed.override(seed.port_state(enabled=False, name="off"), NETS)

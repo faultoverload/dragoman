@@ -43,7 +43,7 @@ Still not read, so still made up: `autoneg` (the oper
 `auto-negotiate` leaf says `false` for a gigabit port that `show interfaces status` shows as `a-full a-1000`, so it
 is not trusted) and `dot1x`. `satisfaction` is computed from the counters, `anomalies` and `error_disabled` come from
 the CLI (Alerts and aggregation state, below), and the capability masks from what the translator honours
-(`docs/protocol.md`, "Capabilities": the Catalyst claims `fw_caps` 1025, `feature_caps` 533452, `stp_caps` 3,
+(`docs/protocol.md`, "Capabilities": the Catalyst claims `fw_caps` 1025, `feature_caps` 1582076, `stp_caps` 3,
 `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 for its sensor-backed `overheating`, and channels up to half
 its mapped ports).
 
@@ -93,6 +93,7 @@ agent pushes it again after 30 s, then 60, 120, ... up to 10 minutes (`docs/prot
 | Jumbo frames | `system mtu 9198`, off: `system mtu 1500` |
 | DHCP snooping | `no ip dhcp snooping vlan 1-4094`, `ip dhcp snooping vlan <carried VLANs>`, `no ip dhcp snooping information option`, `ip dhcp snooping`, `ip dhcp snooping trust` on the uplink (an aggregated uplink: its port-channel and every member); off, or with no valid `CISCO_UPLINK`: `no ip dhcp snooping`, `no ip dhcp snooping vlan 1-4094` |
 | IGMP snooping per VLAN | `ip igmp snooping vlan N`, `... immediate-leave`, `... querier address <ip>`, each also in its `no` form (below) |
+| Voice VLAN, LLDP-MED, egress rate limit, loop protection | `switchport voice vlan`, `lldp med-tlv-select`, a shaping policy per port, `keepalive` (see Edge ports) |
 | (always) | `lldp run`; `switchport nonegotiate` on every port (no DTP toward UniFi switches) |
 
 PoE lines (`poe=…`) are ignored: the tested Catalysts have none, so a PoE-powered UniFi switch cannot sit behind
@@ -154,6 +155,95 @@ rows (`active: false`, speed 0), and replaced `aggregated_by` with `false`: the 
 its own port overrides, so it only shows an aggregation that UniFi configured. No LACP partner was available, so
 `partner_system_id` and an `active: true` row are tested against the documented `show lacp neighbor` layout only.
 The simulated switch reports the config-side fields, without `lacp_state`.
+
+## Edge ports
+
+`agent/cisco_edgeport.py`: voice VLAN, LLDP-MED, egress rate limit and loop protection. The keys were read from the
+lab controller (10.6.109) with a scratch simulated switch claiming `LLDP_MED`, `EGRESS_RATE_LIMIT` and
+`KEEPALIVE_LOOP_PROTECTION` (`tests/fixtures/system_cfg_edgeport_lab.txt`, `docs/protocol.md`).
+
+| UniFi `system_cfg` | IOS |
+|---|---|
+| `switch.vlan.<slot>.port.N.voice=enabled` on a port whose only tagged VLAN is the voice VLAN | access port: `switchport mode access`, `switchport access vlan <native>`, `switchport voice vlan <voice>` |
+| the same on a port that tags other VLANs too, is aggregated or has a MAC filter | the usual trunk, which carries the voice VLAN; not advertised, logged |
+| no voice VLAN | `no switchport voice vlan` |
+| `switch.port.N.lldpmed.opmode=enabled` / `disabled` | `lldp med-tlv-select network-policy`, `... location`, `... inventory-management` / their `no` forms |
+| `switch.port.N.lldpmed.topology_notify=enabled` | logged: an SNMP notification, and the agent runs no SNMP |
+| `switch.port.N.egress_rate_limit_kbps=<kbps>` | global `policy-map unifi-egress-port<N>` / `class class-default` / `shape average <kbps x 1000>`, and `service-policy output unifi-egress-port<N>` on the port |
+| no egress key (the controller's off form) | `no policy-map unifi-egress-port<N>` for every mapped port without a limit (the `@egress` block) |
+| `switch.port.N.keepalive=enabled` / `disabled` | `keepalive 10` / `no keepalive`; globally `errdisable recovery cause loopback` while any port has it, otherwise its `no` form |
+
+A key the controller does not send (a device that claims none of these) leaves the switch's setting alone; with the
+claims, it sends `lldpmed.*` and `keepalive` for every port.
+
+Decisions and what IOS does, proven on the 3850-12XS (16.12.07) with the agent's render and push on four ports
+(below):
+
+- **Voice VLAN only on an access port.** The controller sends a voice VLAN only beside the same VLAN tagged on the
+  port (setting the port's tagged VLANs to none clears its voice network). IOS refuses an LLDP-MED network policy
+  on a trunk (`network-policy <n>`: "Command rejected: Network Policy is not supported on a trunk port") and takes
+  `switchport voice vlan` on a trunk without using it (Cisco's guide: configuration allowed, not supported). On an
+  access port the voice VLAN goes into the port's LLDP-MED network policy (and CDP), and the port passes the same
+  frames UniFi's would: native untagged, voice tagged. So a port whose tagged set is exactly its voice VLAN is
+  written that way; a port that tags more keeps its trunk and the voice VLAN is not advertised (UniFi's default
+  "Allow All" tags every network, so set the port to tag only the voice network for a phone to learn it). A MAC
+  filter keeps the trunk too: a secure MAC on an access port binds to one VLAN, which would drop the phone's voice
+  frames.
+- **Portfast.** `switchport voice vlan` adds `spanning-tree portfast` to a port without it; the spanning-tree lines
+  come after it in the block and state UniFi's edge setting outright (`no spanning-tree portfast` takes it off
+  again, and `no switchport voice vlan` leaves portfast as it is). With edge `auto` an access port is an edge, as
+  with any access port (Spanning tree, above).
+- **LLDP-MED** is on by default in IOS (sent once an LLDP-MED endpoint is heard); the running config shows only the
+  `no` forms. There is no per-port MED switch other than its TLVs, so off is all three TLVs off (power management is
+  not offered on these switches). The controller drops a port's voice VLAN while its LLDP-MED is off.
+- **Egress shaping.** One policy per port, named after its UniFi port number, so a change of rate edits the policy
+  in place: IOS takes a new `shape average` on a policy attached to a port and the port's target rate follows at
+  once (`show policy-map interface`), while attaching a second output policy is refused with "Policy map ... is
+  already attached" (no `%`: the push's error check matches it). `no policy-map` of an attached policy detaches it
+  without a word, and `no service-policy output` after that is refused ("% policy map ... not configured"), so a
+  limit that goes is detached in the policy-undo step that runs before the global blocks, and its policy removed
+  in `@egress`. IOS takes `no policy-map` for a policy that does not exist silently, so the block states every
+  port's policy outright and needs no record. `shape average` takes 15000 bit/s to 100 Gbit/s; the controller
+  allows 64 to 9,999,999 kbit/s. A shaper queues the excess rather than dropping it at once. Only policies named
+  `unifi-egress-port<N>` are the agent's: another output policy on a port is left alone, and the agent's attach then
+  fails (refused block, retried) until the operator removes theirs. Not measured: the shaped rate under traffic
+  (no links on the 12XS).
+- **Loop protection is IOS keepalive.** A port with keepalive sends a loopback frame every 10 s; if it comes back,
+  IOS err-disables the port with cause `loopback` (`errdisable detect cause loopback` is on by default), which the
+  agent reports as UniFi's loop protection (`error_disabled_reason` 1, Alerts below). Recovery: the controller's
+  Re-enable, or IOS after 300 s (`errdisable recovery cause loopback`, on while any port has keepalive). It sees a
+  loop that brings a port's own frames back to it, as UniFi's keepalive does; a loop between two ports is spanning
+  tree's (not tested: the 12XS has no links).
+- **Keepalive defaults differ per port.** On a 3850-24T the built-in copper ports Gi1/0/1-24 run keepalive by
+  default (`show interfaces`: "Keepalive set (10 sec)", nothing in the running config); the uplink module's
+  Gi1/1/x and Te1/1/x, and every port of a 3850-12XS, do not ("Keepalive not set"), and `keepalive` typed there
+  shows as `keepalive 10`. The running config cannot tell "default on" from "off", so the agent reads `show
+  interfaces | include line protocol|Keepalive` with every running config and writes the implied `keepalive <n>`
+  into each port that runs one by default before comparing (`annotate_running`). UniFi's default is loop protection
+  off, so a newly adopted 3850-24T's copper ports differ from the controller's defaults; that is a blocking
+  difference for the held first push and is seeded into the controller (`port_keepalive_enabled: true`), and the
+  recovery line that follows is harmless. An agent that is already applying turns keepalive off on those ports
+  once the controller sends `keepalive=disabled` (no traffic is affected; IOS no longer detects a looped port).
+
+Drift: `switchport voice vlan` and `keepalive` are value families (default none, the keepalive read against the
+annotated config); the MED lines are on by default, so a missing `no` form is drift as well as a `no` form where
+on is wanted. A rule in the comparison came with this: for any line that IOS shows only in its `no` form, a wanted
+`no` form the switch does not show is drift. Before, `no ip igmp snooping vlan N` and `no ip dhcp snooping
+information option` were never found missing; the first push now counts turning off DHCP option 82 under snooping
+as harmless (a plain DHCP server rejects requests that carry it). Unwanted policies of the agent's names are found
+in `@egress`, unwanted attachments by the policy undo (as for port security).
+
+Proven on the 3850-12XS (16.12.07), the agent's render, compare and push from a scratch process (its own state
+directory, `CISCO_PORTS` limited to Te2/0/5-8 as UniFi ports 1-4, the lab controller's keys): voice VLAN 30 on an
+access port, LLDP-MED off on a trunk, a 100 Mbit/s and a 64 kbit/s shaper, keepalive with its recovery line (83
+lines; `show policy-map interface` target rate 100000000, `show interfaces` "Keepalive set (10 sec)", `show
+errdisable recovery` loopback Enabled); the same config again sent nothing and a drift check found the switch
+clean. Then a new rate of 2.5 Gbit/s, one limit and the voice VLAN removed (45 lines, the attachment removed before
+its policy). Then hand changes (a MED TLV off, a MED TLV on where off was wanted, an attachment removed, `no
+keepalive`, a hand-made `unifi-egress-port1` attached to a port, the recovery line removed): the drift check named
+all seven and one push put them back; the next check found it clean. Then everything off (62 lines): the four ports
+read exactly as before the test, with no policy and no recovery line left. Not proven, for want of links: a phone
+learning its VLAN, a looped port tripping keepalive, the shaped rate under load.
 
 ## Port disable and site settings
 
@@ -261,10 +351,10 @@ Decisions:
   such a port still waits about 30 s after link-up (listening, learning) unless the port is set to edge or its
   tagged VLANs are blocked.
 - **BPDU guard recovery.** A guarded port that hears a BPDU goes err-disabled. The controller shows that as an
-  alert with a Re-enable action, but on 10.6.109 it lets Re-enable through only for a switch that claims loop
-  protection, which the agent does not (Alerts and aggregation state, below). So IOS re-enables the port after its
-  recovery interval (300 s by default) and the guard trips again if the BPDUs persist. The recovery line is on
-  while any port has the guard and off otherwise.
+  alert with a Re-enable action, which it lets through only for a switch that claims loop protection; the agent
+  does since round 3 (Edge ports), so Re-enable bounces the port at once (Alerts and aggregation state, below).
+  Otherwise IOS re-enables it after its recovery interval (300 s by default), and the guard trips again if the
+  BPDUs persist. The recovery line is on while any port has the guard and off otherwise.
 - **STP off on a port** becomes BPDU filter: the port neither sends nor listens to BPDUs and forwards at once.
   Caveat: a loop through such a port is never detected, exactly as on a UniFi switch with STP off on the port.
 - **Priority** is sent only if IOS takes it (multiples of 4096 up to 61440); anything else is logged.
@@ -348,9 +438,9 @@ that way would be a false loop alert. When the port is no longer err-disabled th
 Re-enable (`port-recovery`): on 10.6.109 the controller answers the UI's Re-enable (`cmd/devmgr port-recovery`
 with `port_idx`) with `api.err.NotSupported` unless the device claims `KEEPALIVE_LOOP_PROTECTION` in
 `feature_caps`, and with `api.err.InvalidTargetPort` for a port that does not report `error_disabled`. The agent
-does not claim loop protection (it does not translate `switch.port.N.keepalive`), so today the Re-enable button
-does not reach it and IOS's errdisable recovery brings a BPDU-guarded port back. The handler is there for when it
-does: proven end to end on the lab controller with a scratch agent on the 3850-12XS that claimed the loop-protection
+claims loop protection since it translates `switch.port.N.keepalive` (Edge ports), so the Re-enable button reaches
+it for a port held by BPDU guard or by a detected loop; IOS's errdisable recovery brings such a port back as well,
+after 300 s. Proven end to end on the lab controller with a scratch agent on the 3850-12XS that claimed the loop-protection
 bit and reported the 12XS's one err-disabled port (Te2/0/1, err-disabled by storm-control from an earlier link) as
 BPDU guard, both only in that scratch copy. Re-enable arrived as `{"cmd": "port-recovery", "port": 1}`, the agent
 found the port in the err-disabled list, sent `shutdown` / `no shutdown`, and the port read `notconnect` with its
@@ -432,7 +522,8 @@ before authentication: "Host key is not trusted"); `CISCO_REPIN=1` re-pinned bot
   exception is a reload the agent ran itself (Restart with `CISCO_ALLOW_RELOAD=1`), which does the same once the
   switch answers.
 - **Verification.** Every `CISCO_VERIFY_MIN` minutes (default 10; the first check runs once the agent has a
-  config) the agent reads `show running-config` and `show vlan brief`. It compares them with the rendered config,
+  config) the agent reads `show running-config`, `show vlan brief` and the keepalive lines of `show interfaces`
+  (Edge ports). It compares them with the rendered config,
   block by block. Only blocks that differ are pushed again: a whole port block, or only the missing global lines.
   A repaired port block is compared with what the switch shows for it, so port-policy lines the switch has and
   the controller does not want (storm control, `switchport protected`, port security and its MACs) are removed

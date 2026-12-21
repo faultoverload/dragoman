@@ -54,12 +54,15 @@ FAMILIES = [
     (r"switchport port-security maximum", r"\d+", "1"),
     (r"ip dhcp snooping vlan", r".+", None),
     (r"qos queue-softmax-multiplier", r"\d+", "100"),
+    (r"switchport voice vlan", r"\S+", None),
+    (r"keepalive", r"\d+", None),   # the running config is annotated with a port's default (cisco_edgeport.py)
 ]
 VLAN_FAMILIES = {"switchport trunk allowed vlan", "ip dhcp snooping vlan"}   # values compared as VLAN sets
 _FAM = [(re.compile(rf"(?P<key>{k})(?: (?P<val>{v}))?"), d) for k, v, d in FAMILIES]
 
 # Lines that are on by IOS default: the running config shows only their "no" form.
-DEFAULT_ON = re.compile(r"ip igmp snooping vlan \d+|ip dhcp snooping information option")
+DEFAULT_ON = re.compile(r"ip igmp snooping vlan \d+|ip dhcp snooping information option"
+                        r"|lldp med-tlv-select (network-policy|location|inventory-management)")
 
 
 def family(line):
@@ -200,6 +203,10 @@ def compare(want_lines, have_lines):
     out += [Diff(f"missing: {l}", "missing", line=l) for l in verbatim
             if l not in shown and not (DEFAULT_ON.fullmatch(l) and f"no {l}" not in shown)]
     for body in absent:
+        if DEFAULT_ON.fullmatch(body):   # off is shown as its `no` form; nothing shown means on
+            if f"no {body}" not in shown:
+                out.append(Diff(f"missing: no {body}", "missing", line=f"no {body}"))
+            continue
         if f"no {body}" not in shown and any(h == body or h.startswith(body + " ") for h in have_lines):
             line = next(h for h in have_lines if h == body or h.startswith(body + " "))
             out.append(Diff(f"unwanted: {line}", "unwanted", line=line))
