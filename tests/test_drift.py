@@ -1,0 +1,449 @@
+"""Drift detection and IOS sessions (agent/cisco_session.py, agent/cisco_drift.py), offline: a fake IOS vty stands
+in for the switch."""
+import asyncio
+import json
+import logging
+import os
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from tests.util import fixture
+import cisco
+import cisco_drift as drift
+import cisco_session as session
+
+PORTS_12 = cisco.expand_ports("Te1/0/1-12")
+
+
+class FakeIOS:
+    """Answers like an IOS vty: echo, then the command's output, then the prompt. Each answer is its own message
+    (the login prompt arrives before anything is typed, as on a real switch), read at most `chunk` characters at a
+    time. errors: {command: output}. Lines over `width` are echoed scrolled ("$" and backspaces), lines over 252
+    characters are cut as IOS cuts them. stale: commands preceded by an extra prompt, as a reprinted prompt would
+    be."""
+
+    def __init__(self, errors=None, host="sw1", width=80, chunk=7, valid_ifs=None, hang_on=None, running="",
+                 stale=()):
+        self.errors, self.host, self.width, self.chunk = errors or {}, host, width, chunk
+        self.valid_ifs, self.stale = valid_ifs, stale
+        self.hang_on, self.running = hang_on, running
+        self.mode = None
+        self.sent, self.typed = [], []
+        self.pending = ["\r\nUser Access Verification\r\n\r\n" + self.prompt()]
+        self.more = asyncio.Event()
+        self.more.set()
+        self.stdin, self.stdout = self, self
+
+    def prompt(self):
+        return f"{self.host}({self.mode})#" if self.mode else f"{self.host}#"
+
+    # stdin
+    def write(self, data):
+        for line in data.split("\n")[:-1]:
+            self._line(line[:252])
+        self.more.set()
+
+    def _line(self, line):
+        self.typed.append(line)
+        cmd = line.strip()
+        if cmd == self.hang_on:
+            self.pending.append(line)   # echo, then nothing: the switch stops answering
+            return
+        if cmd in self.stale:
+            self.pending.append("\r\n" + self.prompt())
+        echo = line
+        if len(line) + len(self.prompt()) > self.width:
+            keep = self.width - len(self.prompt()) - 2
+            echo = line[:keep] + "\b" * keep + "$" + line[-(keep - 1):]
+        out = self.errors.get(cmd, "")
+        if cmd == "configure terminal":
+            out, self.mode = "Enter configuration commands, one per line.  End with CNTL/Z.", "config"
+        elif cmd == "end":
+            self.mode = None
+        elif cmd == "exit":
+            self.mode = "config" if self.mode and self.mode != "config" else None
+        elif cmd.startswith("interface ") and not out:
+            if self.valid_ifs is None or cmd.split()[1] in self.valid_ifs:
+                self.mode = "config-if"
+            else:
+                out = "                    ^\n% Invalid input detected at '^' marker."
+        elif cmd.startswith("hostname "):
+            self.host = cmd.split()[1]
+        elif cmd == "show running-config":
+            out = self.running
+        elif cmd == "write memory":
+            out = "Building configuration...\n[OK]"
+        if self.mode and cmd and not out:
+            self.sent.append(cmd)
+        self.pending.append(echo + "\r\n" + (out.replace("\n", "\r\n") + "\r\n" if out else "") + self.prompt())
+
+    # stdout
+    async def read(self, n):
+        while not self.pending:
+            self.more.clear()
+            await self.more.wait()
+        chunk, self.pending[0] = self.pending[0][:self.chunk], self.pending[0][self.chunk:]
+        if not self.pending[0]:
+            self.pending.pop(0)
+        await asyncio.sleep(0)
+        return chunk
+
+
+def run_push(fake, cmds, pred=session.is_error):
+    async def go():
+        s = session.Session(fake, timeout=0.5)
+        await s.start()
+        await s.run("configure terminal")
+        res, failed = await session.push(s, cmds, pred)
+        await s.run("end")
+        return res, failed
+    return asyncio.run(go())
+
+
+class SessionTest(unittest.TestCase):
+    def test_each_error_belongs_to_its_own_command(self):
+        # A prompt that arrives before a command's echo (here a reprinted one) used to end that command's read, so
+        # its error was read with the next command, or never.
+        fake = FakeIOS(errors={"switchport trunk native vlan 5000": "  ^\n% Invalid input detected at '^' marker."},
+                       stale={"switchport trunk native vlan 5000", "exit"}, chunk=4096)
+        cmds = ["interface Te1/0/1", " description a", " exit",
+                "interface Te1/0/2", " switchport trunk native vlan 5000", " exit"]
+        res, failed = run_push(fake, cmds)
+        by_cmd = {r.cmd: r.errors() for r in res}
+        self.assertEqual(by_cmd[" switchport trunk native vlan 5000"], ["% Invalid input detected at '^' marker."])
+        self.assertEqual(by_cmd[" description a"], [])
+        self.assertEqual(failed, {"Te1/0/2"})
+
+    def test_error_on_the_last_line_is_not_lost(self):
+        # The old reader stopped at the login prompt, so every read ran one command behind and the error printed
+        # for the last line before "end" was never read at all.
+        fake = FakeIOS(errors={"vlan 4095": "Command rejected: Bad VLAN list"}, chunk=3)
+        res, failed = run_push(fake, ["lldp run", "vlan 4095"])
+        self.assertEqual(res[-1].errors(), ["Command rejected: Bad VLAN list"])
+        self.assertEqual(failed, {"top"})
+
+    def test_children_of_a_failed_parent_are_not_sent(self):
+        fake = FakeIOS(valid_ifs={"Te1/0/2"})
+        res, failed = run_push(fake, ["interface Te1/0/13", " description x", " exit",
+                                      "interface Te1/0/2", " description y", " exit"])
+        self.assertNotIn(" description x", fake.typed)
+        self.assertIn("description y", fake.sent)
+        self.assertEqual(failed, {"Te1/0/13"})
+
+    def test_line_wider_than_the_terminal(self):
+        name = "a deliberately long description that IOS will scroll sideways on an eighty column terminal xyz"
+        res, failed = run_push(FakeIOS(width=80), ["interface Te1/0/1", f" description {name}", " exit"])
+        self.assertEqual(failed, set())
+        self.assertEqual(res[1].mode, "config-if")
+
+    def test_long_vlan_list_is_split_not_cut(self):
+        vlans = list(range(2, 400, 3))
+        line = " switchport trunk allowed vlan " + ",".join(map(str, vlans))
+        fake = FakeIOS(width=511)
+        res, failed = run_push(fake, ["interface Te1/0/1", line, " exit"])
+        self.assertEqual(failed, set())
+        sent = [t for t in fake.typed if "allowed vlan" in t]
+        self.assertGreater(len(sent), 1)
+        self.assertTrue(all(len(t) <= session.MAX_LINE for t in sent))
+        self.assertTrue(sent[0].startswith(" switchport trunk allowed vlan 2,"))
+        self.assertTrue(all(t.startswith(" switchport trunk allowed vlan add ") for t in sent[1:]))
+        got = set()
+        for t in sent:
+            got |= session.vlan_ids(t.split()[-1])
+        self.assertEqual(got, set(vlans))
+
+    def test_other_overlong_line_fails_its_block_unsent(self):
+        fake = FakeIOS(width=511)
+        res, failed = run_push(fake, ["interface Te1/0/1", " description " + "x" * 250, " exit",
+                                      "interface Te1/0/2", " description ok", " exit"])
+        self.assertEqual(failed, {"Te1/0/1"})
+        self.assertFalse(any("xxxx" in t for t in fake.typed))
+        self.assertIn("description ok", fake.sent)
+
+    def test_hostname_change_moves_the_prompt(self):
+        res, failed = run_push(FakeIOS(), ["hostname core-b", "lldp run"])
+        self.assertEqual(failed, set())
+
+    def test_silent_switch_raises(self):
+        with self.assertRaises(session.SessionError):
+            run_push(FakeIOS(hang_on="lldp run"), ["lldp run"])
+
+    def test_benign_warning_can_be_excluded(self):
+        fake = FakeIOS(errors={"spanning-tree portfast": "%Warning: portfast should only be enabled on ports"})
+        pred = lambda l: session.is_error(l) and "portfast should only" not in l
+        _, failed = run_push(fake, ["interface Te1/0/1", " spanning-tree portfast", " exit"], pred)
+        self.assertEqual(failed, set())
+
+
+def running_config(blocks, top=("spanning-tree mode rapid-pvst", "spanning-tree extend system-id", "lldp run")):
+    """A running config as IOS 16.12 prints it: defaults left out, the lines in IOS's own order."""
+    out = ["Building configuration...", "", "Current configuration : 9509 bytes", "!", "version 16.12",
+           "hostname sw1", "!"] + list(top) + ["!"]
+    for name, lines in blocks.items():
+        out += [f"interface {name}"] + [f" {l}" for l in lines] + ["!"]
+    return "\n".join(out + ["end"])
+
+
+VLANS = """VLAN Name                             Status    Ports
+---- -------------------------------- --------- -------------------------------
+1    default                          active    Te1/0/1, Te1/0/2
+30   VLAN0030                         active
+1002 fddi-default                     act/unsup
+"""
+
+# What the 12-port lab switch showed for a port the agent had configured as a trunk with native 1, tagged 30.
+TRUNK_SHOWN = ["switchport trunk allowed vlan 1,30", "switchport mode trunk", "switchport nonegotiate"]
+
+
+def lab_cfg():
+    return "\n".join(["switch.vlan.1.id=1", "switch.vlan.1.mode=untagged", "switch.vlan.2.id=30",
+                      "switch.vlan.2.mode=tagged", "switch.stp.status=enabled", "switch.stp.version=rstp",
+                      "switch.stp.priority=32768"])
+
+
+class CompareTest(unittest.TestCase):
+    def desired(self):
+        return cisco.render(cisco.parse_cfg(lab_cfg()), PORTS_12)[0]
+
+    def test_ios_defaults_are_not_drift(self):
+        desired = self.desired()
+        running = running_config({p: TRUNK_SHOWN for p in PORTS_12})
+        self.assertEqual(drift.diff(desired, running, VLANS), {})
+
+    def test_access_port_with_defaults_left_out(self):
+        want = ["no description", "switchport mode access", "switchport nonegotiate", "switchport access vlan 1",
+                "no switchport trunk native vlan", "no switchport trunk allowed vlan", "speed auto", "duplex auto"]
+        self.assertEqual(drift.compare(want, ["switchport mode access", "switchport nonegotiate"]), [])
+
+    def test_vlan_lists_compare_as_sets(self):
+        want = ["switchport trunk allowed vlan " + ",".join(str(v) for v in [1, 20, 21, 22, 30] + list(range(100, 111)))]
+        self.assertEqual(drift.compare(want, ["switchport trunk allowed vlan 1,20-22,30,100-110"]), [])
+        self.assertEqual(drift.compare(["switchport trunk allowed vlan 2,5,50,53"],
+                                       ["switchport trunk allowed vlan 2,5", "switchport trunk allowed vlan add 50,53"]), [])
+        self.assertEqual(drift.compare(["no switchport trunk allowed vlan"], []), [])
+
+    def test_hand_changes_are_found(self):
+        desired = self.desired()
+        blocks = {p: TRUNK_SHOWN for p in PORTS_12}
+        blocks["TenGigabitEthernet1/0/12"] = ["description by hand", "switchport access vlan 30",
+                                              "switchport mode access", "switchport nonegotiate", "speed 100"]
+        found = drift.diff(desired, running_config(blocks), VLANS)
+        self.assertEqual(list(found), ["TenGigabitEthernet1/0/12"])
+        text = " | ".join(found["TenGigabitEthernet1/0/12"])
+        for word in ("description: switch has by hand", "switchport mode: switch has access, wanted trunk",
+                     "switchport access vlan: switch has 30", "switchport trunk allowed vlan: switch has the IOS default, wanted 1,30"):
+            self.assertIn(word, text)
+        # Only that block is pushed again, whole.
+        cmds = cisco.commands(desired, drift.repair_base(desired, found))
+        self.assertEqual(cmds[0], "interface TenGigabitEthernet1/0/12")
+        self.assertEqual(cmds[1:-1], [f" {l}" for l in desired["TenGigabitEthernet1/0/12"]])
+
+    def test_unmanaged_lines_are_not_drift(self):
+        desired = self.desired()
+        blocks = {p: TRUNK_SHOWN for p in PORTS_12}
+        blocks["TenGigabitEthernet1/0/1"] = TRUNK_SHOWN + ["no cdp enable", "no lldp transmit"]
+        self.assertEqual(drift.diff(desired, running_config(blocks), VLANS), {})
+
+    def test_missing_vlan_and_global_line(self):
+        desired = self.desired()
+        running = running_config({p: TRUNK_SHOWN for p in PORTS_12}, top=("spanning-tree mode rapid-pvst",))
+        found = drift.diff(desired, running, VLANS.replace("30   VLAN0030", "31   VLAN0031"))
+        self.assertEqual(sorted(found["global"]), ["missing: lldp run", "missing: vlan 30"])
+        self.assertEqual(cisco.commands(desired, drift.repair_base(desired, found)), ["lldp run", "vlan 30"])
+
+    def test_priority_and_sub_mode_blocks(self):
+        want = ["spanning-tree mst configuration", " name unifi", " revision 1", " exit", "spanning-tree mode mst",
+                "spanning-tree mst 0 priority 4096", "no spanning-tree vlan 1-4094 priority"]
+        top = ["spanning-tree mode mst", "spanning-tree mst 0 priority 4096", "spanning-tree mst configuration"]
+        run = running_config({}, top=top).replace("spanning-tree mst configuration",
+                                                  "spanning-tree mst configuration\n name unifi\n revision 1")
+        self.assertEqual(drift.diff({"@stp": want}, run, VLANS), {})
+        run2 = run.replace("spanning-tree mode mst", "spanning-tree mode mst\nspanning-tree vlan 1-4094 priority 8192")
+        self.assertEqual(drift.diff({"@stp": want}, run2, VLANS),
+                         {"@stp": ["spanning-tree vlan 1-4094 priority: switch has 8192, wanted the IOS default"]})
+
+    def test_udm_fixture_matches_its_own_ios_view(self):
+        # A 26-port render against a running config written the way IOS shows each of its blocks.
+        ports = cisco.expand_ports("Gi1/0/1-24,Te1/1/3-4")
+        desired = cisco.render(cisco.parse_cfg(fixture("system_cfg_us24pro2_udm.txt")), ports)[0]
+        blocks = {}
+        for name in ports:
+            shown = []
+            for l in desired[name]:
+                if l.startswith("no ") or l in ("speed auto", "duplex auto", "switchport access vlan 1"):
+                    continue
+                if l.startswith("switchport trunk allowed vlan "):
+                    l = "switchport trunk allowed vlan " + ",".join(session.vlan_ranges(session.vlan_ids(l.split()[-1])))
+                shown.append(l)
+            blocks[name] = shown
+        vlans = "\n".join(f"{l.split()[1]}   VLAN   active" for l in desired["global"] if l.startswith("vlan "))
+        top = [l for l in desired["global"] if not l.startswith("vlan ")] + ["spanning-tree extend system-id"]
+        self.assertEqual(drift.diff(desired, running_config(blocks, top=top), vlans + "\n1 default active"), {})
+
+
+class RecordTest(unittest.TestCase):
+    def test_failed_block_keeps_its_old_record(self):
+        desired = {"global": ["lldp run", "vlan 30"], "Gi1/0/1": ["description new"], "Gi1/0/2": ["description b"]}
+        old = {"global": ["lldp run"], "Gi1/0/1": ["description old"], "Gi1/0/2": ["description a"]}
+        rec = drift.merge_record(desired, old, {"Gi1/0/1"})
+        self.assertEqual(rec, {"global": ["lldp run", "vlan 30"], "Gi1/0/1": ["description old"],
+                               "Gi1/0/2": ["description b"]})
+        rec = drift.merge_record(desired, old, {"top"})
+        self.assertEqual(rec["global"], ["lldp run"])
+        self.assertEqual(rec["Gi1/0/1"], ["description new"])
+        # A block never applied before stays out of the record.
+        self.assertNotIn("Gi1/0/3", drift.merge_record({"global": [], "Gi1/0/3": ["x"]}, {}, {"Gi1/0/3"}))
+
+
+class BootTest(unittest.TestCase):
+    def test_uptime_ignores_a_wrong_clock(self):
+        d = {"current-time": "2026-12-21T03:18:26+00:00", "boot-time": "2026-12-21T01:01:12+00:00"}
+        self.assertEqual(drift.uptime(d), 2 * 3600 + 17 * 60 + 14)
+
+    def test_reboot_seen_across_agent_restarts(self):
+        with tempfile.TemporaryDirectory() as d:
+            now = 1_800_000_000
+            w = drift.BootWatch(d)
+            self.assertFalse(w.observe(3600, now))            # first sight: nothing to compare with
+            self.assertFalse(w.observe(3660 + 30, now + 60))   # 30 s of jitter is no reboot
+            w2 = drift.BootWatch(d)                            # the agent restarts
+            self.assertFalse(w2.observe(7200, now + 3600))
+            self.assertTrue(w2.observe(300, now + 7200))      # booted 5 minutes ago
+            self.assertFalse(drift.BootWatch(d).observe(360, now + 7260))
+
+
+class RepairsTest(unittest.TestCase):
+    def test_same_drift_after_a_push_is_left_alone(self):
+        r = drift.Repairs()
+        desired = {"Gi1/0/1": ["x"]}
+        found = {"Gi1/0/1": ["missing: x"]}
+        fresh, stuck = r.filter(desired, found)
+        self.assertEqual((fresh, stuck), (found, {}))
+        r.pushed(desired, fresh)
+        self.assertEqual(r.filter(desired, found), ({}, found))   # reported once
+        self.assertEqual(r.filter(desired, found), ({}, {}))      # then quiet
+        self.assertEqual(r.filter({"Gi1/0/1": ["y"]}, found)[0], found)   # new desired lines: try again
+
+
+class BackendTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        env = {"CISCO_HOST": "192.0.2.10", "CISCO_USER": "u", "CISCO_PW": "p", "CISCO_PORTS": "Te1/0/1-12",
+               "CISCO_APPLY": "1", "CISCO_VERIFY_MIN": "10"}
+        self.env = mock.patch.dict(os.environ, env)
+        self.env.start()
+        logging.disable(logging.CRITICAL)
+
+    def tearDown(self):
+        logging.disable(logging.NOTSET)
+        self.env.stop()
+        self.dir.cleanup()
+
+    def backend(self, fake):
+        b = cisco.CiscoBackend(self.dir.name)
+
+        class Conn:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def create_process(self, **kw):
+                return fake
+        b._connect = lambda: Conn()
+        return b
+
+    def record(self, b):
+        with open(b.applied_file) as fh:
+            return json.load(fh)
+
+    def test_push_error_keeps_old_record_for_that_port_only(self):
+        fake = FakeIOS(errors={"description bad?": "% Unrecognized command"})
+        b = self.backend(fake)
+        cfg = lab_cfg() + "\nswitch.port.3.name=bad?"
+        self.assertFalse(b.apply(cfg))
+        rec = self.record(b)
+        self.assertNotIn("TenGigabitEthernet1/0/3", rec)
+        self.assertIn("TenGigabitEthernet1/0/4", rec)
+        # Next config: only the refused port is sent again.
+        cmds = cisco.commands(cisco.render(cisco.parse_cfg(cfg), b.ports)[0], rec)
+        self.assertEqual(cmds[0], "interface TenGigabitEthernet1/0/3")
+        self.assertEqual(sum(c.startswith("interface") for c in cmds), 1)
+
+    def test_save_only_after_a_clean_push(self):
+        with mock.patch.dict(os.environ, {"CISCO_SAVE": "1"}):
+            fake = FakeIOS()
+            self.assertTrue(self.backend(fake).apply(lab_cfg()))
+            self.assertIn("write memory", fake.typed)
+            fake = FakeIOS(errors={"vlan 30": "% bad"})
+            self.backend(fake).apply(lab_cfg())
+            self.assertNotIn("write memory", fake.typed)
+        fake = FakeIOS()
+        self.backend(fake).apply(lab_cfg())
+        self.assertNotIn("write memory", fake.typed)
+
+    def test_reboot_drops_the_record_and_pushes_everything(self):
+        b = self.backend(FakeIOS())
+        b.apply(lab_cfg())
+        self.assertTrue(os.path.exists(b.applied_file))
+        b.boot.observe(7200, time.time() - 600)
+        sysdata = {"current-time": "2026-12-21T03:00:00+00:00", "boot-time": "2026-12-21T02:56:00+00:00"}
+        b.rc.get = lambda path: {"Cisco-IOS-XE-device-hardware-oper:device-system-data": sysdata}
+        b._read_lldp = lambda: []
+        b.system()
+        self.assertFalse(os.path.exists(b.applied_file))
+        fake = FakeIOS()
+        b._connect = self.backend(fake)._connect
+        b.tick()
+        self.assertEqual(sum(c.startswith("interface") for c in fake.typed), 12)
+        self.assertFalse(b._reapply)
+
+    def test_verify_pushes_only_the_drifted_port(self):
+        blocks = {p: TRUNK_SHOWN for p in PORTS_12}
+        blocks["TenGigabitEthernet1/0/5"] = ["description by hand"] + TRUNK_SHOWN
+        fake = FakeIOS(running=running_config(blocks), width=511)
+        b = self.backend(fake)
+        b._cfg = lab_cfg()
+        b._show = lambda cmds: asyncio.sleep(0, [running_config(blocks), VLANS])
+        b.verify()
+        pushed_ifs = [t for t in fake.typed if t.startswith("interface")]
+        self.assertEqual(pushed_ifs, ["interface TenGigabitEthernet1/0/5"])
+        self.assertIn("no description", fake.sent)
+        # The same drift right after a clean push is not pushed again.
+        fake.typed.clear()
+        b.verify()
+        self.assertEqual(fake.typed, [])
+
+    def test_broken_session_is_tried_again(self):
+        blocks = {p: TRUNK_SHOWN for p in PORTS_12}
+        blocks["TenGigabitEthernet1/0/5"] = ["description by hand"] + TRUNK_SHOWN
+        b = self.backend(FakeIOS(hang_on="no description"))
+        b._cfg = lab_cfg()
+        b._show = lambda cmds: asyncio.sleep(0, [running_config(blocks), VLANS])
+        b.ssh_timeout = 0.3
+        b.verify()
+        self.assertFalse(os.path.exists(b.applied_file))   # nothing recorded
+        fake = FakeIOS()
+        b._connect = self.backend(fake)._connect
+        b.verify()
+        self.assertIn("interface TenGigabitEthernet1/0/5", fake.typed)
+
+    def test_verify_dry_run_sends_nothing(self):
+        with mock.patch.dict(os.environ, {"CISCO_APPLY": "0"}):
+            fake = FakeIOS()
+            b = self.backend(fake)
+            b._cfg = lab_cfg()
+            b._show = lambda cmds: asyncio.sleep(0, [running_config({}), VLANS])
+            with self.assertLogs("fakeswitch.cisco", "INFO") as logs:
+                logging.disable(logging.NOTSET)
+                b.verify()
+            self.assertEqual(fake.typed, [])
+            self.assertTrue(any("is not in the running config" in m for m in logs.output))
+            self.assertTrue(any("(dry run)" in m for m in logs.output))
+
+
+if __name__ == "__main__":
+    unittest.main()

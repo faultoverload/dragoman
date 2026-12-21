@@ -1,0 +1,202 @@
+"""An interactive IOS CLI session over SSH that knows which output belongs to which command (docs/cisco.md,
+"Sessions").
+
+Each command is written, then its echo is awaited, then the prompt that follows the echo; the text between them is
+that command's output. A prompt seen before the echo (the previous command's, or the login banner's) never ends a
+read, so an IOS error line is attributed to the command that printed it. Anything unexpected (no echo, no prompt,
+a prompt that left configuration mode) raises SessionError and the caller treats every unconfirmed line as not
+applied.
+"""
+
+import asyncio
+import re
+
+# hostname, optional mode in brackets, then # or >. Matched only at the end of the buffer, after a line break.
+PROMPT_RE = re.compile(r"(?:^|[\r\n])([\w.\-]+)(?:\(([\w\-]+)\))?([#>])[ \t]*$")
+CTRL_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x07\x0b\x0c\x0e-\x1f]")   # keeps \b and \r: render()
+
+
+def render(text):
+    """Text as a terminal would show it. IOS edits a line wider than the terminal in place (backspaces, rewrites,
+    a "$" for the scrolled-off start), so the echo of a long command is only readable after this."""
+    out = []
+    for line in text.split("\n"):
+        cells, pos = [], 0
+        for ch in line:
+            if ch == "\b":
+                pos = max(0, pos - 1)
+            elif ch == "\r":
+                pos = 0
+            else:
+                if pos < len(cells):
+                    cells[pos] = ch
+                else:
+                    cells.append(ch)
+                pos += 1
+        out.append("".join(cells))
+    return "\n".join(out)
+
+
+# IOS keeps the first 252 typed characters of a line and drops the rest without a word (proven on 16.12: a long
+# "switchport trunk allowed vlan" list lost its end, and the cut "194" became VLAN 19). Stay well below.
+MAX_LINE = 240
+ALLOWED_RE = re.compile(r"(\s*)switchport trunk allowed vlan (\d[\d,\-]*)$")
+
+
+def vlan_ids(text):
+    out = set()
+    for part in text.split(","):
+        a, _, b = part.partition("-")
+        out.update(range(int(a), int(b or a) + 1))
+    return out
+
+
+def vlan_ranges(ids):
+    """[2, 3, 4, 7] -> ['2-4', '7'], as IOS writes them."""
+    out, ids = [], sorted(ids)
+    for v in ids:
+        if out and out[-1][1] == v - 1:
+            out[-1][1] = v
+        else:
+            out.append([v, v])
+    return [f"{a}-{b}" if b > a else f"{a}" for a, b in out]
+
+
+def fit(line):
+    """The line, or the lines to type instead when it is too long for IOS; None when it cannot be split.
+    A long allowed-VLAN list becomes one "allowed vlan" line plus "allowed vlan add" lines, as IOS itself
+    writes it in the running config."""
+    if len(line) <= MAX_LINE:
+        return [line]
+    m = ALLOWED_RE.fullmatch(line)
+    if not m:
+        return None
+    out, cur, ind = [], [], m.group(1)
+
+    def head():
+        return f"{ind}switchport trunk allowed vlan {'add ' if out else ''}"
+    for r in vlan_ranges(vlan_ids(m.group(2))):
+        if cur and len(head()) + len(",".join(cur + [r])) > MAX_LINE:
+            out.append(head() + ",".join(cur))
+            cur = []
+        cur.append(r)
+    out.append(head() + ",".join(cur))
+    return out
+
+
+class SessionError(Exception):
+    def __init__(self, msg, tail=""):
+        super().__init__(msg)
+        self.tail = tail   # the end of what the switch sent, for debugging; may hold config text, so not logged
+
+
+def is_error(line):
+    """An IOS line saying a command was not taken. Warnings known to be harmless are left to the caller's own
+    predicate (cisco.ios_error)."""
+    line = line.strip()
+    return line.startswith("%") or line.startswith("Command rejected")
+
+
+class Result:
+    def __init__(self, cmd, output, mode):
+        self.cmd, self.output, self.mode = cmd, output, mode   # mode: None (exec) or "config", "config-if", ...
+
+    def errors(self, pred=is_error):
+        return [l.strip() for l in self.output.splitlines() if pred(l)]
+
+    def __repr__(self):
+        return f"Result({self.cmd!r}, mode={self.mode!r}, {len(self.output)} chars)"
+
+
+class Session:
+    """Wraps an asyncssh process (or anything with stdin.write and an async stdout.read)."""
+
+    def __init__(self, proc, timeout=15):
+        self.proc, self.timeout = proc, timeout
+        self.raw = self.buf = ""   # what arrived since the last prompt, and how a terminal would show it
+        self.host = None
+
+    async def _more(self, timeout):
+        try:
+            chunk = await asyncio.wait_for(self.proc.stdout.read(4096), timeout)
+        except asyncio.TimeoutError:
+            raise SessionError("no answer from the switch", self.buf[-300:])
+        if not chunk:
+            raise SessionError("session closed by the switch", self.buf[-300:])
+        self.raw += CTRL_RE.sub("", chunk.replace("\r\n", "\n"))
+        self.buf = render(self.raw)
+
+    async def start(self):
+        """Read the banner up to the first prompt and learn the hostname from it."""
+        while True:
+            m = PROMPT_RE.search(self.buf)
+            if m:
+                self.host = m.group(1)
+                self.raw = self.buf = ""
+                if m.group(3) != "#":
+                    raise SessionError("logged in without privilege 15 (prompt ends in >)")
+                return
+            await self._more(self.timeout)
+
+    async def run(self, cmd, timeout=None):
+        """Send one line and return its Result once the prompt after its echo has arrived."""
+        timeout = timeout or self.timeout
+        self.proc.stdin.write(cmd + "\n")
+        try:
+            return await self._result(cmd, timeout)
+        except SessionError as exc:
+            raise SessionError(f"{exc} after {cmd.strip()[:60]!r}", exc.tail) from None
+
+    async def _result(self, cmd, timeout):
+        # IOS echoes what was typed; a line wider than the terminal is scrolled and its start replaced by "$", so
+        # wait for the end of the line. An empty line has no echo: wait for the newline.
+        tail = cmd.strip()[-16:]
+        new_host = cmd.split()[1] if re.match(r"\s*hostname \S+$", cmd) else None
+        while True:
+            pos = self.buf.find(tail) if tail else self.buf.find("\n")
+            if pos >= 0:
+                after = self.buf[pos + len(tail):]
+                m = PROMPT_RE.search(after)
+                if m and "\n" in after and m.group(1) in (self.host, new_host):
+                    self.host = m.group(1)
+                    self.raw = self.buf = ""
+                    return Result(cmd, after[:m.start()].strip("\n"), m.group(2))
+            await self._more(timeout)
+
+
+async def push(sess, cmds, pred=is_error):
+    """Send config lines (already inside `configure terminal`) and attribute every error to its line.
+
+    A line indented under a parent ("interface X", "spanning-tree mst configuration") is sent only if the parent
+    opened its sub-mode: otherwise it would run at the global level, where it could mean something else. Returns
+    (results, failed): failed is a set of block keys, the interface name for an interface block and "top" for
+    anything else; on a SessionError the caller must consider every line unconfirmed."""
+    results, failed = [], set()
+    parent_ok, key = True, "top"
+    for i, c in enumerate(cmds):
+        indented = c[:1] == " "
+        if not indented:
+            key = c.split(None, 1)[1] if c.startswith("interface ") else "top"
+            if c.startswith("no interface "):
+                key = c.split(None, 2)[2]
+        if indented and not parent_ok:
+            continue
+        lines = fit(c)
+        if lines is None:
+            results.append(Result(c, f"% not sent: longer than {MAX_LINE} characters", "config"))
+            failed.add(key)
+            parent_ok = indented   # a parent that was not sent opened nothing
+            continue
+        for part in lines:
+            r = await sess.run(part)
+            results.append(r)
+            if r.mode is None:
+                raise SessionError(f"left configuration mode after {part.strip()[:60]!r}")
+            if r.errors(pred):
+                failed.add(key)
+        if not indented:
+            opens = i + 1 < len(cmds) and cmds[i + 1][:1] == " "
+            parent_ok = not opens or r.mode != "config"
+            if opens and not parent_ok:
+                failed.add(key)
+    return results, failed

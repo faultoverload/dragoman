@@ -2,8 +2,9 @@
 
 The agent keeps speaking UniFi's inform protocol; this backend supplies the truth behind it:
   * read: port state and counters (ietf-interfaces), MAC table, uptime and CPU over RESTCONF;
-  * write: UniFi's system_cfg translated to IOS-XE commands and sent over SSH (running config only, never
-    "write memory": saving is the operator's choice, and an unsaved push is undone by a power-cycle).
+  * write: UniFi's system_cfg translated to IOS-XE commands and sent over SSH, running config only unless
+    CISCO_SAVE=1 (saving is the operator's choice); a reboot or a hand change is found and put back
+    (cisco_drift.py).
 
 The Catalyst's own management port is never in the port map, so a translation cannot cut off its management.
 Settings the translator does not handle yet are logged, not guessed. With CISCO_APPLY=0 it only logs the
@@ -23,9 +24,13 @@ import urllib.request
 
 import asyncssh
 
+import cisco_drift as drift
+import cisco_session as session
+
 log = logging.getLogger("fakeswitch.cisco")
 
 GE_CAPS, SFP_CAPS = 1048623, 1048928   # what a real US24PRO reports for a gigabit and an SFP+ port
+ios_error = session.is_error   # which output lines mean a command was refused
 
 
 def expand_ports(spec):
@@ -170,6 +175,12 @@ class CiscoBackend:
         self.password = os.environ["CISCO_PW"]
         self.ports = expand_ports(os.environ["CISCO_PORTS"])
         self.apply_enabled = os.environ.get("CISCO_APPLY", "0") == "1"
+        self.save = os.environ.get("CISCO_SAVE", "0") == "1"
+        self.ssh_timeout = 15   # seconds to wait for any answer from the switch's CLI
+        self.boot = drift.BootWatch(state_dir)
+        self.repairs = drift.Repairs()
+        self.verify_every = drift.interval()
+        self._verify_t, self._clean, self._reapply, self._cfg = 0, None, False, None
         self.rc = Restconf(self.host, self.user, self.password)
         self.applied_file = os.path.join(state_dir, "cisco-applied.json")
         self._sys, self._sys_t, self._lldp = {}, 0, []
@@ -179,7 +190,16 @@ class CiscoBackend:
 
     # --- read side -------------------------------------------------------------------------------------
     def tick(self):
-        pass
+        # Between informs, not inside one: the main loop does not catch exceptions from tick().
+        try:
+            if self._reapply and self._cfg:
+                # Retried each tick while the session breaks (the switch may still be coming up); lines IOS refuses
+                # are left to the next verification.
+                self._reapply = self.apply(self._cfg) is None
+            elif self.verify_every and self._cfg and time.time() - self._verify_t >= self.verify_every:
+                self.verify()
+        except Exception as exc:
+            log.info("drift check failed: %s", exc)
 
     def table(self):
         try:
@@ -277,10 +297,11 @@ class CiscoBackend:
         try:
             d = self.rc.get("Cisco-IOS-XE-device-hardware-oper:device-hardware-data/device-hardware/device-system-data")
             d = d.get("Cisco-IOS-XE-device-hardware-oper:device-system-data", {})
-            boot = d.get("boot-time", "")
-            if boot:
-                bt = time.mktime(time.strptime(boot[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
-                sys["uptime"] = max(0, int(time.time() - bt))
+            if d.get("boot-time") and d.get("current-time"):
+                # Both times come from the switch's clock, which may be wrong; their difference is not.
+                sys["uptime"] = drift.uptime(d)
+                if self.boot.observe(sys["uptime"]):
+                    self._rebooted(sys["uptime"])
         except Exception:
             pass
         try:
@@ -307,55 +328,117 @@ class CiscoBackend:
             return {}
 
     def apply(self, system_cfg):
+        """Push what changed since the last apply. Returns what _send returns, or True when nothing was sent."""
+        self._cfg = system_cfg
         desired, notes = render(parse_cfg(system_cfg), self.ports)
         for n in notes:
             log.info("translator: %s", n)
-        cmds = commands(desired, self._applied())
+        applied = self._applied()
+        cmds = commands(desired, applied)
         if not cmds:
             log.info("translator: nothing to change on %s", self.host)
-            return
+            return True
         log.info("translator: %d command lines for %s%s", len(cmds), self.host, "" if self.apply_enabled else " (dry run)")
         for c in cmds:
             log.info("  %s", c)
         if not self.apply_enabled:
-            return
-        out = asyncio.run(self._push(cmds))
-        errors = [l for l in out.splitlines() if l.lstrip().startswith("%")]
-        for e in errors:
-            log.info("IOS: %s", e.strip())
-        if errors:
-            log.info("translator: %d IOS errors; the applied record keeps the old state, so it retries next time", len(errors))
-            return
-        with open(os.open(self.applied_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
-            json.dump(desired, fh, indent=1)
-        log.info("translator: applied to %s (running config only)", self.host)
+            return True
+        return self._send(desired, cmds, applied)
 
-    async def _push(self, cmds):
-        async with asyncssh.connect(self.host, username=self.user, password=self.password, known_hosts=None,
-                                    client_keys=None) as conn:
-            proc = await conn.create_process(term_type="vt100", term_size=(200, 50))
-            script = ["terminal length 0", "configure terminal"] + cmds + ["end"]
-            out = ""
-            for line in script:
-                proc.stdin.write(line + "\n")
-                out += await self._read(proc)
-            proc.stdin.write("exit\n")
+    def _send(self, desired, cmds, base):
+        """Push cmds. Blocks that went through are recorded as desired; a block with an IOS error keeps its
+        `base` record, so it is sent again next time. Returns True, False (IOS refused lines) or None (the session
+        broke off; nothing is recorded)."""
+        try:
+            results, failed, saved = asyncio.run(self._push(cmds))
+        except (session.SessionError, OSError, asyncssh.Error) as exc:
+            log.info("translator: push to %s broke off (%s); nothing recorded as applied, sent again later", self.host, exc)
+            return None
+        for r in results:
+            for e in r.errors(ios_error):
+                log.info("IOS: %s  <- %s", e, r.cmd.strip())
+        record = drift.merge_record(desired, base, failed)
+        with open(os.open(self.applied_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+            json.dump(record, fh, indent=1)
+        if failed:
+            log.info("translator: IOS refused lines in %s; those blocks keep their old record and are sent again "
+                     "next time", ", ".join(sorted(failed)))
+        else:
+            log.info("translator: applied to %s (%s)", self.host, {None: "running config only", True: "saved",
+                                                                    False: "save FAILED"}[saved])
+        return not failed
+
+    def _rebooted(self, uptime):
+        log.info("drift: %s booted %d s ago; it runs its startup config now, so the applied record is dropped and "
+                 "the whole config is pushed again", self.host, uptime)
+        try:
+            os.remove(self.applied_file)
+        except FileNotFoundError:
+            pass
+        self._reapply = True
+
+    def verify(self):
+        """Compare the running config with what the controller's config renders to; push the blocks that differ."""
+        self._verify_t = time.time()
+        desired, _ = render(parse_cfg(self._cfg), self.ports)
+        running, vlans = asyncio.run(self._show(["show running-config", "show vlan brief"]))
+        found = drift.diff(desired, running, vlans)
+        fresh, stuck = self.repairs.filter(desired, found)
+        for key, d in stuck.items():
+            log.info("drift: %s still differs (%s); %s", key, "; ".join(d),
+                     "the push did not change what IOS shows, left until the controller's config changes"
+                     if self.apply_enabled else "unchanged (dry run)")
+        if not found:
+            if self._clean is not True:
+                log.info("drift: %s runs the controller's config", self.host)
+            self._clean = True
+            return
+        self._clean = False
+        if not fresh:
+            return
+        for key, d in fresh.items():
+            for line in d:
+                log.info("drift on %s: %s", key, line)
+        base = drift.repair_base(desired, fresh)
+        cmds = commands(desired, base)
+        log.info("drift: %d command lines put it back%s", len(cmds), "" if self.apply_enabled else " (dry run)")
+        for c in cmds:
+            log.info("  %s", c)
+        if not (self.apply_enabled and cmds) or self._send(desired, cmds, base) is not None:
+            self.repairs.pushed(desired, fresh)   # a broken session is tried again at the next check
+
+    def _connect(self):
+        return asyncssh.connect(self.host, username=self.user, password=self.password, known_hosts=None,
+                                client_keys=None)
+
+    async def _open(self, conn):
+        proc = await conn.create_process(term_type="vt100", term_size=(511, 50))
+        sess = session.Session(proc, self.ssh_timeout)
+        await sess.start()
+        await sess.run("terminal length 0")
+        return sess
+
+    async def _show(self, cmds):
+        async with self._connect() as conn:
+            sess = await self._open(conn)
+            out = [(await sess.run(c, timeout=60)).output for c in cmds]
+            sess.proc.stdin.write("exit\n")
             return out
 
-    @staticmethod
-    async def _read(proc, timeout=15):
-        buf = ""
-        try:
-            while True:
-                chunk = await asyncio.wait_for(proc.stdout.read(4096), timeout)
-                if not chunk:
-                    break
-                buf += chunk
-                if re.search(r"[\w\-]+(\([\w\-]+\))?[#>]\s*$", buf):
-                    break
-        except asyncio.TimeoutError:
-            pass
-        return buf
+    async def _push(self, cmds):
+        async with self._connect() as conn:
+            sess = await self._open(conn)
+            if (await sess.run("configure terminal")).mode != "config":
+                raise session.SessionError("configure terminal did not enter configuration mode")
+            results, failed = await session.push(sess, cmds, ios_error)
+            if (await sess.run("end")).mode is not None:
+                raise session.SessionError("end did not leave configuration mode")
+            saved = None
+            if self.save and not failed:
+                r = await sess.run("write memory", timeout=120)
+                saved = "[OK]" in r.output
+            sess.proc.stdin.write("exit\n")
+            return results, failed, saved
 
     def command(self, reply):
         log.info("cmd %s: not translated for Cisco yet", reply.get("cmd"))
