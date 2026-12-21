@@ -498,3 +498,11 @@ C3850-NM-2-10G uplink module only slots 3 and 4 are 10G (`Te1/1/3`, `Te1/1/4`); 
 - MAC learn times and port rates on the live 3850-24T, read-only (the backend's port table read twice, 32 s apart,
   by a separate process): 41 MAC entries reported with `uptime` 0 and then 32, `age` 0; the uplink's `bytes-r`
   about 4 MB/s on the second read, 0.0 on the first.
+
+## Buffers on a 3850 with a 10G uplink
+
+With a 10G uplink feeding 1G access ports, the 3850's default per-port buffer share drops packets in microbursts
+even at low average load: one access port measured 228 output drops per second at about 16 Mbit/s and 2,300
+packets/s (about 10% of the packets). `qos queue-softmax-multiplier 1200` (global; lets a port borrow more of the
+shared buffer) took it to 0 per second at the same load, with no interruption. The agent does not manage this line
+yet: set it by hand and save, or add it to the base config (`cisco/base-config.txt`).

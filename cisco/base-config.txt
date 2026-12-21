@@ -30,6 +30,8 @@ ip http authentication local
 no ip http server
 netconf-yang
 restconf
+! 10G uplinks into 1G ports drop microbursts with the default buffers (docs/cisco.md).
+qos queue-softmax-multiplier 1200
 end
 show ip interface brief | include Gig.*0/0|Vlan1
 show netconf-yang status
