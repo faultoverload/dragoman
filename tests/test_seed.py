@@ -416,6 +416,25 @@ class LiveBaseTest(unittest.TestCase):
         self.assertIn("no monitor session 3", cmds)
         self.assertNotIn("no monitor session 9", cmds)   # a session made by hand stays
 
+    def test_members_leave_before_a_dropped_channel_goes(self):
+        # Found on the 12XS: with the members' blocks unchanged, `no interface Port-channel1` came alone, and IOS
+        # shut both members. Each member must drop its channel-group (and get its no shutdown) first.
+        members = ("TenGigabitEthernet2/0/10", "TenGigabitEthernet2/0/11")
+        desired = {"global": ["lldp run"], "monitor": [],
+                   **{m: ["no description", "switchport mode trunk", "no shutdown"] for m in members}}
+        running = "\n".join(["lldp run", "interface Port-channel1", " switchport mode trunk", "!"] + [
+            l for m in members for l in (f"interface {m}", " switchport mode trunk", " channel-group 1 mode active",
+                                         "!")])
+        record = {"global": ["lldp run"], "Port-channel1": ["switchport mode trunk"],
+                  **{m: ["no description", "switchport mode trunk", "no shutdown", "channel-group 1 mode active"]
+                     for m in members}}
+        cmds = cisco.commands(desired, drift.live_base(desired, running, VLANS, record))
+        for m in members:
+            i = cmds.index(f"interface {m}")
+            self.assertEqual(cmds[i + 1], " no channel-group")
+            self.assertLess(i, cmds.index("no interface Port-channel1"))
+        self.assertEqual(cmds[-1], "no interface Port-channel1")
+
     def test_wanted_span_session_the_switch_runs_is_left_alone(self):
         want = ["monitor session 3 source interface TenGigabitEthernet2/0/2 both",
                 "monitor session 3 destination interface TenGigabitEthernet2/0/3"]

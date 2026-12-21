@@ -130,6 +130,11 @@ switches.
 - Leaving: `no interface Port-channelN` alone leaves every member in `shutdown`. The agent therefore sends
   `no channel-group` on each member first, which leaves them up and keeping their own VLAN lines, then removes the
   channel. A member that moves to another lag is released first, because IOS keeps the old group until told.
+  Since every config is compared with the running config (`docs/seed.md`), a `channel-group` on a port the
+  controller does not aggregate counts as a difference of that port, so the member is written, led by
+  `no channel-group`, before the channel goes. Without that, the first lab run of the merged round 2 code sent
+  `no interface Port-channel1` alone (the members' blocks looked unchanged) and IOS shut both members. A channel
+  made by hand on mapped ports is therefore undone by the drift check: its members leave it, the channel stays.
 - SPAN: `source interface X both` is the default direction and `show running-config` prints it as
   `source interface X`. A second `source` line adds a source, it does not replace one, so a changed session is
   removed (`no monitor session N`) and built again. The session number is the destination's UniFi port number,
@@ -142,7 +147,7 @@ Reporting: from `show etherchannel summary` and `show lacp neighbor`, once a min
 from the last applied config. Every member carries `lag_member` and `lag_idx`, each member but the lowest
 `aggregated_by` (the lowest member's port number), and the lowest member `aggregate_num_ports`, `lacp_state` (per
 member: `member_port`, `speed`, `active` = IOS bundled it, flag `P`) and `partner_system_id` when a partner answered.
-A channel made by hand on the switch is reported too: it is what the switch does. Link state is each port's own.
+A channel made by hand on the switch is reported until the drift check undoes it: it is what the switch does. Link state is each port's own.
 Seen on the lab controller (Network 10.6.109) with a scratch agent on the 3850-12XS and a channel on two ports
 without links (`Po7(SD)`, members `(D)`): it stored `lag_member`, `aggregate_num_ports` 2 and both `lacp_state`
 rows (`active: false`, speed 0), and replaced `aggregated_by` with `false`: the controller computes that field from

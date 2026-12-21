@@ -248,6 +248,11 @@ def diff(desired, running_text, vlan_text):
             have = sections.get(f"interface {key}", [])
             d = compare(lines, have) + [Diff(f"unwanted: {c[3:]}", "unwanted", line=c[3:])
                                         for c in leftovers(lines, have)]
+            if not any(l.startswith("channel-group ") for l in lines):
+                # A port the controller does not aggregate: the block goes again, led by `no channel-group`
+                # (lagmirror.leaving_lines), before a channel that goes is removed. Removing the channel first
+                # makes IOS shut its members (seen on the 12XS).
+                d += [Diff(f"unwanted: {h}", "unwanted", line=h) for h in have if h.startswith("channel-group ")]
             if f"interface {key}" not in sections:
                 d = [Diff(f"interface {key} is not in the running config", "block")]
         else:
