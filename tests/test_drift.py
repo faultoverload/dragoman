@@ -253,6 +253,14 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(sorted(found["global"]), ["missing: lldp run", "missing: vlan 30"])
         self.assertEqual(cisco.commands(desired, drift.repair_base(desired, found)), ["lldp run", "vlan 30"])
 
+    def test_lines_ios_shows_only_when_off(self):
+        # IGMP snooping per VLAN is on by default and shown only as "no ..."; system mtu 1500 is never shown.
+        want = {"global": ["system mtu 1500", "ip igmp snooping vlan 1"]}
+        self.assertEqual(drift.diff(want, running_config({}), VLANS), {})
+        off = running_config({}, top=["no ip igmp snooping vlan 1", "system mtu 9198"])
+        self.assertEqual(sorted(drift.diff(want, off, VLANS)["global"]),
+                         ["missing: ip igmp snooping vlan 1", "system mtu: switch has 9198, wanted the IOS default"])
+
     def test_priority_and_sub_mode_blocks(self):
         want = ["spanning-tree mst configuration", " name unifi", " revision 1", " exit", "spanning-tree mode mst",
                 "spanning-tree mst 0 priority 4096", "no spanning-tree vlan 1-4094 priority"]

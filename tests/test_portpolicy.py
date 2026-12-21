@@ -107,12 +107,12 @@ class PortSecurityTest(unittest.TestCase):
     def test_error_detection_covers_lines_without_percent(self):
         for text in ("% Invalid input", "Configuration rejected.  Vlan not configured", "Maximum is less than number"):
             self.assertTrue(pp.ERROR_RE.match(text))
-        self.assertFalse(pp.ERROR_RE.match("switch-b(config-if)#switchport protected"))
+        self.assertFalse(pp.ERROR_RE.match("sw1(config-if)#switchport protected"))
 
 
 class HostnameTest(unittest.TestCase):
     def test_sanitise(self):
-        self.assertEqual(pp.hostname("switch-c"), "switch-c")
+        self.assertEqual(pp.hostname("lab-sw01"), "lab-sw01")
         self.assertEqual(pp.hostname("Core Switch_1.lab é"), "Core-Switch-1-lab")
         self.assertEqual(pp.hostname("9-floor"), "floor")
         self.assertEqual(pp.hostname("a" * 80), "a" * 63)

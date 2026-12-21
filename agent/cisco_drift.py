@@ -49,6 +49,9 @@ FAMILIES = [
 ]
 _FAM = [(re.compile(rf"(?P<key>{k})(?: (?P<val>{v}))?"), d) for k, v, d in FAMILIES]
 
+# Lines that are on by IOS default: the running config shows only their "no" form.
+DEFAULT_ON = re.compile(r"ip igmp snooping vlan \d+")
+
 
 def family(line):
     """(key, value, default) for a line in a known family; value None for the bare key (`no description`)."""
@@ -118,7 +121,8 @@ def compare(want_lines, have_lines):
         if w != h:
             out.append(f"{key}: switch has {_show(h)}, wanted {_show(w)}")
     shown = set(have_lines)
-    out += [f"missing: {l}" for l in verbatim if l not in shown]
+    out += [f"missing: {l}" for l in verbatim
+            if l not in shown and not (DEFAULT_ON.fullmatch(l) and f"no {l}" not in shown)]
     for body in absent:
         if f"no {body}" not in shown and any(h == body or h.startswith(body + " ") for h in have_lines):
             out.append(f"unwanted: {next(h for h in have_lines if h == body or h.startswith(body + ' '))}")
