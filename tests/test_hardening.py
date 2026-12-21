@@ -203,6 +203,17 @@ class LongHostnameTest(unittest.TestCase):
         self.assertFalse(session.same_host("other", "switch-a"))
 
 
+class StormPpsFormTest(unittest.TestCase):
+    def test_ios_short_rates_are_the_same_setting(self):
+        # Read from a 3850 on 16.12: what IOS shows for what was typed.
+        for typed, shown in (("2000", "2k"), ("1500", "1.5k"), ("1000000", "1m"), ("1200000", "1.2m"),
+                             ("150000", "150k"), ("1250", "1250"), ("1100", "1.1k")):
+            self.assertEqual(drift.compare([f"storm-control broadcast level pps {typed}"],
+                                           [f"storm-control broadcast level pps {shown}"]), [], typed)
+        self.assertNotEqual(drift.compare(["storm-control broadcast level pps 2000"],
+                                          ["storm-control broadcast level pps 2.5k"]), [])
+
+
 class AdoptGuardSshTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

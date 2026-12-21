@@ -330,7 +330,8 @@ error with the next command. Behaviour proven on the 3850-12XS (16.12.07):
   maximum 1`, a removed description. It writes VLAN lists as ranges (`1,20-22,30`, the DHCP snooping list too) and long
   lists over several `allowed vlan add` lines. `spanning-tree mode` is always shown, even after `no spanning-tree
   mode`. It rewrites some lines the agent types: a SPAN line gets the short interface name and loses the default
-  `both`, a storm-control percentage reads `10.00`, and a secure MAC reads `0200.0000.0007` without `vlan N` for
+  `both`, a storm-control percentage reads `10.00`, a round pps rate is shortened (`pps 2000` reads `pps 2k`, `1500`
+`1.5k`, `1200000` `1.2m`, while `1250` stays; the agent compares the numbers), and a secure MAC reads `0200.0000.0007` without `vlan N` for
   the port's native VLAN.
   In VTP server mode (the default) VLANs are not in the running config at all, so VLANs are checked against
   `show vlan brief`. Lines are compared per setting (one value per family, such as the mode or the native VLAN),

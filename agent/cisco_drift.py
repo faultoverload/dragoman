@@ -96,12 +96,22 @@ def _show(value):
 
 SPAN_RE = re.compile(r"(monitor session \d+ (?:source|destination) interface )(\S+)(?: both)?")
 STORM_PCT_RE = re.compile(r"(storm-control \w+ level )(\d+(?:\.\d+)?)")
+STORM_PPS_RE = re.compile(r"(storm-control \w+ level pps )(\S+)((?: \S+)?)")
+
+
+def _pps(text):
+    """A pps value as IOS shows it (2k, 1.5k, 1.2m, 1250) as a number of packets per second."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([km]?)", text)
+    if not m:
+        return text
+    return str(round(float(m.group(1)) * {"": 1, "k": 1000, "m": 1000000}[m.group(2)]))
 SECURE_MAC_RE = re.compile(r"(no )?switchport port-security mac-address ([0-9a-fA-F:.]+)(?: vlan (\d+))?")
 
 
 def canonical(lines):
     """Lines as IOS shows them where it rewrites what the agent typed (proven on 16.12): a SPAN line with the short
-    interface name and without the default `both`; a storm-control percentage with two decimals; a secure MAC in
+    interface name and without the default `both`; a storm-control percentage with two decimals and a pps rate as
+    a plain number (IOS shows 2000 as 2k); a secure MAC in
     dotted form (0200.0000.0007), without `vlan N` for the port's native VLAN."""
     native = "1"
     for l in lines:
@@ -110,6 +120,11 @@ def canonical(lines):
             native = m.group(1)
     out = []
     for l in lines:
+        m = STORM_PPS_RE.fullmatch(l.strip())
+        if m:   # IOS shortens round rates: pps 2000 -> pps 2k, 1500 -> 1.5k, 1000000 -> 1m (16.12)
+            falling = f" {_pps(m.group(3).strip())}" if m.group(3) else ""
+            out.append(f"{m.group(1)}{_pps(m.group(2))}{falling}")
+            continue
         m = SPAN_RE.fullmatch(l.strip())
         if m:   # IOS shortens the interface name and leaves out the default direction
             name = re.sub(r"^TenGigabitEthernet", "Te", re.sub(r"^GigabitEthernet", "Gi", m.group(2)))
