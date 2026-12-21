@@ -34,8 +34,7 @@ Power supplies (`Power Supply A/B`: `Normal`, or `Shutdown` with no input) have 
 know of; a supply changing state is logged by the agent. On both tested switches supply A is `Shutdown`: one supply
 fitted.
 
-Still not read, so still made up: STP role, state, path cost and edge flag (`Cisco-IOS-XE-spanning-tree-oper:stp-details`
-answers an empty body on 16.12.07; the information is only in `show spanning-tree` over SSH), `autoneg` (the oper
+Still not read, so still made up: `autoneg` (the oper
 `auto-negotiate` leaf says `false` for a gigabit port that `show interfaces status` shows as `a-full a-1000`, so it
 is not trusted), `satisfaction`, `anomalies`, the capability masks, and `dot1x`.
 
@@ -199,6 +198,16 @@ Proved on the 3850-12XS (IOS-XE 16.12.07), and the traps behind the shape of the
   server on a trunk port with a non-default native VLAN, uplinked at 10G to a USW-Pro-24-PoE. The controller
   showed its real ports, traffic, uplink, the server as a client on the right port, and the switch in the
   topology. Moving the server's cable cost about 40 s, mostly spanning tree (below).
+- Go-live on the same 3850-24T, a server on one port and a 10G uplink to the UDM's core switch, every change
+  made in the UDM: port name and disable, storm control (unknown unicast logged), isolation, port security with a
+  secure MAC per carried VLAN, their removal, LACP channel and SPAN session and their removal, hostname both ways,
+  portfast trunk with BPDU guard on the server port, DHCP snooping with the uplink trusted (the server's lease
+  renewal passed, binding on its port, nothing dropped), locate (no LED on the 24T, logged; the controller shows
+  it), and a drift check that removed storm control, isolation and a description typed by hand. A Restart reloaded
+  the switch: the server was off for 5 minutes and came back on the saved config before RESTCONF answered; the
+  agent then pushed and saved the controller's config once (its own reload, no second push). The controller showed
+  the real STP state (server port forwarding as edge, uplink as root port), temperature and the uplink's module.
+  Found there and fixed: the 20-character prompt cut, the reload confirmation, and storm-control pps forms.
 - Re-adopting under a new `FAKE_MAC` with applying paused: the new device's default config was blocked, the
   port settings were restored in the controller, and the next config translated to "nothing to change".
 
@@ -351,7 +360,8 @@ description, and `no lldp run`) was reported as three differences on that port p
 repair was nine lines (`lldp run` and that port's block), and the next check found the switch clean. The same
 read-only check against a 3850-24T carrying production traffic (26 ports, 8 VLANs, a non-default native VLAN,
 descriptions, hand-made `no cdp enable` / `no lldp transmit` on the uplink) found no drift, in 2.3 s.
-`write memory` (`CISCO_SAVE=1`) is covered by unit tests only.
+`write memory` (`CISCO_SAVE=1`) was proven on a 3850-24T: after a push the saved config matched the running one
+(`show archive config differences`, certificate encoding aside).
 
 ## Bootstrapping a Catalyst
 
