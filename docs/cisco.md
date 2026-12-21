@@ -31,13 +31,46 @@ blocks that went through are recorded. `CISCO_APPLY=0` logs the commands instead
 | Spanning tree | global mode and priority, per-port portfast, BPDU guard and filter (below) |
 | Device name (`resolv.host.1.name`) | `hostname` (see Port policy) |
 | Storm control, isolation, port security | see Port policy |
+| Aggregation (`opmode=aggregate`, `lag=<id>`) | `interface Port-channel<id>` carrying the master's VLAN and spanning-tree lines; each member gets the same VLAN lines plus `channel-group <id> mode active` (below) |
+| Mirror (`opmode=mirror`, `mirror_port=<src>` on the destination) | `monitor session <dst port number> source interface <src> both` and `destination interface <dst>` |
 | (always) | `lldp run`; `switchport nonegotiate` on every port (no DTP toward UniFi switches) |
 
-Logged, not translated yet: link aggregation, mirroring, locate and power-cycle.
+Logged, not translated yet: locate and power-cycle.
 
 Not saved by default: saving is the operator's decision. With `CISCO_SAVE=1` the agent runs `write memory` after
 every push IOS took without an error, never after a partial one. Unsaved, a reboot returns the switch to its
 startup config; the agent notices and pushes everything again (Drift, below).
+
+## Aggregation and mirroring
+
+`agent/cisco_lagmirror.py`. Proved on the 3850-12XS (IOS-XE 16.12.07), two ports in a channel with no links up.
+
+- The port-channel number is UniFi's lag id (IOS allows 1-128). The lowest member is the master: its VLAN settings
+  go on the channel and on every member, so the members match the channel when they join. Spanning tree runs on
+  the channel, so the master's edge and BPDU settings go on the channel too.
+- Order of the commands: SPAN sessions that changed are removed, port-channels are built, member ports are written
+  (`channel-group` last), then port-channels that are gone are deleted, then SPAN sessions are added.
+- Joining: `channel-group N mode active` creates `Port-channelN` by itself if it is missing, and the new bundle
+  shows `Po1(SD)` with the members `(D)` while no link is up. A change typed on the channel (the allowed VLAN list)
+  reaches the members; one typed on a member does not, and IOS accepts a mismatch without an error (what a mismatched
+  member does once its link is up was not tested), which is why the agent writes the same lines to both.
+- Leaving: `no interface Port-channelN` alone leaves every member in `shutdown`. The agent therefore sends
+  `no channel-group` on each member first, which leaves them up and keeping their own VLAN lines, then removes the
+  channel. A member that moves to another lag is released first, because IOS keeps the old group until told.
+- SPAN: `source interface X both` is the default direction and `show running-config` prints it as
+  `source interface X`. A second `source` line adds a source, it does not replace one, so a changed session is
+  removed (`no monitor session N`) and built again. The session number is the destination's UniFi port number,
+  which keeps it stable while others come and go. The mirror's destination keeps its normal VLAN lines.
+- Not done: LACP timers and load-balance method, mirror direction (the config has no field for it, so `both`), a
+  mirror whose source is not a mapped port (logged), and more sessions than the switch allows (IOS refuses; the
+  agent retries).
+
+Reporting: the port table is read back from the last applied config, no extra state. The aggregation master carries
+`aggregate_num_ports` and `lag_idx`, each other member `aggregated_by` (the master's port number) and `lag_idx`.
+These are the fields the controller's own web code reads (`aggregated_by`, `aggregate_num_ports`, `lag_idx`); they
+were found there, not captured from a real switch, and the simulated switch reports them too (not yet seen on a
+running controller). Link state is still each port's own.
+
 
 On a switch whose uplink is a UniFi switch, turn off `lldp transmit` and `cdp enable` on the uplink: otherwise the
 UniFi switch lists the Catalyst's chassis MAC as an unknown neighbour. The agent still reads the UniFi switch from

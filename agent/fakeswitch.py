@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.request
 
+import cisco_lagmirror as lagmirror
 import inform
 import sshd
 from redact import redact
@@ -90,7 +91,8 @@ class Ports:
         return []
 
     def apply(self, system_cfg):
-        pass
+        # The simulated switch has no hardware to configure, but it reports aggregation back as a real one does.
+        self.lags = lagmirror.lags(lagmirror.ports_from_text(system_cfg))
 
     def command(self, reply):
         pass
@@ -102,6 +104,7 @@ class Ports:
         self.rate = {i: rnd.randint(2_000, 4_000_000) for i in range(1, NUM_PORTS + 1)}
         self.counters = {i: [0, 0, 0, 0] for i in self.rate}  # rx_bytes, tx_bytes, rx_packets, tx_packets
         self.last = time.time()
+        self.lags = {}
 
     def tick(self):
         now = time.time()
@@ -144,7 +147,7 @@ class Ports:
                             "poe_voltage": "54.10" if on else "0.00",
                             "poe_current": f"{random.uniform(80, 220):.2f}" if on else "0.00"})
             rows.append(row)
-        return rows
+        return lagmirror.annotate(rows, self.lags)
 
 
 def payload(state, ports, ip):

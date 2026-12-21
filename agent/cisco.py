@@ -28,6 +28,7 @@ import cisco_drift as drift
 import cisco_session as session
 import cisco_stp
 import cisco_portpolicy as policy
+import cisco_lagmirror as lagmirror
 
 log = logging.getLogger("fakeswitch.cisco")
 
@@ -95,10 +96,25 @@ def port_vlans(cfg, idx):
     return native, sorted(set(tagged) - {native})
 
 
+def vlan_lines(native, tagged):
+    """The switchport lines for a port (or port-channel) with this native VLAN and tagged set."""
+    if not tagged:
+        # Clear the trunk lines too, so a port that was a trunk reads as a plain access port.
+        return ["switchport mode access", "switchport nonegotiate", f"switchport access vlan {native}",
+                "no switchport trunk native vlan", "no switchport trunk allowed vlan"]
+    allowed = ",".join(str(v) for v in sorted(set(tagged) | {native}))
+    # nonegotiate: no Cisco DTP frames toward UniFi switches, which do not speak it.
+    return ["switchport mode trunk", "switchport nonegotiate", "no switchport access vlan",
+            f"switchport trunk native vlan {native}", f"switchport trunk allowed vlan {allowed}"]
+
+
 def render(cfg, port_names, stp_mode="rapid-pvst"):
-    """Desired IOS config: {"global": [lines], "@stp": [lines], "<interface>": [lines]} for every mapped port.
-    Keys starting with "@" are global blocks sent whole when they change (commands())."""
+    """Desired IOS config as blocks: "global" (sent line by line), "@stp" (a global block sent whole when it
+    changes), one block per mapped interface, a "Port-channelN" block per aggregation, and "monitor" (SPAN lines).
+    Returns (blocks, notes); commands() turns two of these into the IOS commands between them."""
     out, notes = {}, []
+    member_of, masters, span, lag_notes = lagmirror.plan(cfg["ports"], port_names)
+    notes += lag_notes
     g = ["lldp run"]   # UniFi draws its topology from LLDP; IOS-XE has it off by default
     for d in sorted(cfg["vlans"].values(), key=lambda d: int(d["id"])):
         if int(d["id"]) != 1:
@@ -113,20 +129,15 @@ def render(cfg, port_names, stp_mode="rapid-pvst"):
         name = p.get("name", "")
         default_name = re.fullmatch(r"(Port|SFP\+?|SFP28) \d+", name or "")
         lines.append(f"description {name}" if name and not default_name else "no description")
-        native, tagged = port_vlans(cfg, idx)
+        # An aggregation member takes the VLAN setup of its master, the same lines the channel carries.
+        lag = member_of.get(idx)
+        master = cfg["ports"].get(masters[lag], {}) if lag else p
+        native, tagged = port_vlans(cfg, masters[lag] if lag else idx)
         if native is None:
             notes.append(f"port {idx}: no untagged VLAN in UniFi; left as is")
-        elif not tagged:
-            # Clear the trunk lines too, so a port that was a trunk reads as a plain access port.
-            lines += ["switchport mode access", "switchport nonegotiate", f"switchport access vlan {native}",
-                      "no switchport trunk native vlan", "no switchport trunk allowed vlan"]
         else:
-            allowed = ",".join(str(v) for v in sorted(set(tagged) | {native}))
-            # nonegotiate: no Cisco DTP frames toward UniFi switches, which do not speak it.
-            lines += ["switchport mode trunk", "switchport nonegotiate", "no switchport access vlan",
-                      f"switchport trunk native vlan {native}",
-                      f"switchport trunk allowed vlan {allowed}"]
-        lines += cisco_stp.port_lines(p, None if native is None else bool(tagged))
+            lines += vlan_lines(native, tagged)
+        lines += cisco_stp.port_lines(master, None if native is None else bool(tagged))
         if ifname.startswith("GigabitEthernet"):
             if p.get("autoneg") == "disabled" and p.get("speed"):
                 if p["speed"] in ("10", "100", "1000"):
@@ -136,18 +147,30 @@ def render(cfg, port_names, stp_mode="rapid-pvst"):
                     lines += ["speed auto", "duplex auto"]
             else:
                 lines += ["speed auto", "duplex auto"]
-        if p.get("opmode", "switch") != "switch":
-            notes.append(f"port {idx}: opmode {p['opmode']} not translated yet")
         pl, pn = policy.port_lines(p, idx, native, tagged)
         lines += pl
         notes += pn
+        if lag:
+            lines.append(f"channel-group {lag} mode active")   # last: the channel must already exist and match
+        elif p.get("opmode", "switch") not in ("switch", "mirror"):
+            notes.append(f"port {idx}: opmode {p['opmode']} not translated yet")
         out[ifname] = lines
+    for lag, master in masters.items():
+        # Spanning tree runs on the channel, not on its members, so the channel carries the master's STP lines.
+        native, tagged = port_vlans(cfg, master)
+        out[lagmirror.channel_block(lag)] = vlan_lines(native, tagged) + cisco_stp.port_lines(
+            cfg["ports"].get(master, {}), bool(tagged)) if native is not None else []
+    out["monitor"] = [l for session in sorted(span) for l in span[session]]
     return out, notes
 
 
 def commands(desired, applied):
-    """IOS commands that turn `applied` (the last config we pushed) into `desired`; only changed blocks."""
-    # Policy lines that went away are removed first, while the VLANs they name still exist on the port.
+    """IOS commands that turn `applied` (the last config we pushed) into `desired`; only changed blocks.
+    The order matters:
+      * policy lines that went away are removed first, while the VLANs they name still exist on the port;
+      * global lines, then "@" blocks (sent whole: the MST region is a sub-mode);
+      * a changed SPAN session is removed before it is rebuilt (a second `source` line adds, not replaces);
+      * a port-channel is built before its members join, and members leave before the channel goes."""
     cmds = []
     for ifname, lines in desired.items():
         gone = policy.undo(applied.get(ifname), lines) if drift.is_interface(ifname) else []
@@ -158,13 +181,19 @@ def commands(desired, applied):
     if desired["global"] != applied.get("global"):
         cmds += [l for l in desired["global"] if l not in applied.get("global", [])]
         cmds += [f"no {l}" for l in sorted(old_vlans - new_vlans)]
-    for ifname, lines in desired.items():
-        if ifname.startswith("@"):
-            if lines != applied.get(ifname):
-                cmds += lines
-        elif ifname != "global" and lines != applied.get(ifname):
+    for key, lines in desired.items():
+        if key.startswith("@") and lines != applied.get(key):
+            cmds += lines
+    span_off, span_on = lagmirror.span_changes(desired.get("monitor"), applied.get("monitor"))
+    cmds += span_off
+    blocks = [b for b in desired if drift.is_interface(b)]
+    for ifname in sorted(blocks, key=lambda b: not lagmirror.is_channel(b)):
+        lines = desired[ifname]
+        if lines != applied.get(ifname):
+            lines = lagmirror.leaving_lines(applied.get(ifname), lines)
             cmds += [f"interface {ifname}"] + [f" {l}" for l in lines] + [" exit"]
-    return cmds
+    cmds += lagmirror.removed_channels(desired, applied)
+    return cmds + span_on
 
 
 class Restconf:
@@ -203,6 +232,7 @@ class CiscoBackend:
         self.rc = Restconf(self.host, self.user, self.password)
         self.applied_file = os.path.join(state_dir, "cisco-applied.json")
         self._sys, self._sys_t, self._lldp = {}, 0, []
+        self._lags = lagmirror.members_from_record(self._applied(), self.ports)
         self._rows = None
         log.info("cisco backend: %s, %d ports mapped, apply %s, spanning tree %s", self.host, len(self.ports),
                  "ON" if self.apply_enabled else "off (dry run)", self.stp_mode)
@@ -265,6 +295,7 @@ class CiscoBackend:
             max(live, key=lambda r: r["mac_table_count"], default=None)
         if up:
             up["is_uplink"] = True
+        lagmirror.annotate(rows, self._lags)
         self._rows = rows
         return rows
 
@@ -401,6 +432,7 @@ class CiscoBackend:
         record = drift.merge_record(desired, base, failed)
         with open(os.open(self.applied_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
             json.dump(record, fh, indent=1)
+        self._lags = lagmirror.members_from_record(record, self.ports)
         if failed:
             log.info("translator: IOS refused lines in %s; those blocks keep their old record and are sent again "
                      "next time", ", ".join(sorted(failed)))
