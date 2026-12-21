@@ -6,8 +6,8 @@ What is translated:
   switch.jumboframes        -> system mtu 9198 / 1500
   switch.dhcp_snoop.status  -> ip dhcp snooping on the VLANs the switch carries, the uplink trusted
   switch.vlan.N.igmp_*      -> ip igmp snooping vlan N, immediate-leave, querier address (each also undone)
-What is only logged: DHCP guard server addresses, 802.1X, IGMP report suppression and unknown
-multicast flooding (no IOS equivalent worth guessing, or it needs a RADIUS server the agent knows nothing of).
+What is only logged: DHCP guard server addresses, IGMP report suppression and unknown multicast flooding (no IOS
+equivalent worth guessing). 802.1X is cisco_dot1x.py.
 """
 
 import re
@@ -26,7 +26,7 @@ def parse(kv, vlans):
             igmp.setdefault(int(vlans[int(m.group(1))]["id"]), {})[m.group(2)] = v
     guard = sorted({kv[k] for k in kv if re.fullmatch(r"switch\.dhcp_guard\.\d+\.server", k)})
     return {"jumbo": kv.get("switch.jumboframes"), "dhcp_snoop": kv.get("switch.dhcp_snoop.status"),
-            "dot1x": kv.get("switch.dot1x.status"), "igmp": igmp, "dhcp_guard": guard}
+            "igmp": igmp, "dhcp_guard": guard}
 
 
 def port_lines(p):
@@ -70,8 +70,6 @@ def site_lines(cfg, ifnames, uplink, trusted=None):
                      "server addresses (snooping with the uplink trusted is the nearest match)")
     for vid, i in sorted(site["igmp"].items()):
         g += igmp_lines(vid, i, notes)
-    if site["dot1x"] == "enabled":
-        notes.append("802.1X not translated: needs RADIUS servers and per-port control the agent cannot derive")
     return g, late, per_if, notes
 
 

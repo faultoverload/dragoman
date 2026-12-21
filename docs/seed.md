@@ -114,8 +114,9 @@ what cannot be seeded are logged when they change, not on every once-a-minute ch
 Not seeded, so the push stays held until the operator decides (the notes say why, per port):
 
 - a VLAN that is not a network in the controller (native or tagged): create the network, the next check seeds it;
-- site-wide settings: jumbo frames (`system mtu`), DHCP snooping, IGMP snooping, the spanning-tree mode. They
-  belong to every switch of the site; one adoption does not get to change them;
+- site-wide settings: jumbo frames (`system mtu`), DHCP snooping, IGMP snooping, the spanning-tree mode, 802.1X
+  and its RADIUS servers (a port's 802.1X lines are held for the same reason: they only work with the site's
+  802.1X on). They belong to every switch of the site; one adoption does not get to change them;
 - a trunk carrying only its native VLAN (UniFi makes that an access port, and the mode change bounces the port), a
   port in DTP mode (no `switchport mode`), port security without fixed MACs or with another violation mode,
   unicast storm control, storm control mixing pps and percent, an EtherChannel (aggregation is not seeded).

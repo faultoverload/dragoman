@@ -64,6 +64,7 @@ settings are environment variables:
 | `CISCO_STALE_MAX` | seconds of failed RESTCONF reads (default `600`) after which the last port table's byte rates stop repeating and read as idle, with a warning in the log; port states and clients stay as last read (`docs/cisco.md`, "Identity pinning") |
 | `CISCO_VERIFY_MIN` | minutes between drift checks of the running config (default `10`, `0` turns them off) |
 | `CISCO_QOS_SOFTMAX` | `100`-`1200` sets `qos queue-softmax-multiplier`, `default` removes it, unset leaves it alone; 1200 stops a 3850's microburst drops behind a 10G uplink (`docs/cisco.md`) |
+| `CISCO_RADIUS_VRF`, `CISCO_RADIUS_SOURCE` | the VRF and source interface the switch sends 802.1X's RADIUS requests from, e.g. `Mgmt-vrf` for a Catalyst managed through Gi0/0 (unset: the global routing table); the servers themselves come from the controller (`docs/cisco.md`, "802.1X") |
 | `CISCO_STP_MODE` | `rapid-pvst` (default) or `mst`: MST runs one tree with UniFi's RSTP switches (`docs/cisco.md`) |
 | `CISCO_ALLOW_RELOAD` | `1` lets the controller's Restart reload the switch (default: logged only) |
 | `CISCO_POWERCYCLE_BOUNCE`, `CISCO_POWERCYCLE_PAUSE` | `1` turns a PoE power-cycle into a link bounce on switches without PoE, down for the pause in seconds (default 5) |

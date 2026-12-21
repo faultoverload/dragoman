@@ -52,6 +52,9 @@ answers on (a documentation address such as `192.0.2.80`). Its SSH server is lef
 container's agent. Because the reported address is not the one its informs come from, the controller adopts it over
 inform, with no SSH step; the scratch device is then forgotten in the controller and the process stopped and
 deleted. A small wrapper made `apply()` fail while a flag file existed, to watch a push that does not go through.
+802.1X was checked end to end the same way: a scratch copy of the agent in the 3850-12XS's container pushed the
+rendered RADIUS lines, and a throwaway PAP responder (a few lines of Python on the lab VM, the secret taken from the
+controller's config into a 0600 file, stopped and deleted after) answered the switch's `test aaa` requests.
 
 ## Which model to pose as
 

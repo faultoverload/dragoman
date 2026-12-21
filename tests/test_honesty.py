@@ -78,7 +78,7 @@ class CapabilitiesTest(unittest.TestCase):
         everything = caps.inform_fields(set(caps.FEATURES))
         self.assertFalse(everything["fw_caps"] & (caps.FW_UTERM | caps.FW_FWUPDATE | caps.FW_HTTPS_UPGRADE))
         self.assertFalse(everything["switch_caps"]["feature_caps"] & (
-            caps.SW_DOT1X | caps.SW_L3_ROUTING | caps.SW_KEEPALIVE_LOOP_PROTECTION | caps.SW_LLDP_MED))
+            caps.SW_L3_ROUTING | caps.SW_KEEPALIVE_LOOP_PROTECTION | caps.SW_LLDP_MED))
         self.assertEqual(everything["hw_caps"], 0)
 
     def test_catalyst_claims(self):
@@ -89,7 +89,7 @@ class CapabilitiesTest(unittest.TestCase):
         # What the lab controller stored for a scratch agent on the 12XS (docs/protocol.md, "Capabilities").
         self.assertEqual(f["fw_caps"], 1025)
         self.assertEqual(f["sys_error_caps"], 2)
-        self.assertEqual(f["switch_caps"], {"feature_caps": 533452, "feature_caps2": 0, "stp_caps": 3,
+        self.assertEqual(f["switch_caps"], {"feature_caps": 533454, "feature_caps2": 0, "stp_caps": 3,
                                             "storm_control_caps": 1, "vlan_caps": 6, "igmp_snoop_caps": 0,
                                             "max_aggregate_sessions": 6, "max_mirror_sessions": 1,
                                             "max_vlan_count": 1000})
@@ -97,7 +97,7 @@ class CapabilitiesTest(unittest.TestCase):
 
     def test_simulated_switch_claims_what_the_catalyst_does_without_sensors(self):
         sim = fakeswitch.caps_fields(fakeswitch.Ports())
-        self.assertEqual(sim["switch_caps"]["feature_caps"], 533452)
+        self.assertEqual(sim["switch_caps"]["feature_caps"], 533454)
         self.assertEqual(sim["sys_error_caps"], 0)
         self.assertEqual(caps.names("stp_caps", sim["switch_caps"]["stp_caps"]), ["stp-auto-edge", "stp-bpdu-guard"])
 
@@ -238,14 +238,15 @@ class CiscoTableTest(unittest.TestCase):
                 sent.append(cmds)
                 texts = {"show spanning-tree": fixture("show_spanning_tree_pvst.txt"),
                          ps.ERRDISABLED: "Te2/0/3  err-disabled bpduguard\n", ps.STORM: STORM,
-                         ps.PORT_SECURITY: PORT_SECURITY, ps.ETHERCHANNEL: ETHERCHANNEL, ps.LACP_NEIGHBORS: ""}
+                         ps.PORT_SECURITY: PORT_SECURITY, ps.ETHERCHANNEL: ETHERCHANNEL, ps.LACP_NEIGHBORS: "",
+                         "show authentication sessions": "No sessions currently exist\n"}
                 return [texts[c] for c in cmds]
 
             with mock.patch.object(b.rc, "get", side_effect=get), mock.patch.object(b, "_show", session):
                 rows = {r["port_idx"]: r for r in b.table()}
                 b.table()
         self.assertEqual(len(sent), 1)   # one SSH session a minute for all of it
-        self.assertEqual(sent[0], ["show spanning-tree"] + ps.SHOWS)
+        self.assertEqual(sent[0], ["show spanning-tree"] + ps.SHOWS + ["show authentication sessions"])
         self.assertEqual((rows[3]["error_disabled"], rows[3]["error_disabled_reason"]), (True, 2))
         self.assertNotIn("error_disabled", rows[1])
         self.assertEqual((rows[10]["aggregate_num_ports"], rows[11]["aggregated_by"]), (2, 10))

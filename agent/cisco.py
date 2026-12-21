@@ -2,7 +2,8 @@
 
 The agent keeps speaking UniFi's inform protocol; this backend supplies the truth behind it:
   * read: port state, counters, MAC table, LLDP, uptime, CPU, temperature and modules over RESTCONF, spanning-tree
-    state and port alerts over SSH (cisco_telemetry.py, cisco_stp.py, cisco_portstate.py);
+    state, port alerts and 802.1X sessions over SSH (cisco_telemetry.py, cisco_stp.py, cisco_portstate.py,
+    cisco_dot1x.py);
   * write: UniFi's system_cfg translated to IOS-XE commands, compared with the running config, and the difference
     sent over SSH, running config only unless CISCO_SAVE=1 (saving is the operator's choice); a reboot or a hand
     change is found and put back (cisco_drift.py). The first config after an adoption is held until it matches
@@ -35,6 +36,7 @@ import cisco_stp
 import cisco_portpolicy as policy
 import cisco_lagmirror as lagmirror
 import cisco_site
+import cisco_dot1x as dot1x
 import cisco_telemetry
 import cisco_cmd
 import pin
@@ -86,7 +88,7 @@ def parse_cfg(text):
         m = re.fullmatch(r"switch\.vlan\.(\d+)\.port\.(\d+)\.mode", k)
         if m:
             ports.setdefault(int(m.group(2)), {}).setdefault("vlan_modes", {})[int(m.group(1))] = v
-    return {"vlans": vlans, "ports": ports, "site": cisco_site.parse(kv, vlans),
+    return {"vlans": vlans, "ports": ports, "site": cisco_site.parse(kv, vlans), "dot1x": dot1x.parse(kv),
             "stp_status": kv.get("switch.stp.status"), "stp_version": kv.get("switch.stp.version"),
             "stp_priority": kv.get("switch.stp.priority"), "hostname": kv.get("resolv.host.1.name")}
 
@@ -144,11 +146,12 @@ def qos_softmax(value=None):
     return n
 
 
-def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None):
-    """Desired IOS config as blocks: "global" (sent line by line), "@stp" (a global block sent whole when it
-    changes), one block per mapped interface, a "Port-channelN" block per aggregation, "late" (global lines sent
+def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, radius=(None, None)):
+    """Desired IOS config as blocks: "global" (sent line by line), "@stp" and "@dot1x" (global blocks sent whole
+    when they change), one block per mapped interface, a "Port-channelN" block per aggregation, "late" (global lines sent
     after the interfaces) and "monitor" (SPAN lines). `uplink` is the UniFi index of the uplink port
-    (CISCO_UPLINK), which DHCP snooping trusts. Returns (blocks, notes); commands() turns two of these into the IOS
+    (CISCO_UPLINK), which DHCP snooping trusts and 802.1X never closes; `radius` is (CISCO_RADIUS_VRF,
+    CISCO_RADIUS_SOURCE). Returns (blocks, notes); commands() turns two of these into the IOS
     commands between them."""
     out, notes = {}, []
     member_of, masters, span, lag_notes = lagmirror.plan(cfg["ports"], port_names)
@@ -165,15 +168,19 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None):
     ifnames = dict(enumerate(port_names, start=1))
     ifnames.update({-lag: lagmirror.channel_block(lag) for lag in masters})
     trusted = None
+    uplinks = {uplink}
     if uplink in member_of:   # an aggregated uplink: IOS keeps the trust state of a channel on the channel
         lag = member_of[uplink]
         trusted = {port_names[i - 1] for i, l in member_of.items() if l == lag} | {lagmirror.channel_block(lag)}
+        uplinks = {i for i, l in member_of.items() if l == lag}
     site_g, late, site_if, site_notes = cisco_site.site_lines(cfg, ifnames, uplink, trusted)
     g += site_g
     notes += site_notes
     out["global"] = g
     guarded = any(cisco_stp.bpdu_guard(cfg["ports"].get(i, {})) for i in range(1, len(port_names) + 1))
     out["@stp"] = cisco_stp.global_block(cfg, stp_mode, guarded, notes)
+    auth = dot1x.checked(cfg.get("dot1x"), {int(d["id"]) for d in cfg["vlans"].values()}, notes)
+    mab = False
     for idx, ifname in enumerate(port_names, start=1):
         p = cfg["ports"].get(idx, {})
         lines = []
@@ -203,6 +210,14 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None):
         pl, pn = policy.port_lines(p, idx, native, tagged)
         lines += pl
         notes += pn
+        # No 802.1X on a channel member or a SPAN destination (IOS does not support it there), nor on the uplink:
+        # the switch above runs no supplicant, so closing the uplink would cut off every port behind it.
+        why_not = ("an aggregated port" if lag else "a mirror destination" if p.get("opmode") == "mirror"
+                   else "the uplink (CISCO_UPLINK)" if idx in uplinks else
+                   "a port whose VLANs are left as is" if native is None else None)
+        al = dot1x.port_lines(auth, p, idx, native is not None and not tagged, notes, why_not)
+        mab = mab or "mab" in al
+        lines += al
         if lag:
             lines.append(f"channel-group {lag} mode active")   # last: the channel must already exist and match
         elif p.get("opmode", "switch") not in ("switch", "mirror"):
@@ -214,6 +229,7 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None):
         block = lagmirror.channel_block(lag)
         out[block] = (vlan_lines(native, tagged) + cisco_stp.port_lines(cfg["ports"].get(master, {}), bool(tagged))
                       if native is not None else []) + site_if.get(block, [])
+    out["@dot1x"] = dot1x.global_block(auth, notes, *radius, mab=mab)
     out["late"] = late   # DHCP snooping starts only once its trusted port is set
     out["monitor"] = [l for session in sorted(span) for l in span[session]]
     return out, notes
@@ -223,14 +239,16 @@ def commands(desired, applied):
     """IOS commands that turn `applied` (the last config we pushed) into `desired`; only changed blocks.
     The order matters:
       * policy lines that went away are removed first, while the VLANs they name still exist on the port;
-      * global lines, then "@" blocks (sent whole: the MST region is a sub-mode);
+      * global lines, then "@" blocks (sent whole: the MST region and the RADIUS servers are sub-modes; the
+        agent's servers, group and authorization line that went away are removed after them);
       * a changed SPAN session is removed before it is rebuilt (a second `source` line adds, not replaces);
       * a port-channel is built before its members join, and members leave before the channel goes;
       * "late" global lines follow the interfaces (DHCP snooping needs its trusted port first); they are sent
         whole when any of them changes, as `ip dhcp snooping vlan` adds to a list and needs its clearing line."""
     cmds = []
     for ifname, lines in desired.items():
-        gone = policy.undo(applied.get(ifname), lines, drift.canonical) if drift.is_interface(ifname) else []
+        gone = (policy.undo(applied.get(ifname), lines, drift.canonical) + dot1x.undo(applied.get(ifname), lines)
+                if drift.is_interface(ifname) else [])
         if gone:
             cmds += [f"interface {ifname}"] + [f" {l}" for l in gone] + [" exit"]
     old_vlans = {l for l in applied.get("global", []) if l.startswith("vlan ")}
@@ -241,7 +259,7 @@ def commands(desired, applied):
         cmds += [f"no {l}" for l in sorted(old_vlans - new_vlans)]
     for key, lines in desired.items():
         if key.startswith("@") and lines != applied.get(key):
-            cmds += lines
+            cmds += dot1x.block_commands(lines, applied.get(key)) if key == dot1x.BLOCK else lines
     span_off, span_on = lagmirror.span_changes(desired.get("monitor"), applied.get("monitor"))
     cmds += span_off
     blocks = [b for b in desired if drift.is_interface(b)]
@@ -317,7 +335,7 @@ class CiscoBackend:
     features = frozenset({
         "device-ssh", "stp", "stp-bpdu-guard", "stp-auto-edge", "storm-control", "storm-control-percent",
         "isolation", "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "vlan-access",
-        "vlan-tagging", "overheating"})
+        "vlan-tagging", "overheating", "dot1x"})
 
     def __init__(self, state_dir, mac=None):
         self.host = os.environ["CISCO_HOST"]
@@ -341,6 +359,8 @@ class CiscoBackend:
         self._verify_t, self._clean, self._reapply, self._cfg = 0, None, False, None
         self.stp_mode = cisco_stp.valid_mode(cisco_stp.MODE)
         self.softmax = qos_softmax()   # a bad value refuses to start, like CISCO_STP_MODE
+        self.radius = dot1x.settings()   # (CISCO_RADIUS_VRF, CISCO_RADIUS_SOURCE); a bad name refuses to start
+        self._auth, self._parsed = None, (None, None)   # authorized ports (show authentication sessions); parse cache
         self._stp, self._stp_t = {}, 0
         self.pins = pin.Pins(state_dir)   # the switch's TLS certificate and SSH host key, trusted on first use
         self.rc = Restconf(self.host, self.user, self.password, self.pins)
@@ -423,7 +443,7 @@ class CiscoBackend:
                 "speed_caps": SFP_CAPS if sfp else GE_CAPS,
                 "port_caps": 0, "is_uplink": False, "flowctrl_rx": bool(i and i["flowctrl"]),
                 "flowctrl_tx": bool(i and i["flowctrl"]), "jumbo": bool(i and i["mtu"] > 1500),
-                "dot1x_mode": "unknown", "dot1x_status": "disabled",
+                **self._dot1x_fields(idx, name, applied),
                 "link_down_count": self.tel.links.update(name, up, i["last_change"], i["flaps"]) if i else 0,
                 "rx_bytes": cap("in-octets"), "tx_bytes": cap("out-octets"),
                 "rx_packets": cap("in-unicast-pkts") + cap("in-broadcast-pkts") + cap("in-multicast-pkts"),
@@ -468,7 +488,7 @@ class CiscoBackend:
             oper = cisco_stp.parse_oper(self.rc.get("Cisco-IOS-XE-spanning-tree-oper:stp-details"))
         except (OSError, ValueError):   # 404, or 204 with no body: the model is empty on this platform
             oper = {}
-        cmds = ([] if oper else ["show spanning-tree"]) + cisco_portstate.SHOWS
+        cmds = ([] if oper else ["show spanning-tree"]) + cisco_portstate.SHOWS + [dot1x.SESSIONS]
         try:
             outputs = dict(zip(cmds, asyncio.run(self._show(cmds))))
         except Exception as exc:
@@ -479,7 +499,22 @@ class CiscoBackend:
         elif "show spanning-tree" in outputs:
             self._stp = cisco_stp.parse_show(outputs["show spanning-tree"])
         self.portstate.update(outputs)
+        if not cisco_portstate.refused(outputs.get(dot1x.SESSIONS)):
+            self._auth = {cisco_portstate.long_name(k): v
+                          for k, v in dot1x.parse_sessions(outputs[dot1x.SESSIONS]).items()}
         return self._stp
+
+    def _dot1x_fields(self, idx, name, applied):
+        """dot1x_mode / dot1x_status of a port, from the controller's config, the lines applied to the port and the
+        last `show authentication sessions`."""
+        text = self._cfg
+        if text is None:
+            return dot1x.port_fields(None, {}, [], None)
+        if self._parsed[0] is not text:
+            self._parsed = (text, parse_cfg(text))
+        cfg = self._parsed[1]
+        authorized = None if self._auth is None else self._auth.get(name, False)
+        return dot1x.port_fields(cfg.get("dot1x"), cfg["ports"].get(idx, {}), applied.get(name), authorized)
 
     def _macs(self):
         """Dynamic MAC entries per interface from the switch's MAC table. A failed read hands back the last good
@@ -587,7 +622,7 @@ class CiscoBackend:
             return {}
 
     def _render(self, system_cfg):
-        return render(parse_cfg(system_cfg), self.ports, self.stp_mode, self.uplink, self.softmax)
+        return render(parse_cfg(system_cfg), self.ports, self.stp_mode, self.uplink, self.softmax, self.radius)
 
     def apply(self, system_cfg):
         """Push what the switch's running config lacks of the controller's config. Returns what _send returns,

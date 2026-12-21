@@ -23,6 +23,12 @@ of a real UniFi switch's port table (lag_member, aggregate_num_ports, lacp_state
 agent/cisco_lagmirror.py. Each checked against a Network 10.6 controller, and the satisfaction rule against a
 USW-Pro-24-PoE, before use.
 
+Taken for 802.1X (no code): the reading of UniFi's port methods (auto opens the port to every host once one has
+authenticated, multi_host admits each host that authenticates) and the dot1x_mode / dot1x_status words a UniFi
+switch reports (force_auth, force_unauth, auto, mac_based, unknown; authorized, unauthorized, disabled), from
+docs/drivers/sonic.md (11.26.9, 11.26.11) and internal/unificfg/parse.go; used in agent/cisco_dot1x.py. The keys
+were captured again from a Network 10.6 controller, and the modes checked against UniFi's help article.
+
 Taken for the first push after adoption: the design of holding the first push after an adoption until it changes
 nothing, and of seeding the controller's port overrides from the switch's live state (internal/informloop/loop.go,
 holdInitialPush; internal/unifiapi/seed.go, seedOverrides and overrideFor), ported to Python in agent/seed.py: the

@@ -53,7 +53,8 @@ CLIENTS = int(os.environ.get("FAKE_CLIENTS", "0"))   # made-up clients (02:00:00
 # controller sends the lab the same settings it sends a Catalyst. It configures nothing either way.
 SIM_FEATURES = [f for f in os.environ.get("FAKE_FEATURES", ",".join(
     ("device-ssh", "stp", "stp-bpdu-guard", "stp-auto-edge", "storm-control", "storm-control-percent", "isolation",
-     "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "vlan-access", "vlan-tagging"))).split(",") if f]
+     "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "vlan-access", "vlan-tagging",
+     "dot1x"))).split(",") if f]
 FLAGS = inform.ENCRYPTED | inform.GCM | inform.ZLIB
 # A run of empty-body HTTP 400s on the adopted key means the controller forgot the device (lifecycle.py).
 FORGET_ON_REJECT = os.environ.get("FAKE_FORGET_ON_REJECT", "1") == "1"
