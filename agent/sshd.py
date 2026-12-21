@@ -104,7 +104,7 @@ async def handle(process, on_adopt, shell, adopt_guard=None):
     refused = []
 
     def guarded(url, key):
-        reason = adopt_guard(login) if adopt_guard else None
+        reason = adopt_guard(login, url) if adopt_guard else None
         if reason:
             refused.append(reason)
             log.info("ssh: adoption refused: %s", reason)
@@ -122,7 +122,8 @@ async def handle(process, on_adopt, shell, adopt_guard=None):
 
 async def create(on_adopt, state_dir, port=22, auth=None, shell=None, adopt_guard=None):
     """The SSH server: auth decides logins (factory only by default); shell(process) serves a console and
-    ends the process; adopt_guard(login) returns a reason to refuse set-adopt/set-inform, or None."""
+    ends the process; adopt_guard(login, url) returns a reason to refuse set-adopt/set-inform (url: the new inform
+    URL), or None."""
     auth = auth or DeviceAuth()
     paths = []
     for name, alg, kwargs in HOST_KEYS:

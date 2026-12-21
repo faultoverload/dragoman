@@ -2,10 +2,11 @@
 
 The agent keeps speaking UniFi's inform protocol; this backend supplies the truth behind it:
   * read: port state, counters, MAC table, LLDP, uptime, CPU, temperature and modules over RESTCONF, spanning-tree
-    state over SSH (cisco_telemetry.py, cisco_stp.py);
-  * write: UniFi's system_cfg translated to IOS-XE commands and sent over SSH, running config only unless
-    CISCO_SAVE=1 (saving is the operator's choice); a reboot or a hand change is found and put back
-    (cisco_drift.py).
+    state and port alerts over SSH (cisco_telemetry.py, cisco_stp.py, cisco_portstate.py);
+  * write: UniFi's system_cfg translated to IOS-XE commands, compared with the running config, and the difference
+    sent over SSH, running config only unless CISCO_SAVE=1 (saving is the operator's choice); a reboot or a hand
+    change is found and put back (cisco_drift.py). The first config after an adoption is held until it matches
+    the switch, and the controller is seeded from the switch to get there (cisco_seed.py, seed.py).
 
 The Catalyst's own management port is never in the port map, so a translation cannot cut off its management.
 Settings the translator does not handle yet are logged, not guessed. With CISCO_APPLY=0 it only logs the
@@ -18,6 +19,7 @@ import json
 import logging
 import os
 import re
+import socket
 import time
 import urllib.parse
 import urllib.request
@@ -25,6 +27,9 @@ import urllib.request
 import asyncssh
 
 import cisco_drift as drift
+import cisco_seed
+import controller_api
+import seed
 import cisco_session as session
 import cisco_stp
 import cisco_portpolicy as policy
@@ -242,6 +247,22 @@ def split_late(cmds, late):
     return cmds, [], []
 
 
+HELD_RECHECK = 60   # seconds between checks of a held first push
+
+
+def same_controller(url, inform_url):
+    """True when two inform URLs reach the same controller: same port, and host names that resolve to a common
+    address ("controller" and the controller's own address both name it)."""
+    try:
+        a, b = urllib.parse.urlsplit(url or ""), urllib.parse.urlsplit(inform_url or "")
+        if not a.hostname or not b.hostname or (a.port or 8080) != (b.port or 8080):
+            return False
+        addrs = [{i[4][0] for i in socket.getaddrinfo(u.hostname, None)} for u in (a, b)]
+    except (OSError, ValueError):
+        return False
+    return bool(addrs[0] & addrs[1])
+
+
 class Restconf:
     def __init__(self, host, user, password, pins):
         self.base = f"https://{host}/restconf/data/"
@@ -275,7 +296,7 @@ class CiscoBackend:
         "isolation", "port-security", "lacp", "jumbo", "dhcp-snooping", "igmp-snooping", "vlan-access",
         "vlan-tagging", "overheating"})
 
-    def __init__(self, state_dir):
+    def __init__(self, state_dir, mac=None):
         self.host = os.environ["CISCO_HOST"]
         self.user = os.environ["CISCO_USER"]
         self.password = os.environ["CISCO_PW"]
@@ -307,15 +328,25 @@ class CiscoBackend:
         self.portstate = cisco_portstate.PortState()
         self.tel = cisco_telemetry.Telemetry(self.rc)
         self.cmd = cisco_cmd.Commands(self)   # locate, power-cycle, reload, console
-        log.info("cisco backend: %s, %d ports mapped, apply %s, spanning tree %s", self.host, len(self.ports),
-                 "ON" if self.apply_enabled else "off (dry run)", self.stp_mode)
+        self.first = seed.FirstPush(state_dir, os.path.exists(self.applied_file))
+        api = controller_api.Controller.from_env()
+        self.seeder = seed.Seeder(api, mac) if api and mac else None
+        self._held_seen, self._held_t = None, 0
+        log.info("cisco backend: %s, %d ports mapped, apply %s, spanning tree %s, first push %s%s", self.host,
+                 len(self.ports), "ON" if self.apply_enabled else "off (dry run)", self.stp_mode,
+                 "HELD until it matches the switch" if self.first.held else self.first.policy,
+                 f", seeding {api.describe()}" if self.seeder else "")
 
     # --- read side -------------------------------------------------------------------------------------
     def tick(self):
         # Between informs, not inside one: the main loop does not catch exceptions from tick().
         self.cmd.tick()
         try:
-            if self._reapply and self._cfg:
+            if self.first.held:
+                # The held config is checked again once a minute: the switch or the controller may have changed.
+                if self._cfg and time.time() - self._held_t >= HELD_RECHECK:
+                    self._reconcile(self._render(self._cfg)[0])
+            elif self._reapply and self._cfg:
                 # Retried each tick while the session breaks (the switch may still be coming up); lines IOS refuses
                 # are left to the next verification.
                 self._reapply = self.apply(self._cfg) is None
@@ -520,22 +551,105 @@ class CiscoBackend:
         return render(parse_cfg(system_cfg), self.ports, self.stp_mode, self.uplink)
 
     def apply(self, system_cfg):
-        """Push what changed since the last apply. Returns what _send returns, or True when nothing was sent."""
+        """Push what the switch's running config lacks of the controller's config. Returns what _send returns,
+        True when nothing was sent, or None when the switch could not be read (nothing was sent)."""
         self._cfg = self.cmd.last_cfg = system_cfg
         desired, notes = self._render(system_cfg)
         for n in notes:
             log.info("translator: %s", n)
-        applied = self._applied()
-        cmds = commands(desired, applied)
+        return self._reconcile(desired)
+
+    def _read_running(self):
+        """(show running-config, show vlan brief): in VTP server mode VLANs are not in the running config."""
+        running, vlans = asyncio.run(self._show(["show running-config", "show vlan brief"]))
+        return running, vlans
+
+    def _reconcile(self, desired, live=None):
+        """Compare `desired` with the running config (`live`, as (running, vlans), or read now) and push the
+        difference; a held first push goes to _held instead."""
+        try:
+            running, vlans = live or self._read_running()
+        except (session.SessionError, OSError, asyncssh.Error) as exc:
+            running = vlans = None
+            log.info("translator: cannot read the running config of %s (%s)", self.host, exc)
+        if self.first.held:
+            return self._held(desired, running, vlans)
+        record = self._applied()
+        if running is None:
+            if self.apply_enabled:
+                return None   # the push would need the same session; the next drift check or reapply tries again
+            base = record     # dry run: show what the record says would change
+        else:
+            base = drift.live_base(desired, running, vlans, record,
+                                   self.repairs.known(desired, drift.diff(desired, running, vlans)))
+        cmds = commands(desired, base)
         if not cmds:
             log.info("translator: nothing to change on %s", self.host)
+            if self.apply_enabled and record != desired:
+                self._write_record(desired)   # the switch runs it already
             return True
         log.info("translator: %d command lines for %s%s", len(cmds), self.host, "" if self.apply_enabled else " (dry run)")
         for c in cmds:
             log.info("  %s", c)
         if not self.apply_enabled:
             return True
-        return self._send(desired, cmds, applied)
+        return self._send(desired, cmds, base)
+
+    def _held(self, desired, running, vlans):
+        """The first config after an adoption: applied only when every difference from the running config is
+        harmless (cisco_seed.harmless); otherwise nothing is sent, and the switch's own settings for what differs
+        are written into the controller, whose next config then matches."""
+        self._held_t = time.time()
+        if running is None:
+            return None
+        found = drift.diff(desired, running, vlans)
+        bad = cisco_seed.blocking(found, drift.parse_vlans(vlans))
+        if not bad:
+            self.first.release()
+            self._held_seen = None
+            n = sum(map(len, found.values()))
+            log.info("first push: the controller's config matches %s (harmless differences: %d); applying from now "
+                     "on", self.host, n)
+            return self._reconcile(desired, (running, vlans))
+        named = any(l.startswith("hostname ") for l in desired["global"])
+        ports, device, notes = cisco_seed.plan(bad, running, self.ports, self.stp_mode, named)
+        seen = sorted((k, tuple(v)) for k, v in bad.items())
+        if seen != self._held_seen:
+            self._held_seen = seen
+            log.info("first push: HOLDING the controller's config: it would change %s on %s, and a newly adopted "
+                     "device's config is only the controller's defaults. Nothing is sent.", ", ".join(sorted(bad)),
+                     self.host)
+            for key, ds in sorted(bad.items()):
+                for d in ds:
+                    log.info("first push: %s: %s", key, d)
+            for n in notes:
+                log.info("first push: %s", n)
+            if not self.seeder:
+                log.info("first push: no controller API (CONTROLLER_URL): set these in the controller to match the "
+                         "switch, or set FIRST_PUSH=apply to let the controller's config through")
+        if self.seeder and (ports or device):
+            try:
+                done, seed_notes = self.seeder.seed(ports, device)
+            except (controller_api.APIError, LookupError) as exc:
+                log.info("first push: seeding the controller failed (%s); tried again in %d s", exc, HELD_RECHECK)
+                return True
+            for n in seed_notes:
+                log.info("first push: %s", n)
+            if done:
+                log.info("first push: wrote the switch's settings into the controller: %s", "; ".join(done))
+        return True
+
+    def _write_record(self, record):
+        with open(os.open(self.applied_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+            json.dump(record, fh, indent=1)
+        self._lags = lagmirror.members_from_record(record, self.ports)
+
+    def adopted(self):
+        """The agent was just adopted (fakeswitch.py): hold the controller's first config (seed.py)."""
+        self.first.adopted()
+        self._held_seen, self._held_t = None, 0
+        if self.seeder:
+            self.seeder.written.clear()
 
     def _send(self, desired, cmds, base):
         """Push cmds. Blocks that went through are recorded as desired; a block with an IOS error keeps its
@@ -552,13 +666,10 @@ class CiscoBackend:
         for r in results:
             for e in r.errors(ios_error):
                 log.info("IOS: %s  <- %s", e, r.cmd.strip())
-        record = drift.merge_record(desired, base, failed)
-        with open(os.open(self.applied_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
-            json.dump(record, fh, indent=1)
-        self._lags = lagmirror.members_from_record(record, self.ports)
+        self._write_record(drift.merge_record(desired, base, failed))
         if failed:
-            log.info("translator: IOS refused lines in %s; those blocks keep their old record and are sent again "
-                     "next time", ", ".join(sorted(failed)))
+            log.info("translator: IOS refused lines in %s; those blocks are sent again next time",
+                     ", ".join(sorted(failed)))
         else:
             log.info("translator: applied to %s (%s)", self.host, {None: "running config only", True: "saved",
                                                                     False: "save FAILED"}[saved])
@@ -567,25 +678,23 @@ class CiscoBackend:
     def _rebooted(self, uptime):
         own = self.cmd.reloaded_at
         if own is not None and self.boot.boot >= own - drift.BOOT_TOLERANCE:
-            # A reload the agent ran itself (cisco_cmd.py): it dropped the record then and pushes everything once
-            # the switch answers, so this boot needs nothing more. Any other boot, even one followed by a push
+            # A reload the agent ran itself (cisco_cmd.py): it compares and pushes once the switch answers, so this
+            # boot needs nothing more. Any other boot, even one followed by a push
             # (the startup apply, a drift repair), means the switch runs its startup config.
             self.cmd.reloaded_at = None
             log.info("drift: %s booted %d s ago from the agent's own reload", self.host, uptime)
             return
-        log.info("drift: %s booted %d s ago; it runs its startup config now, so the applied record is dropped and "
-                 "the whole config is pushed again", self.host, uptime)
-        try:
-            os.remove(self.applied_file)
-        except FileNotFoundError:
-            pass
+        log.info("drift: %s booted %d s ago; it runs its startup config now, so the controller's config is compared "
+                 "with it and the difference pushed", self.host, uptime)
         self._reapply = True
 
     def verify(self):
         """Compare the running config with what the controller's config renders to; push the blocks that differ."""
         self._verify_t = time.time()
+        if self.first.held:
+            return
         desired, _ = self._render(self._cfg)
-        running, vlans = asyncio.run(self._show(["show running-config", "show vlan brief"]))
+        running, vlans = self._read_running()
         found = drift.diff(desired, running, vlans)
         sections = drift.parse_running(running)[1]
         fresh, stuck = self.repairs.filter(desired, found)
@@ -657,19 +766,21 @@ class CiscoBackend:
             sess.proc.stdin.write("exit\n")
             return results, failed, saved
 
-    def adopt_guard(self, login):
+    def adopt_guard(self, login, url=None):
         """Why an adoption is refused, or None. `login` is how it came: "factory" or "site" (SSH set-adopt) or
-        "inform" (the key in mgmt_cfg). With applying on, an adoption with the public factory login would hand the
-        Catalyst to whichever controller ran it, and any new adoption pushes default port settings onto it."""
-        if login == "factory" and self.apply_enabled:
-            return ("factory login while CISCO_APPLY=1; set CISCO_APPLY=0 to adopt this switch, then turn applying "
-                    "back on")
-        if login == "inform" and self.apply_enabled:
-            # Adoption over inform alone (lifecycle.py): no login at all, and a new adoption brings the
-            # controller's default port settings, which would be pushed straight onto the switch.
-            return ("adoption over inform while CISCO_APPLY=1; set CISCO_APPLY=0 to adopt this switch, restore its "
-                    "port settings in the controller, then turn applying back on")
-        return None
+        "inform" (the key in mgmt_cfg); `url` is the inform URL the adoption leaves the agent on. With applying on,
+        an adoption with the public factory login would hand the Catalyst to whichever controller ran it, and any
+        new adoption brings the controller's default port settings. Either is let through only when it keeps the
+        agent on its own controller (the same address and port as INFORM_URL) and the first push is held: that
+        controller's config then reaches the switch only once it matches the switch (seed.py)."""
+        if login not in ("factory", "inform") or not self.apply_enabled:
+            return None
+        if self.first.policy == "hold" and same_controller(url, os.environ.get("INFORM_URL", "")):
+            return None
+        how = "factory login" if login == "factory" else "adoption over inform"
+        return (f"{how} while CISCO_APPLY=1 for another controller than INFORM_URL, or with FIRST_PUSH=apply; set "
+                "CISCO_APPLY=0 to adopt this switch, restore its port settings in the controller, then turn "
+                "applying back on")
 
     def command(self, reply):
         self.cmd.command(reply)

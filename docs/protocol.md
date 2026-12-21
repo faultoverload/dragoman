@@ -69,12 +69,12 @@ out for a device that sends none. No captured switch sends `rx_rate` / `tx_rate`
 ## Adoption
 
 An unadopted device informs with the default key `ba86f2bbe107c7c57eb5f2690775c712`; the controller answers HTTP
-404 and lists it as pending (`state` 2 in its device API). What happens on Adopt depends on whether the controller thinks it can reach
-the device directly. In the lab (Network 10.6.109), a device whose reported `ip` is the address its informs come
-from was adopted over SSH; three devices that reported another address (one outside the controller's networks,
-one unused address on its own subnet) were adopted over inform alone, the controller logging "discovered via L3
-inform, skip SSH adoption". Both paths work with the agent; SSH is the one proven on the live UDM (Network 11.2),
-where inform-only adoption is untested.
+404 and lists it as pending (`state` 2 in its device API). What happens on Adopt depends on whether the controller
+thinks it can reach the device directly. In the lab (Network 10.6.109), a device whose reported `ip` is the address
+its informs come from was adopted over SSH; three devices that reported another address (one outside the
+controller's networks, one unused address on its own subnet) were adopted over inform alone, the controller logging
+"discovered via L3 inform, skip SSH adoption". Both paths work with the agent; SSH is the one proven on the live
+UDM (Network 11.2), where inform-only adoption is untested.
 
 Over SSH:
 
@@ -102,13 +102,14 @@ The payload needs nothing extra for this: adoption over inform worked with and w
 `_default_key` and `default` fields. It does need an IP-literal host in the reported `inform_url`: with
 `http://controller:8080/inform` the controller logged `invalid inform_ip controller` and answered HTTP 400 (empty
 body) until the device reported an address; the agent always reports the URL with its host resolved
-(`agent/lifecycle.py`). A Catalyst agent refuses an adoption over inform while `CISCO_APPLY=1`, as it refuses the
-factory login over SSH (below): a new adoption brings default port settings.
+(`agent/lifecycle.py`). While `CISCO_APPLY=1` a Catalyst agent refuses an adoption over inform, as it refuses the
+factory login over SSH (below), unless its first push is held (`FIRST_PUSH=hold`, `docs/seed.md`) and it stays on
+the controller in `INFORM_URL`: a new adoption brings the controller's default port settings.
 
-The `state` the device itself reports in its inform once adopted (not the device API's): every real inform we have says 2 (USW-XG-16, ECS Aggregation and USP-PDU-Pro on
-10.6.106 and 10.6.109, USW Aggregation on 11.0.99; disunified's captures); unifi-emu sends 4. A device in
-the lab sending 4 stayed Connected with nothing in the controller's log, so the value is not checked; the agent
-sends 2 (1 while pending).
+The `state` the device itself reports in its inform once adopted (not the device API's): every real inform we have
+says 2 (USW-XG-16, ECS Aggregation and USP-PDU-Pro on 10.6.106 and 10.6.109, USW Aggregation on 11.0.99;
+disunified's captures); unifi-emu sends 4. A device in the lab sending 4 stayed Connected with nothing in the
+controller's log, so the value is not checked; the agent sends 2 (1 while pending).
 
 The controller accepted locally administered MACs (`02:…`) in these tests; Protect has started refusing
 non-Ubiquiti MACs, so use a Ubiquiti OUI.
@@ -283,14 +284,15 @@ enabled accounts with a real crypt hash and a login shell are accepted (the hash
 `users.` lines leaves the factory login in place.
 
 Commands are parsed for `set-adopt` / `set-inform` and answered with exit 0; their URL is taken only if it passes
-the checks under "Lifecycle" (the key is taken either way). One exception: the Catalyst backend
-refuses an adoption made with the factory login while `CISCO_APPLY=1` (exit 1, logged), since before adoption, or
-after a Forget, that login is public and whoever adopts the agent would run the switch. Adopt with applying paused,
-then turn it on. With `FAKE_CONSOLE=1`, an interactive session (an admin's `ssh`) gets the backend's console, and
-only after a login with the site's credentials; the factory login gets a one-line refusal. It is off by default:
-the controller's debug console does not use SSH (the UI's terminal is a WebRTC session the controller asks the
-device to build, `cmd build-ssh-session`), the agent does not offer that, and it does not claim the terminal
-(`fw_caps` UTERM). The simulated backend has no console.
+the checks under "Lifecycle" (the key is taken either way). One exception: the Catalyst backend refuses an adoption
+made with the factory login while `CISCO_APPLY=1` (exit 1, logged), since before adoption, or after a Forget, that
+login is public and whoever adopts the agent would run the switch. It lets one through only when the first push is
+held and the new inform URL reaches the controller in `INFORM_URL` (`docs/seed.md`); otherwise adopt with applying
+paused, then turn it on. With `FAKE_CONSOLE=1`, an interactive session (an admin's `ssh`) gets the backend's
+console, and only after a login with the site's credentials; the factory login gets a one-line refusal. It is off
+by default: the controller's debug console does not use SSH (the UI's terminal is a WebRTC session the controller
+asks the device to build, `cmd build-ssh-session`), the agent does not offer that, and it does not claim the
+terminal (`fw_caps` UTERM). The simulated backend has no console.
 
 ## Capabilities
 

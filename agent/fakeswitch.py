@@ -292,11 +292,12 @@ def take_mgmt(mgmt, state, backend):
     if key and key != state["authkey"]:
         if lifecycle.accept_authkey(state, key):
             guard = getattr(backend, "adopt_guard", None)
-            reason = guard("inform") if guard else None
+            reason = guard("inform", state["inform_url"]) if guard else None
             if reason:
                 log.info("adoption over inform refused: %s", reason)
                 return False
             state["authkey"], state["adopted"] = key, True
+            adopted(backend)
             log.info("adoption over inform: new key received")
         else:
             log.info("mgmt_cfg carries another authkey while this device is adopted: ignored (only a device on the "
@@ -331,6 +332,14 @@ def answered(status, body_len, sent_key, state, backend):
     the agent never got: it acts as that setdefault (lifecycle.RejectedKey)."""
     if REJECTED.note(status, body_len, sent_key != inform.DEFAULT_KEY):
         handle({"_type": "setdefault", "_reason": "missed Forget: HTTP 400 run on the adopted key"}, state, backend)
+
+
+def adopted(backend):
+    """Tell the backend about a new adoption: one that drives a real switch holds the controller's first config
+    until it matches the switch (seed.py)."""
+    hook = getattr(backend, "adopted", None)
+    if hook:
+        hook()
 
 
 def handle(reply, state, backend):
@@ -421,7 +430,7 @@ def main():
     state = load_state()
     if os.environ.get("FAKE_BACKEND", "sim") == "cisco":
         from cisco import CiscoBackend
-        ports = CiscoBackend(STATE_DIR)
+        ports = CiscoBackend(STATE_DIR, mac=MAC)
     else:
         ports = Ports()
     lock = threading.Lock()
@@ -438,6 +447,7 @@ def main():
             if key:
                 state["authkey"] = key
                 state["adopted"] = True
+                adopted(ports)
             save_state(state)
         log.info("adoption over SSH: inform url set, new key %s", "received" if key else "not sent")
         adopt_now.set()
@@ -462,7 +472,8 @@ def main():
             if ok:
                 log.info("config %s applied at start; reporting it now", owed)
             save_state(state)
-    sshd.start(on_adopt, STATE_DIR, auth=AUTH, shell=console(ports), adopt_guard=getattr(ports, "adopt_guard", None))
+    sshd.start(on_adopt, STATE_DIR, int(os.environ.get("FAKE_SSH_PORT", "22")), auth=AUTH, shell=console(ports),
+               adopt_guard=getattr(ports, "adopt_guard", None))
     log.info("fake %s %s at %s, adopted=%s", MODEL, MAC, INFORM_URL, state["adopted"])
     wait = 1
     while True:

@@ -171,7 +171,7 @@ class AuthkeyTest(AgentCase):
         self.state.update(authkey=inform.DEFAULT_KEY, adopted=False, cfgversion="?")
         guard = mock.Mock(**{"adopt_guard.return_value": "applying"})
         self.assertEqual(self.mgmt(guard), 10)
-        guard.adopt_guard.assert_called_with("inform")
+        guard.adopt_guard.assert_called_with("inform", self.state["inform_url"])
         self.assertEqual((self.state["authkey"], self.state["adopted"], self.state["cfgversion"]),
                          (inform.DEFAULT_KEY, False, "?"))
 
@@ -180,9 +180,22 @@ class AuthkeyTest(AgentCase):
                "CISCO_APPLY": "1"}
         with mock.patch.dict(os.environ, env), tempfile.TemporaryDirectory() as d:
             b = cisco.CiscoBackend(d)
-        self.assertIn("CISCO_APPLY", b.adopt_guard("inform"))
+        self.assertIn("CISCO_APPLY", b.adopt_guard("inform", "http://192.0.2.5:8080/inform"))
         b.apply_enabled = False
         self.assertIsNone(b.adopt_guard("inform"))
+
+    def test_catalyst_lets_a_held_inform_adoption_on_its_own_controller_through(self):
+        # With the first push held (seed.py) the controller's default port settings never reach the switch, so an
+        # adoption over inform by the controller in INFORM_URL is let through while applying; another is not.
+        env = {"CISCO_HOST": "192.0.2.10", "CISCO_USER": "u", "CISCO_PW": "p", "CISCO_PORTS": "Te1/0/1-12",
+               "CISCO_APPLY": "1", "INFORM_URL": "http://192.0.2.5:8080/inform", "FIRST_PUSH": "hold"}
+        with mock.patch.dict(os.environ, env), tempfile.TemporaryDirectory() as d:
+            b = cisco.CiscoBackend(d)
+            self.assertIsNone(b.adopt_guard("inform", "http://192.0.2.5:8080/inform"))
+            self.assertIn("INFORM_URL", b.adopt_guard("inform", "http://198.51.100.7:8080/inform"))
+            with mock.patch.dict(os.environ, {"FIRST_PUSH": "apply"}):
+                b.first = cisco.seed.FirstPush(d, False)
+                self.assertIn("FIRST_PUSH", b.adopt_guard("inform", "http://192.0.2.5:8080/inform"))
 
     def test_inform_url_from_mgmt_cfg_is_checked(self):
         self.mgmt(extra="mgmt.servers.1.url=http://unifi.example:8080/inform\n")

@@ -34,11 +34,11 @@ allow; keep it off anything public.
 
 | Path | What |
 |---|---|
-| `agent/` | The agent and its Dockerfile: `inform.py` (packet format), `sshd.py` and `devauth.py` (adoption, device SSH), `fakeswitch.py` (main loop, simulated backend), `capabilities.py` (the capability bits claimed for what a backend honours), `lifecycle.py` (cfgversion after apply, authkey gate, missed Forget, URL checks), `mactimes.py` (MAC learn times), `rates.py` (port byte rates), `oneoff.py` (locate, restart, upgrade), `cisco.py` (Catalyst backend) with its feature modules `cisco_*.py` (`docs/cisco.md`), `pin.py` (the switch's certificate and host key, pinned on first use), `redact.py` |
+| `agent/` | The agent and its Dockerfile: `inform.py` (packet format), `sshd.py` and `devauth.py` (adoption, device SSH), `fakeswitch.py` (main loop, simulated backend), `capabilities.py` (the capability bits claimed for what a backend honours), `lifecycle.py` (cfgversion after apply, authkey gate, missed Forget, URL checks), `mactimes.py` (MAC learn times), `rates.py` (port byte rates), `oneoff.py` (locate, restart, upgrade), `seed.py` and `controller_api.py` (first push after adoption, seeding the controller: `docs/seed.md`), `cisco.py` (Catalyst backend) with its feature modules `cisco_*.py` (`docs/cisco.md`), `pin.py` (the switch's certificate and host key, pinned on first use), `redact.py` |
 | `cisco/` | Bootstrapping a Catalyst over its console: `base-config.txt`, `console.py`, `setup-switch.sh` |
 | `tools/` | `decode-pcap.py` (decode captured inform traffic, secrets removed), `lab-tests.py` and `lab-shots.js` (tests against a lab controller), `sanitize-replies.py` (scrub recorded controller replies into fixtures) |
 | `tests/` | unit tests, the replay harness `replay.py` with recorded controller sequences in `fixtures/replay/` (`docs/testing.md`) |
-| `docs/` | `protocol.md`, `cisco.md`, `testing.md` |
+| `docs/` | `protocol.md`, `cisco.md`, `seed.md`, `testing.md` |
 | `NOTICE` | material taken from other projects, with their licences |
 
 ## Running the agent
@@ -69,12 +69,16 @@ settings are environment variables:
 | `FAKE_FORGET_ON_REJECT` | `1` (default): a run of empty-body HTTP 400s on the adopted key (a Forget whose setdefault never arrived) puts the agent back on the default key, pending; `0` only logs a warning (`docs/protocol.md`, "Lifecycle") |
 | `FAKE_CLIENTS` | simulated backend only: this many made-up clients on its connected ports (default 0) |
 | `FAKE_FEATURES` | simulated backend only: what it claims to the controller, a comma list of `capabilities.FEATURES` names (default: what the Catalyst backend honours) |
+| `FAKE_SSH_PORT` | the port of the agent's SSH server (default 22, where a controller's SSH adoption connects) |
+| `FIRST_PUSH` | `hold` (default): the controller's first config after an adoption is applied only once it matches the switch; `apply`: as it comes (`docs/seed.md`) |
+| `CONTROLLER_URL`, `CONTROLLER_API_KEY` or `CONTROLLER_USER` + `CONTROLLER_PASS`, `CONTROLLER_SITE`, `CONTROLLER_CA`, `CONTROLLER_INSECURE` | optional REST access to the controller, to write the switch's own port settings into its device record after an adoption (`docs/seed.md`); keep the key or password in a secrets file |
 | `FAKE_ACCEPT_UPGRADE`, `FAKE_UPGRADE_SILENCE` | `1` makes a firmware upgrade look done: silent for the given seconds (default 90), then the new version (`docs/protocol.md`) |
 
 The container needs `net.ipv4.ip_unprivileged_port_start=0` (its SSH server listens on 22 as a normal user).
 
 Changing `FAKE_MAC` makes a new device: the controller must adopt it again and starts it from default port
-settings. Adoption needs applying paused (`CISCO_APPLY=0`): the agent refuses an adoption with the factory login
-while it applies, because that login is public, and an adoption over inform, because it brings default port
-settings. Pause applying while re-adopting a switch that carries traffic, restore its port
-settings in the controller, check the log says "nothing to change", then turn applying back on.
+settings. The agent holds that first config until it matches the switch, and with `CONTROLLER_URL` set it writes
+the switch's port settings into the controller so that it does (`docs/seed.md`); without it, set the ports in the
+controller by hand and the hold ends by itself. While applying, the agent refuses an adoption with the factory
+login (it is public) or over inform unless the first push is held and the adoption keeps it on the controller in
+`INFORM_URL`.

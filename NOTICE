@@ -23,6 +23,12 @@ of a real UniFi switch's port table (lag_member, aggregate_num_ports, lacp_state
 agent/cisco_lagmirror.py. Each checked against a Network 10.6 controller, and the satisfaction rule against a
 USW-Pro-24-PoE, before use.
 
+Taken for the first push after adoption: the design of holding the first push after an adoption until it changes
+nothing, and of seeding the controller's port overrides from the switch's live state (internal/informloop/loop.go,
+holdInitialPush; internal/unifiapi/seed.go, seedOverrides and overrideFor), ported to Python in agent/seed.py: the
+override shapes for a port's VLANs (native network, tagged_vlan_mgmt, excluded networks) and the web UI's
+combination of fields for a disabled port. Checked against a Network 10.6 controller before use (docs/seed.md).
+
 unifi-emu (https://github.com/oddparts/unifi-emu)
 -------------------------------------------------
 Copyright (c) 2026 James Braid, MIT License (text below).

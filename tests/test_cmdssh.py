@@ -383,7 +383,7 @@ class CiscoCommandsTest(unittest.TestCase):
         self.assertTrue(self.cmd.reboot({"reboot_type": "soft"}))
         self.assertTrue(self.ios.reloaded)
         self.assertEqual(self.ios.lines[-3:], ["reload", "no", "\r"])
-        self.assertFalse(os.path.exists(self.backend.applied_file))
+        self.assertTrue(os.path.exists(self.backend.applied_file))   # kept: the push compares with the switch
         self.cmd.tick()
         self.assertEqual(self.backend.applied, [])          # not before the switch had time to boot
         self.cmd.reapply_at = time.time() - 1

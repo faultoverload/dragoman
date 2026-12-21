@@ -366,7 +366,7 @@ class BackendTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         env = {"CISCO_HOST": "192.0.2.10", "CISCO_USER": "u", "CISCO_PW": "p", "CISCO_PORTS": "Te1/0/1-12",
-               "CISCO_APPLY": "1", "CISCO_VERIFY_MIN": "10"}
+               "CISCO_APPLY": "1", "CISCO_VERIFY_MIN": "10", "FIRST_PUSH": "apply"}
         self.env = mock.patch.dict(os.environ, env)
         self.env.start()
         logging.disable(logging.CRITICAL)
@@ -401,7 +401,7 @@ class BackendTest(unittest.TestCase):
         cfg = lab_cfg() + "\nswitch.port.3.name=bad"
         self.assertFalse(b.apply(cfg))
         rec = self.record(b)
-        self.assertNotIn("TenGigabitEthernet1/0/3", rec)
+        self.assertEqual(rec["TenGigabitEthernet1/0/3"], [])   # the switch's lines (none): sent again
         self.assertIn("TenGigabitEthernet1/0/4", rec)
         # Next config: only the refused port is sent again.
         cmds = cisco.commands(cisco.render(cisco.parse_cfg(cfg), b.ports)[0], rec)
@@ -420,7 +420,7 @@ class BackendTest(unittest.TestCase):
         self.backend(fake).apply(lab_cfg())
         self.assertNotIn("write memory", fake.typed)
 
-    def test_reboot_drops_the_record_and_pushes_everything(self):
+    def test_reboot_compares_with_the_startup_config_and_pushes_the_difference(self):
         b = self.backend(FakeIOS())
         b.apply(lab_cfg())
         self.assertTrue(os.path.exists(b.applied_file))
@@ -430,7 +430,8 @@ class BackendTest(unittest.TestCase):
         b.rc.get = lambda path: {"Cisco-IOS-XE-device-hardware-oper:device-system-data": sysdata}
         b._read_lldp = lambda: []
         b.system()
-        self.assertFalse(os.path.exists(b.applied_file))
+        self.assertTrue(b._reapply)
+        # The switch came back with none of it (an empty running config here): every block is pushed again.
         fake = FakeIOS()
         b._connect = self.backend(fake)._connect
         b.tick()
@@ -460,7 +461,6 @@ class BackendTest(unittest.TestCase):
         b.rc.get = lambda path: {"Cisco-IOS-XE-device-hardware-oper:device-system-data": sysdata}
         b._read_lldp = lambda: []
         b.system()
-        self.assertFalse(os.path.exists(b.applied_file))
         self.assertTrue(b._reapply)
 
     def test_verify_pushes_only_the_drifted_port(self):
