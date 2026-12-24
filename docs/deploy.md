@@ -132,7 +132,7 @@ the two differ or when the code reads a variable that is not in it.
 |---|---|---|---|
 | `INFORM_URL` | `http://controller:8080/inform` | all | The controller's inform URL, `http://<controller>:8080/inform`. |
 | `STATE_DIR` | `/state` | all | Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000). |
-| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a MikroTik, `docs/routeros.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, read-only, `docs/fastiron.md`) or `snmp` (TP-Link Omada, Netgear and others, read-only, `docs/snmp.md`). |
+| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), `tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, read-only, `docs/fastiron.md`) or `snmp` (TP-Link Omada, Netgear and others, read-only, `docs/snmp.md`). |
 | `DEVICE_MAC` | required | all | The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's serial. A new MAC is a new device: the controller adopts it again. Two agents with one MAC are one device to the controller, so there is no default. |
 | `DEVICE_MODEL` | `US24PRO` | all | The UniFi model code it poses as (`docs/testing.md` has tested choices). |
 | `DEVICE_MODEL_DISPLAY` | `USW-Pro-24-PoE` | all | The model's display name. |
@@ -198,6 +198,19 @@ the two differ or when the code reads a variable that is not in it.
 | `ROUTEROS_ALLOW_REBOOT` | `0` | routeros | `1` lets the controller's Restart restart the switch (its login needs the `reboot` policy). |
 | `ROUTEROS_POE` | `0` | routeros | The switch's PoE budget in watts, which turns PoE on in the controller; `0` leaves PoE alone. Written from MikroTik's manual and never run on a switch (`docs/routeros.md`, "PoE"). |
 | `ROUTEROS_REPIN` | `0` | routeros | `1` replaces the pinned TLS certificate with what the switch presents next, once per start; unset it afterwards. |
+| `SWOS_HOST` | required | swos | The switch's management address. |
+| `SWOS_PORT` | `80` | swos | The port of its web page (HTTP only). |
+| `SWOS_USER` | required | swos | Its login, `admin` on SwOS Lite. |
+| `SWOS_PW` | required | swos | Its password. Keep it in an env file. |
+| `SWOS_SFP` | `2` | swos | How many of its ports, the last ones, are SFP+ cages. |
+| `SWOS_APPLY` | `0` | swos | `1` applies the translated config; `0` only logs what differs. |
+| `SWOS_UPLINK` | unset | swos | Port number of the uplink, required with `SWOS_APPLY=1`: its untagged VLAN and link are never changed (unset or `0`: the up port with the most learned MACs). |
+| `TPLINK_HOST` | required | tplink | The switch's management address. |
+| `TPLINK_PORT` | `80` | tplink | The port of its web page (HTTP only). |
+| `TPLINK_USER` | required | tplink | Its login, usually `admin`. |
+| `TPLINK_PW` | required | tplink | Its password. It travels in clear text; keep it in an env file. |
+| `TPLINK_UPLINK` | required | tplink | Port number of the uplink: its untagged VLAN and link are never changed. |
+| `TPLINK_APPLY` | `0` | tplink | `1` applies the translated config; `0` only logs what differs. |
 | `JUNOS_HOST` | required | junos | The switch's management address. |
 | `JUNOS_PORT` | `22` | junos | The SSH port that answers NETCONF (22, or 830). |
 | `JUNOS_USER` | required | junos | Its login (`docs/junos.md` has the class it needs). |

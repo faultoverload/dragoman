@@ -1,6 +1,7 @@
-"""How the agent reads the answers of the HTTPS services it asks: the controller's API, RESTCONF, RouterOS's REST.
+"""How the agent reads the answers of the web services it asks: the controller's API, RESTCONF, RouterOS's REST, and
+the web pages of SwOS Lite and TP-Link Easy Smart switches (plain HTTP, all they offer).
 
-They are trusted peers (a checked or pinned certificate), and still: an answer is read up to a limit, so one that never
+The HTTPS ones are trusted peers (a checked or pinned certificate), and still: an answer is read up to a limit, so one that never
 ends cannot fill the memory, and a redirect is an error, as urllib would send the login on to wherever it points.
 """
 

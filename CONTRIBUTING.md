@@ -65,7 +65,9 @@ at the top. These exist and need somebody with the hardware:
 
 - **MikroTik RouterOS 7** exists and has run on a virtual MikroTik only (`docs/routeros.md`): reports from real
   switches, trying its PoE (`ROUTEROS_POE`), and isolation and storm control, are what it needs next.
-- **Juniper EX and QFX** likewise (`docs/junos.md`): a report of what it reads from live ports comes first.
+- **MikroTik SwOS Lite** (`docs/swos.md`) and **TP-Link Easy Smart** (`docs/tplink.md`) have each run on one switch: reports from
+  other models are what they need next.
+- **Juniper EX and QFX** has run on a virtual Juniper only (`docs/junos.md`): a report of what it reads from live ports comes first.
 - **Brocade and Ruckus ICX** are shown read-only over SSH (`docs/fastiron.md`), from recorded output only: a report from a real
   switch comes first, then a way to undo a change that cuts the agent off, which writing needs.
 - **TP-Link Omada and Netgear** are shown read-only over SNMP (`docs/snmp.md`). Setting VLANs on them needs somebody with

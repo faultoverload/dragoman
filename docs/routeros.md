@@ -5,7 +5,7 @@
 > that you can reach another way (serial console, or WinBox by MAC address), and report what you see.
 
 `DEVICE_BACKEND=routeros` puts a MikroTik switch running RouterOS 7 behind the controller, through its REST API. SwOS has
-no such API and is not supported.
+no such API; a switch on SwOS Lite has a backend of its own (`docs/swos.md`).
 
 ## Setting up the switch
 

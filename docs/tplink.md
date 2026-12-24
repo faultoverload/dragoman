@@ -1,0 +1,57 @@
+# TP-Link Easy Smart backend
+
+> **A starting point.** It runs on one TL-SG108PE v2 (firmware 1.0.1 Build 20211021), adopted by a UDM Pro SE on Network
+> 11.1, where moving a port to another VLAN is proven; the rest is tested against a simulated one (`tests/test_tplink.py`).
+> Start in dry run.
+
+`DEVICE_BACKEND=tplink` puts a TP-Link Easy Smart switch behind the controller, through its web pages: it has no API, SNMP or
+command line. Other models of the series may have the same pages; when they differ, the agent says so and changes nothing.
+For Omada and JetStream switches see `docs/snmp.md`.
+
+## Running it
+
+Turn on 802.1Q VLAN on the switch first (that deletes its port-based VLANs, so the agent does not do it). Then as in
+`examples/tplink.env`, with `TPLINK_PW` in the secrets file.
+
+- **The password crosses the network in clear text** at every login, twice a minute or more: the switch offers nothing
+  else. Use one that is used nowhere else, and keep the switch on a management network.
+- The switch remembers a login by address, not by cookie. The agent logs out after every visit; still, run nothing else
+  you do not trust at its address. Using the web page yourself while the agent runs may end your login or the agent's.
+- After a refused login the agent waits ten minutes before it tries again.
+
+## What it sets
+
+| UniFi | Switch |
+|---|---|
+| native VLAN | the port's PVID, and its untagged membership in that VLAN |
+| tagged VLANs | tagged membership in the 802.1Q VLANs, which are made as `VLAN<id>` and deleted when no port is left in them |
+| port disabled | Status on the Port Setting page |
+
+At most 32 VLANs. Speed, flow control, IGMP snooping, QoS, mirroring and loop prevention stay as they are. Port names
+exist in UniFi only. Not translated: link aggregation (the agent sends nothing while a port is in one), a port without an
+untagged VLAN, PoE, forced speeds, Restart, Reset Stats. The switch has no spanning tree.
+
+It reports link, speed, duplex and packets with errors. The switch has no MAC table page, byte counters, uptime or
+LLDP, so the controller shows no clients or traffic rates for it.
+
+## Applying
+
+A change runs at once, but the switch forgets it at a restart until it is saved. So:
+
+- the uplink (`TPLINK_UPLINK`) is never disabled and its untagged VLAN never changed: a config that asks for it is refused
+  whole, with the reason in the log;
+- ports are added to VLANs first, then their PVID moves, then they leave the old VLANs;
+- the settings are read back. When they are right they are saved, otherwise the old ones are written back;
+- if a change cuts the agent off all the same, nothing was saved: turn the switch off and on.
+
+Saving stores everything the switch runs, including changes made by hand and not saved.
+If the agent itself is stopped between a change and its save, it does not know afterwards that the save is missing: the
+config matches, so nothing is sent. The switch then goes back at its next restart, and the agent applies the change again.
+
+## Proven, and not
+
+On a TL-SG108PE v2: the port table, the config of all ports read right, the first-push hold and its release, and an access
+port moved to another VLAN from the controller and back, saved each time, after which the switch's backup file was identical
+to the one before. By hand with the same requests: adding a VLAN, disabling and enabling a port.
+
+Not proven: the undo on a real switch; deleting a VLAN; other models.
