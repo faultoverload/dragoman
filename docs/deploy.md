@@ -197,6 +197,8 @@ the two differ or when the code reads a variable that is not in it.
 | `ROUTEROS_PORTS` | required | routeros | Port map, UniFi port 1 first, e.g. `ether1-24,sfp-sfpplus1-2`. |
 | `ROUTEROS_BRIDGE` | `bridge` | routeros | The bridge those ports are in. |
 | `ROUTEROS_APPLY` | `0` | routeros | `1` applies the translated config; `0` only logs what differs. |
+| `ROUTEROS_READ_ONLY` | `0` | routeros | `1` only shows the switch: nothing is ever sent that could change it, the controller is offered no switch feature, and its config is ignored (`docs/routeros.md`, "Read-only"). |
+| `ROUTEROS_READ_EVERY` | `0` | routeros | Seconds between readings of the switch, for one with a slow CPU; `0` reads it before every inform. |
 | `ROUTEROS_UPLINK` | unset | routeros | UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). |
 | `ROUTEROS_ROLLBACK` | `60` | routeros | Seconds after which the switch undoes a change the agent has not confirmed (`docs/routeros.md`, "Applying"). |
 | `ROUTEROS_ALLOW_REBOOT` | `0` | routeros | `1` lets the controller's Restart restart the switch (its login needs the `reboot` policy). |

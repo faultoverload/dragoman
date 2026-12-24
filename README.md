@@ -14,7 +14,7 @@ configures it like any of its own switches.
 | Cisco Catalyst 3850 | **Working** | real switches, production traffic | `docs/cisco.md` |
 | OpenWrt on a Realtek RTL9302D | **Working** | a real switch, in daily use | `docs/switch.md` |
 | OpenWrt on other Realtek switches (RTL838x, RTL839x, RTL930x, RTL931x) | Starting point | **a virtual machine without a switch chip only** | `docs/switch.md`, "Using it on another switch" below |
-| MikroTik, RouterOS 7 | Starting point | **a virtual switch only** | `docs/routeros.md` |
+| MikroTik, RouterOS 7 | Starting point | **read-only on a CRS326-24S+2Q+; changes on a virtual switch only** | `docs/routeros.md` |
 | MikroTik, SwOS Lite (CSS610) | Starting point | **one CSS610-8G-2S+: reading, and every setting on an unused port** | `docs/swos.md` |
 | TP-Link Easy Smart (TL-SG108PE) | Starting point | **one TL-SG108PE v2: reading, and every setting on an unused port** | `docs/tplink.md` |
 | Juniper EX and QFX (ELS) | Starting point | **a virtual switch only** | `docs/junos.md` |
@@ -81,10 +81,10 @@ nothing.
 - **Beside the controller (Catalyst): working.** Run against a Network 10.6 lab controller and a UDM Pro on Network 11.2
   with two Catalyst 3850s (a 3850-24T presented as a USW Pro 24, a 3850-12XS as a USW Pro Aggregation), including
   production traffic through the 24T.
-- **Beside the controller (MikroTik RouterOS 7): a starting point, tested on a virtual MikroTik only.** Run against a
-  RouterOS 7.25.3 CHR and a Network 10.6 lab controller; **no physical MikroTik has run it**. Link speeds, SFP ports, the
-  switch chip's hardware offload, temperature and PoE (off by default) are written but unproven, and port isolation and
-  storm control are not done. Try it on a switch you can afford to lose, in dry run first (`docs/routeros.md`).
+- **Beside the controller (MikroTik RouterOS 7): a starting point; changes are tested on a virtual MikroTik only.** Run
+  against a RouterOS 7.25.3 CHR and a Network 10.6 lab controller, and read-only on a CRS326-24S+2Q+ with Network 10.5.
+  **No change was ever made to a physical MikroTik.** The switch chip's hardware offload and PoE (off by default) are
+  written but unproven, and port isolation and storm control are not done. Try it on a switch you can afford to lose, in dry run first (`docs/routeros.md`).
 - **Beside the controller (Juniper EX and QFX): a starting point, tested on a virtual Juniper only.** It ran
   against a vQFX on Junos 19.4 with working ports, its configuration side also with a Network 10.6 lab controller; **no
   physical Juniper has run it**. That BPDU guard cuts the link is not proven, and link aggregation, PoE, isolation, storm
@@ -122,7 +122,7 @@ The code, tests and docs were written by Claude, Anthropic's model, working in C
 what to build, reviewed the work and ran the Catalyst and OpenWrt agents on real equipment. The SwOS Lite and TP-Link Easy
 Smart backends came from a contributor, who ran them on real switches (#43). Commits name their author, with Claude as
 co-author. What the docs call proven was run against a real controller, with the versions given: on a real switch for
-the Catalyst, OpenWrt, SwOS Lite and TP-Link Easy Smart, and on a virtual one for RouterOS, Juniper and SNMP. The ICX
+the Catalyst, OpenWrt, SwOS Lite and TP-Link Easy Smart, and on a virtual one for RouterOS (reading: on a real one), Juniper and SNMP. The ICX
 backend was run by a user on one real switch (#57). Each one's doc says so at the top. What could not be tested (802.1X with a real supplicant, LACP with a partner,
 optics with DOM) is marked as not proven. Treat it as you would any code from a stranger: read what it will send
 before you let it send it.

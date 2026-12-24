@@ -1,8 +1,10 @@
 # MikroTik backend
 
-> **A starting point, tested on a virtual MikroTik only.** It ran against a CHR (RouterOS 7.25.3) and a UniFi Network
-> 10.6.109 lab controller. No physical MikroTik has run it. Start in dry run, on a switch whose loss you can afford and
-> that you can reach another way (serial console, or WinBox by MAC address), and report what you see.
+> **A starting point: reading is proven on one physical switch, writing on a virtual MikroTik only.** A CRS326-24S+2Q+
+> (RouterOS 7.25.2) runs it with `ROUTEROS_READ_ONLY=1` on a UDM Beast (Network 10.5.67). Everything that changes the
+> switch ran against a CHR (RouterOS 7.25.3) and a UniFi Network 10.6.109 lab controller. Start read-only or in dry run, on
+> a switch whose loss you can afford and that you can reach another way (serial console, or WinBox by MAC address), and
+> report what you see.
 
 `DEVICE_BACKEND=routeros` puts a MikroTik switch running RouterOS 7 behind the controller, through its REST API. SwOS has
 no such API; a switch on SwOS Lite has a backend of its own (`docs/swos.md`).
@@ -46,6 +48,28 @@ what it would change and changes nothing. Set `1` once that is what you expect.
 After an adoption the controller's first config is held until it matches the switch, and with `CONTROLLER_URL` set the
 agent writes the switch's port settings into the controller so that it does (`docs/seed.md`).
 
+The port list takes a range on the last number of a name. The four lanes of a QSFP+ cage are `qsfpplus1-1-4`; one lane
+alone cannot be named, since `qsfpplus1-1` reads as a range.
+
+## Read-only
+
+`ROUTEROS_READ_ONLY=1` shows the switch in the controller and never changes it: ports, traffic, clients, spanning tree and
+its place in the topology. Every request that is not a read is refused inside the agent, the controller is offered no
+switch feature, and the config it sends is ignored, so a port setting made there has no effect. VLAN filtering may be off,
+and bonds made by hand are shown as aggregations: name their ports in `ROUTEROS_PORTS`, not the bond. PoE is not shown,
+since the controller would offer to change it: `ROUTEROS_POE` is refused.
+
+After read-only, `ROUTEROS_APPLY=1` starts as after an adoption: the controller's config is held until it matches the
+switch (`docs/seed.md`), since the one it sent meanwhile may name no VLANs. `FIRST_PUSH=apply` turns that off too.
+
+Give the login a group that cannot write, so that the switch refuses a change too:
+
+    /user/group/add name=dragoman policy=read,test,api,rest-api
+
+`ROUTEROS_READ_EVERY=30` reads the switch every 30 seconds in place of before every inform, for a small switch whose CPU
+notices. Each reading is about ten requests on one HTTPS connection. With this setting there is half a second between them,
+so that the CPU is not busy without a break.
+
 ## What it sets
 
 | UniFi | RouterOS |
@@ -86,7 +110,7 @@ UniFi's aggregation becomes a bond in LACP mode. Its ports leave the bridge and 
 spanning-tree settings UniFi keeps on the lowest port. Set up the other end too: until it speaks LACP, only one link
 of the bond carries traffic. The controller shows which links are bundled. Dissolving it puts the ports back.
 
-A bond made by hand is never changed. To manage one, put its name in `ROUTEROS_PORTS` in place of its ports.
+A bond made by hand is never changed, and shown as an aggregation only with `ROUTEROS_READ_ONLY=1`. To manage one, put its name in `ROUTEROS_PORTS` in place of its ports.
 
 ## PoE
 
@@ -125,6 +149,12 @@ back, at most every ten minutes.
 The switch's certificate is pinned on the first connection, and a different one is refused before the password is sent.
 After replacing the certificate, start the agent once with `ROUTEROS_REPIN=1`.
 
+## Neighbours
+
+The controller links switches by their LLDP chassis ID, which the agent reads from `/ip/neighbor/lldp` (RouterOS 7.23 and
+later). An older RouterOS gives only the MAC the LLDP frames come from. On UniFi switches that is one above the chassis ID
+(seen on a USW Aggregation and a US-8), so there the agent reports the MAC one below when the switch has also learned it.
+
 ## Proven, and not
 
 On a CHR with seven ports, its management address on the bridge: adoption; seeding the controller from the switch; VLAN,
@@ -138,6 +168,11 @@ dissolving it; and the undo of a refused or cutting change while making and whil
 protection switched on and off; Reset Stats; LLDP neighbours; and a port that BPDU guard closed, shown as blocked in the
 controller and enabled again.
 
-Not proven, because a CHR has none of it: anything on a physical switch, link speeds, SFP ports, hardware offload (check
-the `H` flag in `/interface/bridge/port/print` after the first apply), temperature, PoE, and how fast a small switch's
-CPU answers. IGMP snooping and loop protection were set, but no multicast traffic or loop was put through them.
+On a CRS326-24S+2Q+ with `ROUTEROS_READ_ONLY=1`, presented as a USW Pro Aggregation: adoption over inform; link speeds of
+SFP+ ports, counters, MAC table and temperature; a bond of two ports made by hand; the spanning tree's root and a blocked
+port; and its place in the topology, between the UniFi switches at both ends. With `ROUTEROS_READ_EVERY=30` a reading took
+its one 650 MHz core to 46% at most. The controller did not list the pending device under a model code it does not know
+(`CRS326`).
+
+Not proven: any change to a physical switch, hardware offload after one (check the `H` flag in
+`/interface/bridge/port/print` after the first apply), and PoE. IGMP snooping and loop protection were set, but no multicast traffic or loop was put through them.

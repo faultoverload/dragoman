@@ -1,14 +1,21 @@
 """The MikroTik backend (agent/routeros.py, docs/routeros.md). The answers have the shape a RouterOS 7.25.3 CHR gave;
 FakeSwitch keeps its state the way RouterOS does, rollback scheduler included."""
+import contextlib
+import http.server
 import os
 import re
+import ssl
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
 import tests.util  # noqa: F401  (puts agent/ on the path)
+import pin
 import portcfg
 import routeros
+from tests.test_pin import self_signed
 from tests.test_portcfg import cfg
 
 
@@ -33,9 +40,22 @@ class FakeSwitch:
             "/system/resource": {"uptime": "1d2h3m4s", "cpu-load": "7", "total-memory": "1000", "free-memory": "400"},
         }
         self.calls, self.refuse, self.n, self.scripts = [], None, 0, []
+        self.shared, self.on_shared = False, []
+        self.root = {"root-bridge": "false", "bridge-id": "0x8000.02:00:00:00:00:1E",
+                     "root-bridge-id": "0x1000.02:00:00:00:00:EE"}
+
+    def __enter__(self):
+        self.shared = True
+
+    def __exit__(self, *exc):
+        self.shared = False
 
     def __call__(self, method, path, body=None):
         self.calls.append((method, path, body))
+        self.on_shared.append(self.shared)
+        path, _, only = path.partition("?.proplist=")
+        if path not in self.menus and path == "/ip/neighbor/lldp":   # RouterOS before 7.23
+            raise routeros.Refused(f"{method} {path}: HTTP 400 no such command prefix")
         if self.refuse and re.search(self.refuse, path) and method != "GET":
             raise routeros.Refused(f"{method} {path}: HTTP 400 no")
         if path == "/execute":
@@ -44,6 +64,8 @@ class FakeSwitch:
             return {"ret": ""}
         if path == "/interface/bonding/monitor":
             return [{"active-ports": "ether2,ether3", "lacp-partner-system-id": "02:00:00:00:00:EE"}]
+        if path == "/interface/bridge/monitor":
+            return [self.root]
         if path == "/interface/ethernet/poe/monitor":
             return [{"name": "ether1", "poe-out": "auto-on", "poe-out-status": "powered-on", "poe-out-voltage": "53.1V",
                      "poe-out-current": "120mA", "poe-out-power": "6.3W"},
@@ -54,6 +76,8 @@ class FakeSwitch:
                   "edge-port": "false"}]
         if method == "POST":
             return []
+        if method == "GET" and only:
+            return [{k: v for k, v in e.items() if k in only.split(",")} for e in self.menus[path]]
         if method == "GET":
             return self.menus[path]
         if method == "PUT":
@@ -252,8 +276,40 @@ class RouterOSTest(unittest.TestCase):
         self.assertEqual([(m["mac"], m["vlan"]) for m in row["mac_table"]], [("02:00:00:00:00:aa", 20)])
         self.assertEqual([(n["chassis_id"], n["local_port_idx"], n["port_id"]) for n in self.b.lldp()],
                          [("02:00:00:00:00:CC", 1, "Port 5")])
+        self.b._read_state(self.sw)
+        self.assertEqual(len([c for c in self.sw.calls if c[1].startswith("/ip/neighbor/lldp")]), 1)   # not asked again
         self.assertEqual(self.b.system(), {"uptime": 93784, "cpu": "7", "mem_total": 1000, "mem_used": 600})
         self.assertFalse(self.b.environment()["has_temperature"])
+
+    def test_a_mapped_port_that_does_not_exist_is_named_once(self):
+        with self.assertNoLogs("dragoman.routeros", "WARNING"):
+            self.b._read_state(self.sw)
+        self.b.ports = ["ether1", "ether9", "sfp9"]
+        with self.assertLogs("dragoman.routeros", "WARNING") as logs:
+            rows = self.b._read_state(self.sw)[0]
+            self.b._read_state(self.sw)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("no interface ether9, sfp9;", logs.output[0])
+        self.assertEqual([r["up"] for r in rows], [True, False, False])
+
+    def test_lldp_neighbours_by_chassis_id(self):
+        self.sw.menus["/ip/neighbor/lldp"] = [
+            {"interface": "ether2,bridge", "mac-address": "02:00:00:00:00:DD", "lldp-chassis-id": "02:00:00:00:00:DC",
+             "lldp-port-id": "Port 1", "lldp-port-description": "Port 1"}]
+        self.b.tick()
+        self.assertEqual([(n["chassis_id"], n["local_port_idx"], n["port_id"]) for n in self.b.lldp()],
+                         [("02:00:00:00:00:DC", 2, "Port 1")])
+        self.assertNotIn("/ip/neighbor", [c[1] for c in self.sw.calls])
+
+    def test_a_refused_chassis_id_request_does_not_fail_the_reading(self):
+        def rest(method, path, body=None):
+            if path.startswith("/ip/neighbor/lldp"):
+                raise routeros.Refused("HTTP 500 no")
+            return self.sw(method, path, body)
+        self.sw.menus["/ip/neighbor"] = [{"interface": "ether1", "mac-address": "02:00:00:00:00:CC",
+                                          "discovered-by": "lldp"}]
+        self.assertEqual([n["chassis_id"] for n in self.b._read_state(rest)[2]], ["02:00:00:00:00:CC"])
+        self.assertTrue(self.b._chassis_ids)   # asked again at the next reading
 
     def test_port_recovery(self):
         self.b.port_recovery(2)
@@ -380,6 +436,271 @@ class RouterOSTest(unittest.TestCase):
         self.sw.calls.clear()
         self.assertIs(self.b.apply(cfg({1: {"poe": "shutdown"}, 2: {"poe": "shutdown"}})), True)
         self.assertFalse([c for c in self.writes() if "poe" in c[1]])
+
+
+class ReadOnlyTest(unittest.TestCase):
+    """ROUTEROS_READ_ONLY=1 against a switch with VLAN filtering off and a bond made by hand."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = mock.patch.dict(os.environ, {
+            "ROUTEROS_HOST": "192.0.2.9", "ROUTEROS_USER": "u", "ROUTEROS_PW": "p", "ROUTEROS_PORTS": "ether1-3",
+            "ROUTEROS_READ_ONLY": "1", "ROUTEROS_APPLY": "1", "ROUTEROS_ALLOW_REBOOT": "1", "ROUTEROS_READ_EVERY": "30",
+            "ROUTEROS_POE": "150"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.dir = tmp.name
+        self.b = routeros.RouterOSBackend(self.dir)
+        self.pauses = []
+        sleep = mock.patch.object(routeros.time, "sleep", self.pauses.append)
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        self.sw = self.b.rest.rest = FakeSwitch()
+        self.sw.menus["/interface/bridge"][0]["vlan-filtering"] = "false"
+        self.sw.menus["/interface/bonding"].append({".id": "*B", "name": "bond-up", "slaves": "ether2,ether3",
+                                                    "mode": "802.3ad"})
+        self.sw.menus["/interface/bridge/port"][1:] = [{".id": "*AB", "interface": "bond-up", "bridge": "bridge"}]
+
+    def changes(self):
+        return [c for c in self.sw.calls if c[0] != "GET" and not c[1].endswith("/monitor")]
+
+    def test_a_config_is_taken_and_nothing_sent(self):
+        self.b.adopted()
+        self.assertIs(self.b.apply(cfg({2: {"pvid": 20}})), True)   # not HELD: the device would stay in Provisioning
+        with mock.patch.object(routeros.polled, "CHECK_EVERY", 0):
+            self.b.tick()
+        self.assertEqual(self.changes(), [])
+
+    def test_an_adoption_while_read_only_is_held_once_applying(self):
+        self.b.first.release()   # an earlier adoption's first push went through
+        self.b.adopted()
+        with mock.patch.dict(os.environ, {"ROUTEROS_READ_ONLY": "0"}):
+            later = routeros.RouterOSBackend(self.dir)
+        later.rest = FakeSwitch()
+        self.assertIs(later.first.held, True)
+        self.assertIsNot(later.apply(cfg({2: {"pvid": 20}})), True)
+        self.assertEqual([c for c in later.rest.calls if c[0] != "GET"], [])
+
+    def test_applying_again_after_read_only_is_held(self):
+        self.b.first.release()   # in service, applying, before read-only; never adopted again
+        routeros.RouterOSBackend(self.dir)
+        with mock.patch.dict(os.environ, {"ROUTEROS_READ_ONLY": "0"}):
+            later = routeros.RouterOSBackend(self.dir)
+        later.rest = FakeSwitch()
+        self.assertIsNot(later.apply("switch.port.1.name=Port 1\n"), True)   # what a device without features is sent
+        self.assertEqual([c for c in later.rest.calls if c[0] != "GET"], [])
+
+    def test_no_command_reaches_the_switch(self):
+        self.b.poe = 150
+        self.b.tick()
+        for cmd in ({"cmd": "port-recovery", "port": 1}, {"cmd": "clear-counters", "port": 1}, {"cmd": "clear-all-counters"},
+                    {"cmd": "power-cycle", "port": 1}):
+            self.b.command(cmd)
+        self.assertIs(self.b.reboot({}), False)
+        self.assertEqual(self.changes(), [])
+
+    def test_the_guard_refuses_every_write(self):
+        for method, path in (("PUT", "/system/scheduler"), ("PATCH", "/interface/*1"), ("DELETE", "/interface/bonding/*B"),
+                             ("POST", "/execute"), ("POST", "/system/reboot"), ("POST", "/interface/reset-counters")):
+            with self.assertRaises(routeros.Refused):
+                self.b.rest(method, path, {})
+        self.assertEqual(self.sw.calls, [])
+
+    def test_no_feature_is_offered(self):
+        self.assertEqual(self.b.features, frozenset())
+        self.assertFalse(self.b.capabilities()["switch_caps"]["feature_caps"])
+
+    def test_no_poe_is_offered(self):
+        self.b.tick()
+        self.assertEqual((self.b.poe_ports(), self.b.poe_budget()), ({}, 0))
+        self.assertFalse([c for c in self.sw.calls if "poe" in c[1]])
+
+    def test_a_bond_made_by_hand_is_shown(self):
+        self.sw.menus["/interface/bridge/host"].append(
+            {"mac-address": "02:00:00:00:00:AA", "on-interface": "bond-up", "dynamic": "true", "local": "false"})
+        self.b.tick()
+        rows = self.b.table()
+        self.assertEqual([(r.get("lag_idx"), r.get("aggregate_num_ports"), r.get("aggregated_by")) for r in rows],
+                         [(None, None, None), (1, 2, None), (1, None, 2)])
+        self.assertEqual([r["mac_table_count"] for r in rows], [0, 1, 0])
+        self.assertTrue(rows[1]["is_uplink"])
+        monitored = next(c for c in self.sw.calls if c[1] == "/interface/bridge/port/monitor")
+        self.assertIn("*AB", monitored[2][".id"])   # the bond's spanning-tree state stands for its ports
+
+    def test_the_switch_is_read_at_the_interval_asked_for(self):
+        with mock.patch.object(routeros.polled.time, "time", side_effect=lambda: self.now):
+            self.now = 1000.0
+            self.b.tick()
+            n = len(self.sw.calls)
+            self.now += 29
+            self.b.tick()
+            self.assertEqual((len(self.sw.calls), self.b.table_stale), (n, True))
+            self.now += 1
+            self.b.tick()
+            self.assertGreater(len(self.sw.calls), n)
+            self.assertFalse(self.b.table_stale)
+
+    def test_a_reading_shares_a_connection_and_pauses_before_each_request(self):
+        self.b.tick()
+        self.assertEqual((set(self.sw.on_shared), self.sw.shared), ({True}, False))
+        self.assertEqual(self.pauses, [routeros.PAUSE] * len(self.sw.calls))
+
+    def test_the_spanning_trees_root(self):
+        def seen():
+            self.b._read_t = 0
+            self.b.tick()
+            return {k: v for k, v in self.b.environment().items() if k in ("root_switch", "stp_priority")}
+        self.assertEqual(seen(), {"root_switch": "02:00:00:00:00:ee", "stp_priority": 32768})
+        self.sw.root = {"root-bridge": "true", "bridge-id": "0x1000.02:00:00:00:00:1E",
+                        "root-bridge-id": "0x1000.02:00:00:00:00:1E"}
+        self.assertEqual(seen(), {"stp_priority": 4096})   # the agent's own MAC stays
+        self.sw.root = {"state": "enabled"}                # protocol-mode=none
+        self.assertEqual(seen(), {})
+
+    def test_without_an_interval_there_is_no_pause(self):
+        self.b.read_every = 0
+        self.b.tick()
+        self.assertEqual(self.pauses, [])
+
+    def test_only_ports_with_a_link_are_asked_for_their_rate(self):
+        self.sw.menus["/interface"][1]["running"] = "false"
+        self.b.tick()
+        monitored = next(c for c in self.sw.calls if c[1] == "/interface/ethernet/monitor")
+        self.assertEqual(monitored[2][".id"], "*1,*3")
+        self.assertEqual([r["up"] for r in self.b.table()], [True, False, True])
+
+
+class SwitchHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"   # keeps the connection open, as RouterOS does
+    seen, connections = [], 0
+
+    def setup(self):
+        super().setup()
+        SwitchHandler.connections += 1
+
+    def do_GET(self):
+        SwitchHandler.seen.append(self.headers.get("Authorization"))
+        if self.path == "/rest/slow":
+            time.sleep(0.5)
+        if self.path == "/rest/drop":
+            self.close_connection = True
+            return
+        body = b'{"detail": "no such command"}' if self.path == "/rest/bad" else b'{"ok": "true"}'
+        self.send_response(400 if self.path == "/rest/bad" else 200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+class Server(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        pass   # the refused client hangs up after the handshake
+
+
+class RestTest(unittest.TestCase):
+    """The client against a real HTTPS server on 127.0.0.1."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        SwitchHandler.seen, SwitchHandler.connections = [], 0
+        httpd = Server(("127.0.0.1", 0), SwitchHandler)
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.load_cert_chain(*self_signed(self.dir, "switch-a"))
+        httpd.socket = self.ctx.wrap_socket(httpd.socket, server_side=True)
+        threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.rest = routeros.Rest("127.0.0.1", httpd.server_address[1], "u", "p", pin.Pins(self.dir))
+
+    def test_requests_share_a_connection_only_inside_with(self):
+        with self.rest:
+            for _ in range(3):
+                self.assertEqual(self.rest("GET", "/x"), {"ok": "true"})
+        self.assertEqual(SwitchHandler.connections, 1)
+        self.rest("GET", "/x")
+        self.rest("GET", "/x")
+        self.assertEqual(SwitchHandler.connections, 3)   # a config is read back over a new connection
+
+    def test_an_error_answer_keeps_the_connection(self):
+        with self.rest:
+            with self.assertRaisesRegex(routeros.Refused, "HTTP 400 no such command"):
+                self.rest("GET", "/bad")
+            self.rest("GET", "/x")
+        self.assertEqual(SwitchHandler.connections, 1)
+
+    def test_a_lost_connection_is_an_oserror_and_the_next_request_connects_again(self):
+        with self.rest:
+            with self.assertRaises(OSError):
+                self.rest("GET", "/drop")
+            self.assertEqual(self.rest("GET", "/x"), {"ok": "true"})
+        self.assertEqual(SwitchHandler.connections, 2)
+
+    def test_the_timeout_can_change_between_requests(self):
+        for shared in (False, True):   # a change to the switch gets no longer than its rollback leaves (push())
+            with self.subTest(shared=shared), self.rest if shared else contextlib.nullcontext():
+                self.rest.timeout = routeros.TIMEOUT
+                self.assertEqual(self.rest("GET", "/slow"), {"ok": "true"})
+                self.rest.timeout = 0.1
+                with self.assertRaises(TimeoutError):
+                    self.rest("GET", "/slow")
+
+    def test_another_certificate_never_gets_the_password(self):
+        with self.rest:
+            self.rest("GET", "/x")
+            with self.assertRaises(OSError):
+                self.rest("GET", "/drop")
+            self.ctx.load_cert_chain(*self_signed(self.dir, "switch-b"))
+            SwitchHandler.seen = []
+            with self.assertLogs("dragoman.pin", "ERROR"):
+                for _ in range(2):
+                    with self.assertRaises(pin.PinMismatch):
+                        self.rest("GET", "/x")
+        self.assertEqual(SwitchHandler.seen, [])
+
+
+class NeighbourTest(unittest.TestCase):
+    ENTRY = {"interface": "ether1,bond-up,bridge", "mac-address": "02:00:00:00:01:00", "interface-name": "SFP_ 7",
+             "discovered-by": "lldp"}
+
+    def chassis(self, *hosts):
+        return routeros.neighbours([self.ENTRY], ["ether1"], hosts)[0]["chassis_id"]
+
+    def test_the_device_mac_is_one_below_when_the_switch_knows_it(self):
+        self.assertEqual(self.chassis({"mac-address": "02:00:00:00:00:FF", "local": "false"}), "02:00:00:00:00:FF")
+
+    def test_otherwise_it_is_what_routeros_says(self):
+        self.assertEqual(self.chassis(), "02:00:00:00:01:00")
+        self.assertEqual(self.chassis({"mac-address": "02:00:00:00:00:FF", "local": "true"}), "02:00:00:00:01:00")
+
+
+    def test_the_chassis_id_comes_first(self):
+        entry = {"interface": "ether1,bridge", "mac-address": "02:00:00:00:01:00", "lldp-port-id": "Port 7"}
+        seen = [{"mac-address": "02:00:00:00:00:FF", "local": "false"}]
+        for more, chassis, port in (({"lldp-chassis-id": "02:00:00:00:0a:01"}, "02:00:00:00:0A:01", "Port 7"),
+                                    ({"lldp-chassis-id": "core", "lldp-port-description": "SFP_ 7"},
+                                     "02:00:00:00:00:FF", "SFP_ 7")):
+            n = routeros.neighbours([{**entry, **more}], ["ether1"], seen)[0]
+            self.assertEqual((n["chassis_id"], n["port_id"]), (chassis, port))
+
+
+class ValuesTest(unittest.TestCase):
+    def test_bond_numbers(self):
+        self.assertEqual(routeros.lag_numbers([{"name": n} for n in ("b", "dragoman-lag1", "a")]),
+                         {"dragoman-lag1": 1, "a": 2, "b": 3})
+
+    def test_qsfp_lanes(self):
+        self.assertEqual(portcfg.expand_ports("sfp-sfpplus24,qsfpplus1-1-4"),
+                         ["sfp-sfpplus24", "qsfpplus1-1", "qsfpplus1-2", "qsfpplus1-3", "qsfpplus1-4"])
+
+    def test_the_switch_chips_temperature(self):
+        health = [{"name": "sfp-temperature", "value": "50"}, {"name": "switch-temperature", "value": "39"}]
+        self.assertEqual(routeros.RouterOSBackend._temperature(None, lambda *a: health), {"has_temperature": True, "general_temperature": 39})
 
 
 if __name__ == "__main__":

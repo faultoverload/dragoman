@@ -52,6 +52,9 @@ class OtherBackends(unittest.TestCase):
     def test_bad(self):
         for env, word in ((dict(ROUTEROS, ROUTEROS_PORTS="ether"), "ROUTEROS_PORTS"),
                           (dict(ROUTEROS, ROUTEROS_UPLINK="27"), "ROUTEROS_UPLINK"),
+                          (dict(ROUTEROS, ROUTEROS_READ_ONLY="1", ROUTEROS_APPLY="1"), "ROUTEROS_APPLY"),
+                          (dict(ROUTEROS, ROUTEROS_READ_ONLY="1", ROUTEROS_ALLOW_REBOOT="1"), "ROUTEROS_ALLOW_REBOOT"),
+                          (dict(ROUTEROS, ROUTEROS_READ_ONLY="1", ROUTEROS_POE="150"), "ROUTEROS_POE"),
                           (dict(JUNOS, JUNOS_UPLINK="29"), "JUNOS_UPLINK"), (dict(SNMP, SNMP_PORTS="24-1"), "SNMP_PORTS"),
                           (dict(SNMP, SNMP_PORTS="ge1"), "SNMP_PORTS"),
                           (dict(FASTIRON, FASTIRON_PORTS="ge1"), "FASTIRON_PORTS"),

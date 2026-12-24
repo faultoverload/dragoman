@@ -52,7 +52,8 @@ class PolledBackend(Backend, abc.ABC):
         self._said = None
         log.info("%s backend: %s, %d ports mapped, apply %s, first push %s", self.label, host, len(ports),
                  "ON" if apply else "off (read-only)" if self.read_only else "off (dry run)",
-                 "HELD until it matches the switch" if self.first.held else self.first.policy)
+                 "never sent" if self.read_only else "HELD until it matches the switch" if self.first.held
+                 else self.first.policy)
 
     # --- what a backend implements ---------------------------------------------------------------------------------
     @abc.abstractmethod

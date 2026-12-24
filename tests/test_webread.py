@@ -1,5 +1,6 @@
 """What the clients of the controller's API, RESTCONF and RouterOS do with an endless answer and with a redirect
 (agent/webread.py). A real server on 127.0.0.1; plain HTTP, as the limits do not depend on TLS."""
+import http.client
 import http.server
 import threading
 import unittest
@@ -53,7 +54,8 @@ class Clients(unittest.TestCase):
         api = controller_api.Controller("https://x", "default", api_key="secret")
         restconf = cisco.Restconf("x", "u", "secret", _Pins())
         rest = routeros.Rest("x", 443, "u", "secret", _Pins())
-        api.base = rest.base = base
+        api.base = base
+        rest.connect = lambda: http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=5)
         restconf.base = base + "/"
         self.clients = {"controller": lambda p: api._request("GET", "/" + p), "restconf": restconf.get,
                         "routeros": lambda p: rest("GET", "/" + p)}

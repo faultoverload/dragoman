@@ -16,6 +16,7 @@ a CA: the Catalyst's is self-signed, so its SHA-256 fingerprint is the identity.
 
 import asyncio
 import datetime
+import functools
 import hashlib
 import http.client
 import json
@@ -128,6 +129,11 @@ class Pins:
         """A urllib handler whose connections check the server certificate against the pin."""
         return _Handler(self)
 
+    def https(self, host, port, timeout):
+        """An http.client connection that checks the server certificate against the pin each time it connects, before
+        it sends a request."""
+        return _PinnedHTTPS(self, host, port, timeout=timeout, context=ssl._create_unverified_context())
+
 
 def _now():
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
@@ -184,6 +190,21 @@ class _PinnedSSH:
             self.conn.abort()
 
 
+class _PinnedHTTPS(http.client.HTTPSConnection):
+    def __init__(self, pins, *args, **kw):
+        super().__init__(*args, **kw)
+        self.pins = pins
+
+    def connect(self):
+        super().connect()
+        digest = hashlib.sha256(self.sock.getpeercert(binary_form=True)).hexdigest()
+        try:
+            self.pins.check(f"tls {self.host}:{self.port}", digest, f"certificate sha256 {digest}")
+        except PinMismatch:
+            self.close()
+            raise
+
+
 class _Handler(urllib.request.HTTPSHandler):
     def __init__(self, pins):
         # The certificate is self-signed: no CA check, the fingerprint is the identity.
@@ -191,17 +212,4 @@ class _Handler(urllib.request.HTTPSHandler):
         self.pins = pins
 
     def https_open(self, req):
-        pins = self.pins
-
-        class Conn(http.client.HTTPSConnection):
-            def connect(self):
-                super().connect()
-                der = self.sock.getpeercert(binary_form=True)
-                digest = hashlib.sha256(der).hexdigest()
-                shown = f"certificate sha256 {digest}"
-                try:
-                    pins.check(f"tls {self.host}:{self.port}", digest, shown)
-                except PinMismatch:
-                    self.sock.close()
-                    raise
-        return self.do_open(Conn, req, context=self._context)
+        return self.do_open(functools.partial(_PinnedHTTPS, self.pins), req, context=self._context)

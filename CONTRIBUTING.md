@@ -1,8 +1,9 @@
 # Contributing
 
-Bug reports, hardware reports, fixes and pull requests for any other switch are all welcome. The MikroTik RouterOS,
-Juniper, Horaco and SNMP backends have run on virtual switches only, and the Brocade and Ruckus ICX, SwOS Lite and TP-Link Easy Smart
-ones on one switch each: they are starting points for somebody with the hardware to finish.
+Bug reports, hardware reports, fixes and pull requests for any other switch are all welcome. The Juniper, Horaco and
+SNMP backends have run on virtual switches only, the MikroTik RouterOS one has only read a real one, and the Brocade and
+Ruckus ICX, SwOS Lite and TP-Link Easy Smart ones have run on one switch each: they are starting points for somebody with
+the hardware to finish.
 This page is what a change needs to be merged.
 
 ## Setting up
@@ -64,7 +65,7 @@ same, so a backend is mostly translators plus a way to read the switch's state. 
 Arista, Zyxel, Dell and so on). A backend may start on a virtual switch, or read-only, as long as its doc says so
 at the top. These exist and need somebody with the hardware:
 
-- **MikroTik RouterOS 7** exists and has run on a virtual MikroTik only (`docs/routeros.md`): reports from real
+- **MikroTik RouterOS 7** exists, and has made changes on a virtual MikroTik only (`docs/routeros.md`): reports from real
   switches, trying its PoE (`ROUTEROS_POE`), and isolation and storm control, are what it needs next.
 - **MikroTik SwOS Lite** (`docs/swos.md`) and **TP-Link Easy Smart** (`docs/tplink.md`) have each run on one switch: reports from
   other models are what they need next.
