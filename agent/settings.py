@@ -112,6 +112,10 @@ def port_list(v):
     portcfg.expand_ports(v)
 
 
+def port_numbers(v):
+    portcfg.port_numbers(v)
+
+
 def index_list(v):
     if v != "auto" and not re.fullmatch(r"[0-9]{1,10}(-[0-9]{1,10})?(,[0-9]{1,10}(-[0-9]{1,10})?)*", v):
         raise ValueError("must be auto, or interface numbers like 1-24,49-52")
@@ -306,6 +310,9 @@ SPEC = [
     Setting("SWOS_UPLINK", None, "swos", integer(0),
             "Port number of the uplink, required with `SWOS_APPLY=1`: its untagged VLAN and link are never changed "
             "(unset or `0`: the up port with the most learned MACs).", empty_ok=True),
+    Setting("SWOS_PROTECT", None, "swos", port_numbers,
+            "Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole "
+            "(`docs/swos.md`, \"Where the agent may run\").", empty_ok=True),
     # TP-Link Easy Smart backend
     Setting("TPLINK_HOST", None, "tplink", host, "The switch's management address.", required=True),
     Setting("TPLINK_PORT", "80", "tplink", integer(1, 65535), "The port of its web page (HTTP only)."),
@@ -314,6 +321,9 @@ SPEC = [
             "Its password. It travels in clear text; keep it in an env file.", secret=True, required=True),
     Setting("TPLINK_UPLINK", None, "tplink", integer(1, 48),
             "Port number of the uplink: its untagged VLAN and link are never changed.", required=True),
+    Setting("TPLINK_PROTECT", None, "tplink", port_numbers,
+            "Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole "
+            "(`docs/tplink.md`, \"Where the agent may run\").", empty_ok=True),
     Setting("TPLINK_APPLY", "0", "tplink", flag, "`1` applies the translated config; `0` only logs what differs."),
     # Juniper backend
     Setting("JUNOS_HOST", None, "junos", host, "The switch's management address.", required=True),

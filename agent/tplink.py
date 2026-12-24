@@ -4,7 +4,8 @@
   write    qvlanSet.cgi (802.1Q VLANs), vlanPvidSet.cgi (the untagged VLAN of a port), port_setting.cgi (disabled)
   safety   a change runs at once but survives a restart only when it is saved. It is saved once it reads back right, so
            a change that cuts the agent off is undone by turning the switch off and on. The uplink's untagged VLAN and
-           link are never changed, and VLANs are widened before the ports move and narrowed after
+           link and the ports in TPLINK_PROTECT are never changed, and VLANs are widened before the ports move and
+           narrowed after
 
 HTTP only, and the login sends the password in clear text. The switch remembers a login by address, not by cookie: the
 agent logs out after every visit, so nothing else at its address is let in.
@@ -152,13 +153,14 @@ def target(want):
     return out
 
 
-def refusals(want, live, raw, uplink):
+def refusals(want, live, raw, uplink, protect=frozenset()):
     """Why `want` must not be sent, in words; empty when it may be."""
     out, w, have = [], want.ports[uplink], live.ports[uplink]
     if not w.enabled:
         out.append(f"port {uplink} is the uplink and would be disabled")
     if w.native != have.native:
         out.append(f"port {uplink} is the uplink and its untagged VLAN would change from {have.native} to {w.native}")
+    out += portcfg.protected(want, live, protect, "TPLINK_PROTECT")
     lag = [i + 1 for i, group in enumerate(raw.lags) if group]
     if lag:
         out.append(f"ports {lag} are in a link aggregation: take them out on the switch first")
@@ -243,6 +245,7 @@ class TplinkBackend(PolledBackend):
     def __init__(self, state_dir, mac=None):
         super().__init__(state_dir, mac, os.environ["TPLINK_HOST"], [], int(os.environ["TPLINK_UPLINK"]),
                          os.environ.get("TPLINK_APPLY", "0") == "1", False, "")
+        self.protect = portcfg.port_numbers(os.environ.get("TPLINK_PROTECT", ""))
         self.limits["max_vlan_count"] = 32
         self.web = Web(self.host, int(os.environ.get("TPLINK_PORT", "80")), os.environ["TPLINK_USER"], os.environ["TPLINK_PW"])
         self._raw, self._unsaved = None, False
@@ -259,6 +262,8 @@ class TplinkBackend(PolledBackend):
         """The switch says how many ports it has."""
         if self.uplink > count:
             raise ValueError(f"TPLINK_UPLINK={self.uplink}: the switch has {count} ports")
+        if any(p > count for p in self.protect):
+            raise ValueError(f"TPLINK_PROTECT names port {max(self.protect)}: the switch has {count} ports")
         self.ports = [f"port{i}" for i in range(1, count + 1)]
 
     def _read_raw(self, get):
@@ -300,9 +305,12 @@ class TplinkBackend(PolledBackend):
             if tip and tip[1] and "success" not in tip[1].lower():
                 raise ValueError(f"{page}: {tip[1]}")
 
+    def refused(self, want, live):
+        return refusals(want, live, self._raw, self.uplink, self.protect)
+
     def push(self, want, live):
         raw = self._raw
-        no = refusals(want, live, raw, self.uplink)
+        no = self.refused(want, live)
         if no:
             log.info("translator: NOT SENT to %s: %s", self.host, "; ".join(no))
             return False

@@ -48,6 +48,7 @@ controller, repairs drift and handles a switch that stops answering. The backend
 | `push(want, live)` | `True` once the switch runs `want`, read back over a new connection; it must undo a change that cuts the agent off |
 
 `unsettled()` says that the switch may still undo an earlier change by itself: nothing is compared or reported until then.
+`refused(want, live)` gives the reasons why `push()` would not send a config, which a dry run then logs.
 Read port names through `portcfg.clean_name()`, or one with a sign the controller's name loses never matches.
 
 A backend that cannot change its switch sets `read_only`: every config is then only compared and logged. `fit(want,

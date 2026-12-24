@@ -18,6 +18,24 @@ Turn on 802.1Q VLAN on the switch first (that deletes its port-based VLANs, so t
   you do not trust at its address. Using the web page yourself while the agent runs may end your login or the agent's.
 - After a refused login the agent waits ten minutes before it tries again.
 
+## Where the agent may run
+
+> **After a lockout, only turning the switch off and on brings it back.** By itself the agent protects **only the uplink's
+> untagged VLAN and link**. Every other port, and every tagged VLAN, is the controller's to change.
+
+So the machine that runs the agent, and everything between it and the switch, must reach the switch through the uplink's
+**untagged** VLAN:
+
+- **not on another port of this switch.** One change to that port in the controller cuts the agent off;
+- **not behind a tagged VLAN**, on the uplink or any other port. Taking that VLAN off the port does the same.
+
+The same goes for the UniFi controller, and for anything else you cannot afford to lose. If one of them has to be on another
+port, name that port in `TPLINK_PROTECT`, e.g. `TPLINK_PROTECT=3,5-7`. A config that would change anything on it
+(VLANs, off or on) is then refused whole, with the reason in the log, until the controller asks for
+what the port already has. The uplink can be in the list too, which also keeps its tagged VLANs. This stops the agent's own
+changes only, not ones made on the switch itself or on the switches before it. A dry run logs what
+would be refused, and why.
+
 ## What it sets
 
 | UniFi | Switch |
@@ -39,6 +57,7 @@ A change runs at once, but the switch forgets it at a restart until it is saved.
 
 - the uplink (`TPLINK_UPLINK`) is never disabled and its untagged VLAN never changed: a config that asks for it is refused
   whole, with the reason in the log;
+- a port in `TPLINK_PROTECT` is never changed at all, in the same way;
 - ports are added to VLANs first, then their PVID moves, then they leave the old VLANs;
 - the settings are read back. When they are right they are saved, otherwise the old ones are written back;
 - if a change cuts the agent off all the same, nothing was saved: turn the switch off and on.
@@ -52,7 +71,8 @@ config matches, so nothing is sent. The switch then goes back at its next restar
 On a TL-SG108PE v2, from the controller and on a port with nothing plugged in: another VLAN, one the switch did not have yet
 (added, and deleted when the port left it), and the port disabled and enabled, saved each time. Also the port table, the
 config of all ports read right, and the first-push hold and its release. The undo ran there too, with one write that
-failed and with one dropped without an error (both forced in the agent): both times the switch's backup file was identical to the one before.
+failed and with one dropped without an error (both forced in the agent): both times the switch's backup file was identical to
+the one before.
 
 Not proven: traffic through a port after its change; an undo when the agent has really lost the switch, and turning the
 switch off and on for it; other models.

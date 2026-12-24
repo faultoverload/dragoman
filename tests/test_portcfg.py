@@ -211,5 +211,14 @@ class PolledTest(unittest.TestCase):
         self.assertTrue(b.offline())
 
 
+
+class PortNumbers(unittest.TestCase):
+    def test_lists_and_ranges(self):
+        self.assertEqual(portcfg.port_numbers(""), frozenset())
+        self.assertEqual(portcfg.port_numbers("3,5-7,5"), {3, 5, 6, 7})
+        for bad in ("0", "7-5", "a", "1,", "1 ,2", "1-", "-2", "100"):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                portcfg.port_numbers(bad)
+
 if __name__ == "__main__":
     unittest.main()

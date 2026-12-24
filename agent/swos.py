@@ -4,8 +4,8 @@
   write    vlan.b (VLAN membership), fwd.b (VLAN mode, receive and default VLAN), link.b (port name, enabled) and
            rstp.b (spanning tree per port)
   safety   SwOS has no transaction and nothing that undoes a change by itself. So the uplink's untagged VLAN and link
-           are never changed, VLANs are widened before the ports move and narrowed after, and what was written is
-           read back: when it differs, the agent writes the old settings back
+           and the ports in SWOS_PROTECT are never changed, VLANs are widened before the ports move and narrowed after,
+           and what was written is read back: when it differs, the agent writes the old settings back
 
 Plain HTTP with digest authentication, which is all SwOS offers: the password does not cross the network, but nothing
 is encrypted.
@@ -171,7 +171,7 @@ def config(raw, sfp):
     return portcfg.Config(out)
 
 
-def refusals(want, live, raw, uplink):
+def refusals(want, live, raw, uplink, protect=frozenset()):
     """Why `want` must not be sent, in words; empty when it may be. Nothing on SwOS undoes a change that cuts the agent
     off, so what the agent's own traffic needs is not the controller's to change."""
     out = []
@@ -185,6 +185,7 @@ def refusals(want, live, raw, uplink):
             out.append(f"port {uplink} is the uplink and its untagged VLAN would change from {have.native} to {w.native}")
         if w.stp != have.stp:
             out.append(f"port {uplink} is the uplink and its spanning tree would be turned {'on' if w.stp else 'off'}")
+    out += portcfg.protected(want, live, protect, "SWOS_PROTECT")
     lag = [i + 1 for i, group in enumerate(raw.lacp["i03"]) if group]
     if lag:
         out.append(f"ports {lag} are in a link aggregation: take them out on the switch first")
@@ -209,18 +210,23 @@ def merged(*tables):
 def target(want, raw, sfp):
     """(VLAN membership, fwd.b, link.b, rstp.b) that make the switch run `want`. Everything on a page that is not a
     setting of the agent's (isolation, mirroring, rate limits, speeds) goes back as it was read."""
-    members = {}
+    members, now = {}, config(raw, sfp).ports
     receive, default = [], []
     for idx, p in sorted(want.ports.items()):
         for v in p.tagged | ({p.native} if p.native else set()):
             members[v] = members.get(v, 0) | 1 << idx - 1
+        have = now[idx]
+        if (p.native, p.tagged) == (have.native, have.tagged) and not have.odd:
+            # The same VLANs can be written in more than one way: a port that keeps its VLANs keeps its values.
+            receive.append(raw.fwd["i17"][idx - 1])
+            default.append(raw.fwd["i18"][idx - 1])
+            continue
         receive.append(ONLY_TAGGED if p.native is None else ANY if p.tagged else ONLY_UNTAGGED)
         default.append(p.native or 1)
     # "Any" on a port without tagged VLANs is the same in strict mode: not worth a write.
     receive = [ANY if r == ONLY_UNTAGGED and have == ANY else r for r, have in zip(receive, raw.fwd["i17"])]
     fwd = {**raw.fwd, "i15": [STRICT] * raw.count, "i17": receive, "i18": default, "i19": 0}
     # A name on the switch can hold characters a UniFi name loses on the way: it stays unless the two really differ.
-    now = config(raw, sfp).ports
     names = [raw.link["i0a"][idx - 1] if p.name == now[idx].name else
              (p.name or default_name(idx - 1, raw.count, sfp)).encode("ascii").hex() for idx, p in sorted(want.ports.items())]
     link = {**{k: raw.link[k] for k in LINK_FIELDS}, "i0a": names,
@@ -291,6 +297,7 @@ class SwosBackend(PolledBackend):
     def __init__(self, state_dir, mac=None):
         super().__init__(state_dir, mac, os.environ["SWOS_HOST"], [], int(os.environ.get("SWOS_UPLINK", "0") or 0),
                          os.environ.get("SWOS_APPLY", "0") == "1", False, "")
+        self.protect = portcfg.port_numbers(os.environ.get("SWOS_PROTECT", ""))
         self.sfp = int(os.environ.get("SWOS_SFP", "2"))
         self.api = Api(self.host, int(os.environ.get("SWOS_PORT", "80")), os.environ["SWOS_USER"], os.environ["SWOS_PW"])
         self._raw = None
@@ -313,6 +320,8 @@ class SwosBackend(PolledBackend):
         """The switch says how many ports it has."""
         if self.uplink and self.uplink > count:
             raise ValueError(f"SWOS_UPLINK={self.uplink}: the switch has {count} ports")
+        if any(p > count for p in self.protect):
+            raise ValueError(f"SWOS_PROTECT names port {max(self.protect)}: the switch has {count} ports")
         self.ports = [f"port{i}" for i in range(1, count + 1)]
 
     def read_config(self):
@@ -351,9 +360,12 @@ class SwosBackend(PolledBackend):
         return want._replace(ports={i: port(i, p) for i, p in want.ports.items()}, priority=None)
 
     # --- write --------------------------------------------------------------------------------------------------
+    def refused(self, want, live):
+        return refusals(want, live, self._raw, self.uplink, self.protect)
+
     def push(self, want, live):
         raw = self._raw
-        no = refusals(want, live, raw, self.uplink)
+        no = self.refused(want, live)
         if no:
             log.info("translator: NOT SENT to %s: %s", self.host, "; ".join(no))
             return False

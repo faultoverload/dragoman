@@ -209,11 +209,13 @@ the two differ or when the code reads a variable that is not in it.
 | `SWOS_SFP` | `2` | swos | How many of its ports, the last ones, are SFP+ cages. |
 | `SWOS_APPLY` | `0` | swos | `1` applies the translated config; `0` only logs what differs. |
 | `SWOS_UPLINK` | unset | swos | Port number of the uplink, required with `SWOS_APPLY=1`: its untagged VLAN and link are never changed (unset or `0`: the up port with the most learned MACs). |
+| `SWOS_PROTECT` | unset | swos | Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole (`docs/swos.md`, "Where the agent may run"). |
 | `TPLINK_HOST` | required | tplink | The switch's management address. |
 | `TPLINK_PORT` | `80` | tplink | The port of its web page (HTTP only). |
 | `TPLINK_USER` | required | tplink | Its login, usually `admin`. |
 | `TPLINK_PW` | required | tplink | Its password. It travels in clear text; keep it in an env file. |
 | `TPLINK_UPLINK` | required | tplink | Port number of the uplink: its untagged VLAN and link are never changed. |
+| `TPLINK_PROTECT` | unset | tplink | Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole (`docs/tplink.md`, "Where the agent may run"). |
 | `TPLINK_APPLY` | `0` | tplink | `1` applies the translated config; `0` only logs what differs. |
 | `JUNOS_HOST` | required | junos | The switch's management address. |
 | `JUNOS_PORT` | `22` | junos | The SSH port that answers NETCONF (22, or 830). |

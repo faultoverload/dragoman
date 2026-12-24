@@ -112,14 +112,15 @@ def same():
 
 
 class TplinkTest(unittest.TestCase):
-    def start(self, apply="1", first="apply", **kw):
+    def start(self, apply="1", first="apply", protect="", **kw):
         self.switch = Switch(**kw)
         self.addCleanup(self.switch.server_close)
         self.addCleanup(self.switch.shutdown)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         env = {"TPLINK_HOST": "127.0.0.1", "TPLINK_PORT": str(self.switch.server_address[1]), "TPLINK_USER": "admin",
-               "TPLINK_PW": "secret&1", "TPLINK_UPLINK": "8", "TPLINK_APPLY": apply, "FIRST_PUSH": first}
+               "TPLINK_PW": "secret&1", "TPLINK_UPLINK": "8", "TPLINK_PROTECT": protect,
+               "TPLINK_APPLY": apply, "FIRST_PUSH": first}
         for p in (mock.patch.dict(os.environ, env), mock.patch.object(tplink, "CONFIRM", 0.3),
                   mock.patch.object(tplink.time, "sleep", lambda s: None)):
             p.start()
@@ -224,6 +225,28 @@ class TplinkTest(unittest.TestCase):
                 self.assertIs(self.apply({**same(), 8: port}), False)
                 self.assertEqual(self.switch.changes, [])
 
+    def test_a_protected_port_is_never_changed(self):
+        for change in ({3: access(3)}, {3: {**access(1), "status": "disabled"}}, {8: {}}):
+            with self.subTest(change):
+                self.start(protect="3,8")
+                with self.assertLogs("dragoman.tplink", "INFO") as logs:
+                    self.assertIs(self.apply({**same(), 2: access(3), **change}), False)
+                self.assertIn("is in TPLINK_PROTECT and would change", "\n".join(logs.output))
+                self.assertEqual(self.switch.changes, [])   # port 2 neither
+        self.start(protect="3,8")
+        self.assertIs(self.apply({**same(), 2: access(3)}), True)   # the other ports still change
+        self.assertEqual(self.b.read_config().ports[2].native, 140)
+        self.start(protect="49")
+        self.assertIsNone(self.apply({**same(), 2: access(3)}))
+        self.assertEqual(self.switch.changes, [])
+
+    def test_a_dry_run_says_what_would_be_refused(self):
+        self.start(apply="0", protect="3")
+        with self.assertLogs("dragoman", "INFO") as logs:
+            self.assertIs(self.apply({**same(), 3: access(3)}), True)
+        self.assertIn("would be REFUSED: port 3 is in TPLINK_PROTECT", "\n".join(logs.output))
+        self.assertEqual(self.switch.changes, [])
+
     def test_a_port_without_an_untagged_vlan_is_refused(self):
         self.start()
         self.assertIs(self.apply({**same(), 2: {"@1": "exclude"}}), False)
@@ -259,6 +282,8 @@ class TplinkTest(unittest.TestCase):
                "TPLINK_USER": "admin", "TPLINK_PW": "x", "STATE_DIR": tempfile.gettempdir()}
         self.assertIn("TPLINK_UPLINK", settings.validate(env)[0][0])
         self.assertEqual(settings.validate({**env, "TPLINK_UPLINK": "8"})[0], [])
+        self.assertEqual(settings.validate({**env, "TPLINK_UPLINK": "8", "TPLINK_PROTECT": "3,5-7"})[0], [])
+        self.assertIn("TPLINK_PROTECT", settings.validate({**env, "TPLINK_UPLINK": "8", "TPLINK_PROTECT": "7-3"})[0][0])
 
 
 if __name__ == "__main__":
