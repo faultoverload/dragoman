@@ -15,8 +15,8 @@ configures it like any of its own switches.
 | OpenWrt on a Realtek RTL9302D | **Working** | a real switch, in daily use | `docs/switch.md` |
 | OpenWrt on other Realtek switches (RTL838x, RTL839x, RTL930x, RTL931x) | Starting point | **a virtual machine without a switch chip only** | `docs/switch.md`, "Using it on another switch" below |
 | MikroTik, RouterOS 7 | Starting point | **a virtual switch only** | `docs/routeros.md` |
-| MikroTik, SwOS Lite (CSS610) | Starting point | **one CSS610-8G-2S+: reading, and VLAN changes on a port** | `docs/swos.md` |
-| TP-Link Easy Smart (TL-SG108PE) | Starting point | **one TL-SG108PE v2: reading, and VLAN changes on a port** | `docs/tplink.md` |
+| MikroTik, SwOS Lite (CSS610) | Starting point | **one CSS610-8G-2S+: reading, and every setting on an unused port** | `docs/swos.md` |
+| TP-Link Easy Smart (TL-SG108PE) | Starting point | **one TL-SG108PE v2: reading, and every setting on an unused port** | `docs/tplink.md` |
 | Juniper EX and QFX (ELS) | Starting point | **a virtual switch only, and only in part** | `docs/junos.md` |
 | Brocade and Ruckus ICX (FastIron) | Starting point, read-only | **recorded output of real switches; no switch** | `docs/fastiron.md` |
 | TP-Link Omada, Netgear, others with SNMP | Starting point, read-only | **other vendors' virtual switches; no TP-Link or Netgear** | `docs/snmp.md` |
@@ -86,11 +86,10 @@ nothing.
 - **Beside the controller (Juniper EX and QFX): a starting point, tested on a virtual Juniper only.** Its configuration
   side ran against a vQFX on Junos 19.4 and a Network 10.6 lab controller; that vQFX had no working ports, so **reading
   live ports, clients and neighbours is unproven**, and no physical Juniper has run it (`docs/junos.md`).
-- **Beside the controller (MikroTik SwOS Lite): a starting point, on one CSS610-8G-2S+.** Behind a UDM Pro SE it moved a port to
-  another VLAN and back. The undo, port names, disabling a port and spanning tree are tested against a simulated switch only
-  (`docs/swos.md`).
-- **Beside the controller (TP-Link Easy Smart): a starting point, on one TL-SG108PE v2.** Behind a UDM Pro SE it moved a port to
-  another VLAN and back. The undo, deleting a VLAN and disabling a port from the controller are tested against a simulated switch only (`docs/tplink.md`).
+- **Beside the controller (MikroTik SwOS Lite): a starting point, on one CSS610-8G-2S+.** Behind a UDM Pro SE everything it
+  sets, and the undo, ran on an unused port (`docs/swos.md`).
+- **Beside the controller (TP-Link Easy Smart): a starting point, on one TL-SG108PE v2.** Behind a UDM Pro SE everything
+  it sets, and the undo, ran on an unused port (`docs/tplink.md`).
 - **Beside the controller (Brocade and Ruckus ICX): read-only, a starting point.** It shows the switch in the controller
   and never changes it. It was written from recorded output of real switches, on FastIron 08.0.30 to 08.0.90; **no ICX has
   run it** (`docs/fastiron.md`).

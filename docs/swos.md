@@ -1,7 +1,7 @@
 # MikroTik SwOS Lite backend
 
 > **A starting point.** It runs on one CSS610-8G-2S+ with SwOS Lite 2.21, adopted by a UDM Pro SE on Network 11.1, where
-> VLAN changes are proven; the rest is tested against a simulated one (`tests/test_swos.py`). Start in dry run.
+> everything it sets and the undo are proven on an unused port ("Proven, and not"). Start in dry run.
 
 `DEVICE_BACKEND=swos` puts a MikroTik on SwOS Lite behind the controller, over the API its own web page uses. Full SwOS
 (CSS3xx, CRS3xx) names its settings differently: the agent says so and changes nothing. For RouterOS see `docs/routeros.md`.
@@ -52,8 +52,9 @@ If the agent stops in the middle of this, the switch keeps what was written so f
 
 ## Proven, and not
 
-On a CSS610-8G-2S+ with SwOS Lite 2.21: the port table, the config of all ports read right, the first-push hold and its
-release, and an access port moved to another VLAN from the controller and back, after which the switch's backup file was
-identical to the one before. By hand with the same requests: the VLAN settings of all ports at once.
+On a CSS610-8G-2S+ with SwOS Lite 2.21, from the controller and on a port with nothing plugged in: another VLAN, a port name,
+spanning tree off and on, the port disabled and enabled, and a trunk without an untagged VLAN. Also the port table, the
+config of all ports read right, and the first-push hold and its release. The undo ran there too, with one write that
+failed and with one dropped without an error (both forced in the agent): both times the switch's backup file was identical to the one before.
 
-Not proven: the undo on a real switch; writing names, disabled ports and RSTP; a trunk without an untagged VLAN; other models.
+Not proven: traffic through a port after its change; an undo when the agent has really lost the switch; other models.
