@@ -24,6 +24,7 @@ import abc
 import logging
 
 import capabilities
+from device_model import MODEL, MODEL_DISPLAY, SYSID
 
 log = logging.getLogger("dragoman")
 
@@ -158,6 +159,20 @@ class Backend(abc.ABC):
         """Top-level inform fields read from the switch (general_temperature, has_fan, overheating, ...); a None
         value drops the agent's made-up field. {} keeps them."""
         return {}
+
+    def model(self):
+        """(model, model_display, sysid) the device poses as in its inform.
+
+        The controller draws the faceplate from the model and offers the device only the features that
+        model has, so the model is a property of the switch, not of the operator's settings. A backend
+        whose switch has its own model returns it here; the default is the agent's own setting
+        (DEVICE_MODEL, DEVICE_MODEL_DISPLAY, DEVICE_SYSID), which is what the simulated switch and the
+        backends that do not care use.
+
+        The sysid is the catalog's `systemIdHexadecimal` for the model, as a number, or None to leave it
+        out.
+        """
+        return MODEL, MODEL_DISPLAY, SYSID
 
     # --- write side ---------------------------------------------------------------------------------------------
     @abc.abstractmethod

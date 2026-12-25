@@ -1,0 +1,292 @@
+$ show running-config
+Building configuration...
+
+Current configuration : 7267 bytes
+!
+! NVRAM config last updated at 12:48:05 EST Mon Dec 21 2026 by hermes
+!
+version 12.2
+no service pad
+service timestamps debug datetime msec localtime show-timezone
+service timestamps log datetime msec localtime show-timezone
+no service password-encryption
+no service dhcp
+!
+hostname SW3750
+!
+boot-start-marker
+boot-end-marker
+!
+logging buffered 64000 informational
+enable password <REDACTED>
+!
+username admin password <REDACTED>
+username hermes privilege 15 secret <REDACTED>
+!
+!
+no aaa new-model
+clock timezone EST -5
+clock summer-time EDT recurring
+switch 1 provision ws-c3750g-24t
+system mtu routing 1500
+ip routing
+ip domain-name example.home
+ip dhcp excluded-address 10.0.2.1 10.0.2.10
+ip dhcp excluded-address 10.0.3.1 10.0.3.10
+ip dhcp excluded-address 10.0.4.1 10.0.4.10
+ip dhcp excluded-address 10.0.2.50 10.0.2.75
+!
+ip dhcp pool vlan20
+   network 10.0.2.0 255.255.255.128
+   default-router 10.0.2.2 
+   dns-server 10.0.1.19 
+   domain-name example.home
+!
+ip dhcp pool vlan30
+   network 10.0.3.0 255.255.255.128
+   default-router 10.0.3.2 
+   dns-server 10.0.1.21 10.0.1.19 
+   domain-name example.home
+!
+ip dhcp pool vlan40
+   network 10.0.4.0 255.255.255.0
+   dns-server <PUBLIC-IP> 
+   default-router 10.0.4.2 
+!
+ip dhcp pool STATIC
+   host 10.0.3.5 255.255.255.128
+   client-identifier 01a4.77.025ab0.7c
+!
+ip dhcp pool OTHER
+   host 10.0.2.10 255.255.255.128
+   client-identifier 01bc.5f.e9840a.33
+!
+ip dhcp pool SBC
+   host 10.0.1.6 255.255.255.224
+   client-identifier 0102.42.25e4aa.42
+!
+ip dhcp pool SBCHA
+   host 10.0.1.25 255.255.255.224
+   client-identifier 0102.42.7da6e1.be
+!
+ip dhcp pool Nas2
+   host 10.0.2.30 255.255.255.128
+   client-identifier 0100.15.e75988.42
+!
+ip dhcp pool Streamer-01
+   host 10.0.2.40 255.255.255.224
+   client-identifier f828.19.ebfe7f
+!
+ip dhcp pool Pi4
+!
+!
+ip multicast-routing distributed
+ip device tracking probe use-svi
+!
+!
+crypto pki trustpoint TP-self-signed-4209206784
+ enrollment selfsigned
+ subject-name cn=IOS-Self-Signed-Certificate-4209206784
+ revocation-check none
+ rsakeypair TP-self-signed-4209206784
+!
+!
+crypto pki certificate chain TP-self-signed-4209206784
+ certificate self-signed 01
+  30820248 308201B1 A0030201 02020101 300D0609 2A864886 F70D0101 04050030 
+  31312F30 2D060355 04031326 494F532D 53656C66 2D536967 6E65642D 43657274 
+  69666963 6174652D 34323039 32303637 3834301E 170D3933 30333031 30303032 
+  30305A17 0D323030 31303130 30303030 305A3031 312F302D 06035504 03132649 
+  4F532D53 656C662D 5369676E 65642D43 65727469 66696361 74652D34 32303932 
+  30363738 3430819F 300D0609 2A864886 F70D0101 01050003 818D0030 81890281 
+  8100BCFF 24B753EE EAA0DA9B 559CF36A A4953EDA 88F13CD5 6A777BC8 4F5F03E2 
+  0E7A15C3 8E61F018 15D262B9 03EB750A DC04C3ED CE1CA838 0BC95F61 A914076F 
+  3B199739 A1825EF4 138941CA 09243730 9F6077D9 7588ABE1 6531479E C4B00FFF 
+  4B3CB136 AB04AB38 2A98B2A3 5DB252D7 09374F6E B59D7CC0 E2B917DA 1173BEBC 
+  C74F0203 010001A3 70306E30 0F060355 1D130101 FF040530 030101FF 301B0603 
+  551D1104 14301282 10435333 3735302E 67617465 732E676F 76301F06 03551D23 
+  04183016 801445E1 A7008400 97DCB4C6 62C81809 56998AF8 4C91301D 0603551D 
+  0E041604 1445E1A7 00840097 DCB4C662 C8180956 998AF84C 91300D06 092A8648 
+  86F70D01 01040500 03818100 252910A5 A5E43903 171BC23C F7FF9DCA F5939107 
+  CFBD1489 4CD95CE4 CE330D9E 61461985 84A671CB EDE0DBB1 D8215B06 453CC347 
+  412AC4B3 D2A476F9 28EFDE1A 01BE0E82 341377E9 901A2FEC F9DE0555 A752BA6A 
+  EA7E180D 862476F9 48A52502 D5CCE075 F4E6B173 EC769F7B BDEAFA13 FE9CDF54 
+  BC4E8244 D485A285 0D69F8AC
+  quit
+!
+!
+!
+spanning-tree mode pvst
+spanning-tree extend system-id
+!
+vlan internal allocation policy ascending
+!
+!
+!
+interface GigabitEthernet1/0/1
+ description backup-host1
+ switchport access vlan 10
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/2
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/3
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/4
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/5
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/6
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/7
+ description Smart TV
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/8
+ switchport access vlan 10
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/9
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/10
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/11
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/12
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/13
+ switchport access vlan 10
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/14
+ description server-1
+ switchport access vlan 10
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/15
+ description small switch: desktop-1, desktop-2, 2 laptops
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/16
+ switchport access vlan 10
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/17
+ switchport access vlan 10
+ switchport trunk encapsulation dot1q
+ switchport trunk native vlan 20
+ switchport trunk allowed vlan 20,30
+ switchport mode trunk
+!
+interface GigabitEthernet1/0/18
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/19
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/20
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/21
+ switchport access vlan 20
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/22
+ switchport access vlan 10
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/23
+ description trunk to SG300 gi7
+ switchport trunk encapsulation dot1q
+ switchport trunk native vlan 10
+ switchport mode trunk
+!
+interface GigabitEthernet1/0/24
+ description trunk to EdgeRouter eth1
+ switchport trunk encapsulation dot1q
+ switchport trunk native vlan 10
+ switchport mode trunk
+!
+interface Vlan1
+ ip address 10.0.0.1 255.255.255.224
+!
+interface Vlan10
+ ip address 10.0.1.2 255.255.255.224
+!
+interface Vlan20
+ ip address 10.0.2.1 255.255.255.128
+ ip pim passive
+!
+interface Vlan30
+ ip address 10.0.3.1 255.255.255.128
+ ip pim passive
+!
+interface Vlan40
+ ip address 10.0.4.1 255.255.255.0
+!
+ip default-gateway 10.0.1.1
+ip classless
+no ip http server
+ip http authentication local
+no ip http secure-server
+!
+ip sla enable reaction-alerts
+!
+!
+line con 0
+ password <REDACTED>
+ login
+line vty 0 4
+ login local
+ transport input ssh
+line vty 5 15
+ login local
+ transport input ssh
+!
+ntp clock-period 36029667
+ntp server 10.0.1.1
+end

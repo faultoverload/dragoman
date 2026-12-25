@@ -1,0 +1,3 @@
+$ show storm-control
+Interface  Filter State   Upper        Lower        Current
+---------  -------------  -----------  -----------  ----------

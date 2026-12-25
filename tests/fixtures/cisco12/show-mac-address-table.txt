@@ -1,0 +1,64 @@
+$ show mac address-table
+          Mac Address Table
+-------------------------------------------
+
+Vlan    Mac Address       Type        Ports
+----    -----------       --------    -----
+ All    0100.0c.8c0e24    STATIC      CPU
+ All    0100.0c.3c0c8a    STATIC      CPU
+ All    0180.c2.91b4d1    STATIC      CPU
+ All    0180.c2.a7fda0    STATIC      CPU
+ All    0180.c2.f9200e    STATIC      CPU
+ All    0180.c2.86e0fa    STATIC      CPU
+ All    0180.c2.77c588    STATIC      CPU
+ All    0180.c2.da5fd7    STATIC      CPU
+ All    0180.c2.7c5d02    STATIC      CPU
+ All    0180.c2.ad621a    STATIC      CPU
+ All    0180.c2.db8f54    STATIC      CPU
+ All    0180.c2.5c9553    STATIC      CPU
+ All    0180.c2.7e7bc8    STATIC      CPU
+ All    0180.c2.1d3ce5    STATIC      CPU
+ All    0180.c2.7d9842    STATIC      CPU
+ All    0180.c2.5eff45    STATIC      CPU
+ All    0180.c2.641388    STATIC      CPU
+ All    0180.c2.d8a639    STATIC      CPU
+ All    0180.c2.f836f4    STATIC      CPU
+ All    ffff.ff.e2dbf8    STATIC      CPU
+  20    001f.7b.93b26c    DYNAMIC     Gi1/0/23
+  20    001f.7b.2e2b93    DYNAMIC     Gi1/0/23
+  20    00e0.4c.c7362d    DYNAMIC     Gi1/0/15
+  20    142b.2f.828cce    DYNAMIC     Gi1/0/23
+  20    3c9b.d6.7ff891    DYNAMIC     Gi1/0/7
+  20    48da.35.0e0fcd    DYNAMIC     Gi1/0/9
+  20    52ae.1a.aa131b    DYNAMIC     Gi1/0/23
+  20    6457.25.96edf8    DYNAMIC     Gi1/0/23
+  20    6c2a.df.6a927e    DYNAMIC     Gi1/0/23
+  20    7456.3c.752e99    DYNAMIC     Gi1/0/15
+  20    7c78.b2.7c3ca1    DYNAMIC     Gi1/0/23
+  20    7cd5.66.be6156    DYNAMIC     Gi1/0/23
+  20    802a.a8.c4e0b9    DYNAMIC     Gi1/0/24
+  20    8856.a6.e564a0    DYNAMIC     Gi1/0/23
+  20    8856.a6.2d21e2    DYNAMIC     Gi1/0/23
+  20    acb4.80.971889    DYNAMIC     Gi1/0/15
+  20    b072.bf.253a70    DYNAMIC     Gi1/0/23
+  20    b48a.0a.cf7a9a    DYNAMIC     Gi1/0/23
+  20    c45b.be.cc5642    DYNAMIC     Gi1/0/23
+  20    c45b.be.eb751e    DYNAMIC     Gi1/0/23
+  20    c45b.be.036ea3    DYNAMIC     Gi1/0/23
+  20    c45b.be.ff1ce2    DYNAMIC     Gi1/0/23
+  20    c45b.be.aae307    DYNAMIC     Gi1/0/23
+  20    c4dd.57.40b2be    DYNAMIC     Gi1/0/23
+  20    d68e.d3.f3a1e4    DYNAMIC     Gi1/0/23
+  20    e4b0.63.3fd18f    DYNAMIC     Gi1/0/23
+  20    e868.e7.d8a98c    DYNAMIC     Gi1/0/23
+  20    e868.e7.5a43a4    DYNAMIC     Gi1/0/23
+  20    e868.e7.2d2cb9    DYNAMIC     Gi1/0/23
+  20    f828.19.ebfe7f    DYNAMIC     Gi1/0/23
+  20    faea.d4.370f00    DYNAMIC     Gi1/0/23
+  10    00e1.6d.4bd8f2    DYNAMIC     Gi1/0/23
+  10    00e1.6d.20e389    DYNAMIC     Gi1/0/23
+  10    50eb.f6.8148c1    DYNAMIC     Gi1/0/14
+  10    7845.58.aa550c    DYNAMIC     Gi1/0/23
+  10    802a.a8.c4e0b9    DYNAMIC     Gi1/0/24
+  10    a4bb.6d.84b991    DYNAMIC     Gi1/0/1
+Total Mac Addresses for this criterion: 57

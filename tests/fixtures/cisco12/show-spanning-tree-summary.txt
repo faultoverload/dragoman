@@ -1,0 +1,22 @@
+$ show spanning-tree summary
+Switch is in pvst mode
+Root bridge for: VLAN0010, VLAN0020, VLAN0030, VLAN0040
+Extended system ID           is enabled
+Portfast Default             is disabled
+PortFast BPDU Guard Default  is disabled
+Portfast BPDU Filter Default is disabled
+Loopguard Default            is disabled
+EtherChannel misconfig guard is enabled
+UplinkFast                   is disabled
+BackboneFast                 is disabled
+Configured Pathcost method used is short
+
+Name                   Blocking Listening Learning Forwarding STP Active
+---------------------- -------- --------- -------- ---------- ----------
+VLAN0001                     0         0        0          2          2
+VLAN0010                     0         0        0          4          4
+VLAN0020                     0         0        0          5          5
+VLAN0030                     0         0        0          2          2
+VLAN0040                     0         0        0          2          2
+---------------------- -------- --------- -------- ---------- ----------
+5 vlans                      0         0        0         15         15

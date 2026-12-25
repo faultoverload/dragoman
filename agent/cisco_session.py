@@ -20,7 +20,12 @@ CTRL_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x07\x0b\x0c\x0e-\x1f]")   #
 
 def render(text):
     """Text as a terminal would show it. IOS edits a line wider than the terminal in place (backspaces, rewrites,
-    a "$" for the scrolled-off start), so the echo of a long command is only readable after this."""
+    a "$" for the scrolled-off start), so the echo of a long command is only readable after this.
+
+    A carriage return moves the cursor to the start of the line and nothing is written after it, so the line
+    keeps the characters it had ("abc\\r" shows "abc"). A newline ends the line: it does not open a new empty
+    one, so a text that ends with a newline does not gain a trailing blank line.
+    """
     out = []
     for line in text.split("\n"):
         cells, pos = [], 0
@@ -36,6 +41,8 @@ def render(text):
                     cells.append(ch)
                 pos += 1
         out.append("".join(cells))
+    if out and out[-1] == "" and text.endswith("\n"):
+        out.pop()   # the newline ended the last line; it did not start an empty one
     return "\n".join(out)
 
 

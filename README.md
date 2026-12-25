@@ -21,6 +21,7 @@ your UniFi gear.
 | Switch | What it can do | What it has run on | Guide |
 |---|---|---|---|
 | **Cisco Catalyst 3850** | Show and change: **working** | Two real switches, one carrying production traffic | [cisco](docs/cisco.md) |
+| **Cisco Catalyst 3750G**, IOS 12.2 | Show and change: starting point | Read-only so far: one real switch, read with `show` commands; the write path is emulated | [cisco12](docs/cisco12.md) |
 | **OpenWrt**, Realtek RTL9302D | Show and change: **working** | One real switch, in daily use | [switch](docs/switch.md) |
 | **OpenWrt**, other switches | Show and change: starting point | A virtual machine only | [switch](docs/switch.md#using-it-on-another-switch) |
 | **MikroTik**, RouterOS 7 | Show and change: starting point | Showing: a real CRS326. Changing: a virtual switch only | [routeros](docs/routeros.md) |
@@ -115,34 +116,34 @@ On anything but the RTL9302D, read [Using it on another switch](docs/switch.md#u
 
 What you can set from UniFi. The show-only switches are left out.
 
-| | OpenWrt | Catalyst | RouterOS | SwOS Lite | TP-Link | Juniper |
-|---|:-:|:-:|:-:|:-:|:-:|:-:|
-| VLANs, tagged and untagged | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Port on or off | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Port names | ✅ | ✅ | ✅ | ✅ | – | ✅ |
-| Port speed | ✅ | ✅ | – | – | – | – |
-| Spanning tree | ✅ | ✅ | ✅ | ✅ | – | ✅ |
-| Edge ports, BPDU guard | ✅ | ✅ | ✅ | – | – | ✅ |
-| Loop protection | ✅ | ✅ | ✅ | – | – | – |
-| Link aggregation (LACP) | opt-in | ✅ | ✅ | – | – | – |
-| IGMP snooping | ✅ | ✅ | ✅ | – | – | – |
-| Port isolation | ✅ | ✅ | – | – | – | – |
-| Port mirroring | ✅ | ✅ | – | – | – | – |
-| Storm control | ✅ | ✅ | – | – | – | – |
-| Egress rate limits | ✅ | ✅ | – | – | – | – |
-| Jumbo frames | ✅ | ✅ | – | – | – | – |
-| DHCP snooping | ✅ | ✅ | – | – | – | – |
-| Port security | ✅ | ✅ | – | – | – | – |
-| Blocked clients | ✅ | ✅ | – | – | – | – |
-| 802.1X with RADIUS | ✅ | ✅ | – | – | – | – |
-| Voice VLAN (LLDP-MED) | ✅ | ✅ | – | – | – | – |
-| ACL rules by IP address | ✅ | ✅ | – | – | – | – |
-| ACL rules by MAC address | ✅ | – | – | – | – | – |
-| Routing, static routes, DHCP server | opt-in | ✅ | – | – | – | – |
-| QoS profiles | opt-in | – | – | – | – | – |
-| PoE | untested | – | untested | – | – | – |
-| Reset port counters | ✅ | ✅ | ✅ | – | – | ✅ |
-| Restart the switch | opt-in | opt-in | opt-in | – | – | opt-in |
+|  | OpenWrt | Catalyst | Catalyst 3750G | RouterOS | SwOS Lite | TP-Link | Juniper |
+|---|---|---|---|---|---|---|---|
+| VLANs, tagged and untagged | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Port on or off | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Port names | ✅ | ✅ | ✅ | ✅ | ✅ | – | ✅ |
+| Port speed | ✅ | ✅ | ✅ | – | – | – | – |
+| Spanning tree | ✅ | ✅ | ✅ | ✅ | ✅ | – | ✅ |
+| Edge ports, BPDU guard | ✅ | ✅ | ✅ | ✅ | – | – | ✅ |
+| Loop protection | ✅ | ✅ | – | ✅ | – | – | – |
+| Link aggregation (LACP) | opt-in | ✅ | ✅ | ✅ | – | – | – |
+| IGMP snooping | ✅ | ✅ | – | ✅ | – | – | – |
+| Port isolation | ✅ | ✅ | ✅ | – | – | – | – |
+| Port mirroring | ✅ | ✅ | ✅ | – | – | – | – |
+| Storm control | ✅ | ✅ | ✅ | – | – | – | – |
+| Egress rate limits | ✅ | ✅ | – | – | – | – | – |
+| Jumbo frames | ✅ | ✅ | – | – | – | – | – |
+| DHCP snooping | ✅ | ✅ | – | – | – | – | – |
+| Port security | ✅ | ✅ | ✅ | – | – | – | – |
+| Blocked clients | ✅ | ✅ | – | – | – | – | – |
+| 802.1X with RADIUS | ✅ | ✅ | – | – | – | – | – |
+| Voice VLAN (LLDP-MED) | ✅ | ✅ | – | – | – | – | – |
+| ACL rules by IP address | ✅ | ✅ | – | – | – | – | – |
+| ACL rules by MAC address | ✅ | – | – | – | – | – | – |
+| Routing, static routes, DHCP server | opt-in | ✅ | – | – | – | – | – |
+| QoS profiles | opt-in | – | – | – | – | – | – |
+| PoE | untested | – | – | untested | – | – | – |
+| Reset port counters | ✅ | ✅ | – | ✅ | – | – | ✅ |
+| Restart the switch | opt-in | opt-in | – | opt-in | – | – | opt-in |
 
 ✅ built in · **opt-in** off until you turn it on in the settings · **untested** written, never run on a switch · – not
 available

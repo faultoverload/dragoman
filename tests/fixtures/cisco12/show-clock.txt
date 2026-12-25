@@ -1,0 +1,2 @@
+$ show clock
+10:48:44.745 EST Thu Dec 24 2026

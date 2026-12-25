@@ -1,0 +1,6 @@
+$ show ntp status
+Clock is synchronized, stratum 4, reference is 10.0.1.1
+nominal freq is 119.2092 Hz, actual freq is 119.2064 Hz, precision is 2**18
+reference time is EED7BD28.354F0E53 (10:47:52.208 EST Thu Dec 24 2026)
+clock offset is -0.0074 msec, root delay is 88.10 msec
+root dispersion is 40.79 msec, peer dispersion is 0.06 msec

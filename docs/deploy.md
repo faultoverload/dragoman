@@ -104,7 +104,7 @@ to the settings file. Never put them in `compose.yaml`, the image or a build arg
 
 | Setting | What |
 |---|---|
-| `CISCO_PW`, `ROUTEROS_PW`, `SWOS_PW`, `TPLINK_PW`, `HORACO_PW`, `JUNOS_PW`, `FASTIRON_PW` | the switch's login |
+| `CISCO_PW`, `CISCO12_PW`, `ROUTEROS_PW`, `SWOS_PW`, `TPLINK_PW`, `HORACO_PW`, `JUNOS_PW`, `FASTIRON_PW` | the switch's login |
 | `FASTIRON_ENABLE_PW` | an ICX's `enable` password, if it asks for one |
 | `SNMP_COMMUNITY` | the switch's read-only SNMP community |
 | `CONTROLLER_API_KEY` or `CONTROLLER_PASS` | the controller's API key or admin password (only with `CONTROLLER_URL`) |
@@ -136,7 +136,7 @@ the two differ or when the code reads a variable that is not in it.
 |---|---|---|---|
 | `INFORM_URL` | `http://controller:8080/inform` | all | The controller's inform URL, `http://<controller>:8080/inform`. |
 | `STATE_DIR` | `/state` | all | Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000). |
-| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), `tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `horaco` (a Horaco or the same switch under another brand, read-only, `docs/horaco.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, read-only, `docs/fastiron.md`) or `snmp` (TP-Link Omada, Netgear and others, read-only, `docs/snmp.md`). |
+| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst on IOS-XE, `docs/cisco.md`), `cisco12` (a Catalyst on classic IOS 12.2 over SSH, `docs/cisco12.md`), `routeros` (a MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), `tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `horaco` (a Horaco or the same switch under another brand, read-only, `docs/horaco.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, read-only, `docs/fastiron.md`) or `snmp` (TP-Link Omada, Netgear and others, read-only, `docs/snmp.md`). |
 | `DEVICE_MAC` | required | all | The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's serial. A new MAC is a new device: the controller adopts it again. Two agents with one MAC are one device to the controller, so there is no default. |
 | `DEVICE_MODEL` | `US24PRO` | all | The UniFi model code it poses as (`docs/testing.md` has tested choices). |
 | `DEVICE_MODEL_DISPLAY` | `USW-Pro-24-PoE` | all | The model's display name. |
@@ -247,6 +247,20 @@ the two differ or when the code reads a variable that is not in it.
 | `SNMP_COMMUNITY` | required | snmp | Its read-only SNMPv2c community. It travels in clear text; keep it in an env file. |
 | `SNMP_PORTS` | `auto` | snmp | `auto` (every Ethernet interface, in the switch's order) or interface numbers (ifIndex), UniFi port 1 first, e.g. `1-24,49-52`. The agent logs the map it uses. |
 | `SNMP_UPLINK` | unset | snmp | UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). |
+| `CISCO12_HOST` | required | cisco12 | The Catalyst's management address. |
+| `CISCO12_PORT` | `22` | cisco12 | Its SSH port. |
+| `CISCO12_USER` | required | cisco12 | Its login (privilege 15). |
+| `CISCO12_PW` | required | cisco12 | Its password. Keep it in an env file. |
+| `CISCO12_PORTS` | `auto` | cisco12 | `auto` (every port in `show interfaces status`) or ports, UniFi port 1 first, e.g. `Gi1/0/1-24`. The agent logs the map it uses. |
+| `CISCO12_UPLINK` | unset | cisco12 | UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). |
+| `CISCO12_STP_MODE` | `rapid-pvst` | cisco12 | The spanning-tree mode the switch runs. IOS 12.2 knows `pvst`, `rapid-pvst` and `mst`; UniFi's RSTP is none of them, and `rapid-pvst` is the closest. |
+| `CISCO12_APPLY` | `0` | cisco12 | `1` applies the translated config; `0` only logs the commands it would send. The default is `0`: a switch that is managed in band must not be changed by accident. |
+| `CISCO12_SAVE` | `0` | cisco12 | `1` runs `write memory` after a push the switch took without an error; `0` changes the running config only, and the change is lost when the switch reboots. |
+| `CISCO12_RELOAD_IN` | `10` | cisco12 | Minutes after which the switch reloads itself if the agent cannot reach it after a push. `0` turns it off; the agent's own `reload in` is undone once it has read the switch back. |
+| `CISCO12_OVERRIDE` | `0` | cisco12 | `1` lets the agent push over a change that was made to the switch by hand, and shut a port that has a neighbour behind it. `0` refuses both. The default is `0`: the switch carries the house, and a person who knows what they are doing can say so. |
+| `CISCO12_ERRDISABLE` | unset | cisco12 | Comma-separated err-disable reasons to give a recovery timer for (`bpduguard`, `link-flap`, `psecure-violation`, ...). Unset: no recovery timer is written. IOS 12.2 on the 3750G knows the reasons its `show errdisable recovery` lists; another one is named and left out. |
+| `CISCO12_ERRDISABLE_INTERVAL` | unset | cisco12 | Seconds before an error-disabled port is brought back (10 to 3600). Unset: the switch's own interval (300 on this switch) stays. |
+| `CISCO12_REPIN` | `0` | cisco12 | `1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it afterwards. |
 <!-- env-table:end -->
 
 ## Health

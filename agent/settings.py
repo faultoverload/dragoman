@@ -21,7 +21,8 @@ import portcfg
 
 EX_CONFIG = 78   # sysexits.h: configuration error
 # A variable with one of these prefixes that is not in SPEC is a typo or a leftover, never ignored silently.
-PREFIXES = ("DEVICE_", "CISCO_", "ROUTEROS_", "SWOS_", "TPLINK_", "HORACO_", "JUNOS_", "FASTIRON_", "SNMP_", "CONTROLLER_", "HEARTBEAT_")
+PREFIXES = ("DEVICE_", "CISCO_", "CISCO12_", "ROUTEROS_", "SWOS_", "TPLINK_", "HORACO_", "JUNOS_", "FASTIRON_",
+            "SNMP_", "CONTROLLER_", "HEARTBEAT_")
 
 
 class Setting(NamedTuple):
@@ -131,6 +132,12 @@ def icx_list(v):
         fastiron.expand(v)
 
 
+def cisco_port_list(v):
+    if v != "auto":
+        import cisco12
+        cisco12.expand_ports(v)
+
+
 def readable_file(v):
     if not os.path.isfile(v) or not os.access(v, os.R_OK):
         raise ValueError("is not a readable file in the container (mount it)")
@@ -145,8 +152,9 @@ SPEC = [
     Setting("STATE_DIR", "/state", "all", None,
             "Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the "
             "switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000)."),
-    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "routeros", "swos", "tplink", "horaco", "junos", "fastiron", "snmp"),
-            "`sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a "
+    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "cisco12", "routeros", "swos", "tplink", "horaco", "junos", "fastiron", "snmp"),
+            "`sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst on IOS-XE, `docs/cisco.md`), "
+            "`cisco12` (a Catalyst on classic IOS 12.2 over SSH, `docs/cisco12.md`), `routeros` (a "
             "MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), "
             "`tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `horaco` (a Horaco or the same switch under another brand, "
             "read-only, `docs/horaco.md`), "
@@ -383,11 +391,48 @@ SPEC = [
             "first, e.g. `1-24,49-52`. The agent logs the map it uses."),
     Setting("SNMP_UPLINK", None, "snmp", integer(0),
             "UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs).", empty_ok=True),
+    # Catalyst on classic IOS 12.2 backend (SSH command line)
+    Setting("CISCO12_HOST", None, "cisco12", host, "The Catalyst's management address.", required=True),
+    Setting("CISCO12_PORT", "22", "cisco12", integer(1, 65535), "Its SSH port."),
+    Setting("CISCO12_USER", None, "cisco12", None, "Its login (privilege 15).", required=True),
+    Setting("CISCO12_PW", None, "cisco12", None, "Its password. Keep it in an env file.", secret=True, required=True),
+    Setting("CISCO12_PORTS", "auto", "cisco12", cisco_port_list,
+            "`auto` (every port in `show interfaces status`) or ports, UniFi port 1 first, e.g. `Gi1/0/1-24`. "
+            "The agent logs the map it uses."),
+    Setting("CISCO12_UPLINK", None, "cisco12", integer(0),
+            "UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs).", empty_ok=True),
+    Setting("CISCO12_STP_MODE", "rapid-pvst", "cisco12", choice(*("pvst", "rapid-pvst", "mst")),
+            "The spanning-tree mode the switch runs. IOS 12.2 knows `pvst`, `rapid-pvst` and `mst`; UniFi's RSTP "
+            "is none of them, and `rapid-pvst` is the closest."),
+    Setting("CISCO12_APPLY", "0", "cisco12", flag,
+            "`1` applies the translated config; `0` only logs the commands it would send. The default is `0`: a "
+            "switch that is managed in band must not be changed by accident."),
+    Setting("CISCO12_SAVE", "0", "cisco12", flag,
+            "`1` runs `write memory` after a push the switch took without an error; `0` changes the running "
+            "config only, and the change is lost when the switch reboots."),
+    Setting("CISCO12_RELOAD_IN", "10", "cisco12", integer(0),
+            "Minutes after which the switch reloads itself if the agent cannot reach it after a push. `0` turns "
+            "it off; the agent's own `reload in` is undone once it has read the switch back."),
+    Setting("CISCO12_OVERRIDE", "0", "cisco12", flag,
+            "`1` lets the agent push over a change that was made to the switch by hand, and shut a port that "
+            "has a neighbour behind it. `0` refuses both. The default is `0`: the switch carries the house, "
+            "and a person who knows what they are doing can say so."),
+    Setting("CISCO12_ERRDISABLE", None, "cisco12", None,
+            "Comma-separated err-disable reasons to give a recovery timer for (`bpduguard`, `link-flap`, "
+            "`psecure-violation`, ...). Unset: no recovery timer is written. IOS 12.2 on the 3750G knows the "
+            "reasons its `show errdisable recovery` lists; another one is named and left out."),
+    Setting("CISCO12_ERRDISABLE_INTERVAL", None, "cisco12", integer(10, 3600),
+            "Seconds before an error-disabled port is brought back (10 to 3600). Unset: the switch's own "
+            "interval (300 on this switch) stays."),
+    Setting("CISCO12_REPIN", "0", "cisco12", flag,
+            "`1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it "
+            "afterwards."),
 ]
 
 BY_NAME = {s.name: s for s in SPEC}
 SCOPES = {"all": "all", "real": "all but sim", "sim": "sim", "cisco": "cisco", "routeros": "routeros",
-          "swos": "swos", "tplink": "tplink", "horaco": "horaco", "junos": "junos", "fastiron": "fastiron", "snmp": "snmp", "image": "health check"}
+          "swos": "swos", "tplink": "tplink", "horaco": "horaco", "junos": "junos", "fastiron": "fastiron", "snmp": "snmp",
+          "cisco12": "cisco12", "image": "health check"}
 
 
 # --- checking ----------------------------------------------------------------------------------------------------

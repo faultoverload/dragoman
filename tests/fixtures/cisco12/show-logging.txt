@@ -1,0 +1,50 @@
+$ show logging
+Syslog logging: enabled (0 messages dropped, 0 messages rate-limited, 0 flushes, 0 overruns, xml disabled, filtering disabled)
+
+No Active Message Discriminator.
+
+
+
+No Inactive Message Discriminator.
+
+
+    Console logging: level debugging, 3073 messages logged, xml disabled,
+                     filtering disabled
+    Monitor logging: level debugging, 0 messages logged, xml disabled,
+                     filtering disabled
+    Buffer logging:  level informational, 22 messages logged, xml disabled,
+                     filtering disabled
+    Exception Logging: size (4096 bytes)
+    Count and timestamp logging messages: disabled
+    File logging: disabled
+    Persistent logging: disabled
+
+No active filter modules.
+
+    Trap logging: level informational, 3072 message lines logged
+
+Log Buffer (64000 bytes):
+
+*Nov 30 18:24:54.054: %SYS-6-CLOCKUPDATE: System clock has been updated from 13:24:54 EST Tue Nov 30 1993 to 13:24:54 EST Tue Nov 30 1993, configured from console by hermes on vty0 (10.0.1.6).
+*Nov 30 13:24:56.050 EST: %SYS-5-CONFIG_I: Configured from console by hermes on vty0 (10.0.1.6)
+Dec 22 17:11:23.794 EST: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1/0/7, changed state to down
+Dec 22 17:11:24.792 EST: %LINK-3-UPDOWN: Interface GigabitEthernet1/0/7, changed state to down
+Dec 22 17:11:31.033 EST: %LINK-3-UPDOWN: Interface GigabitEthernet1/0/7, changed state to up
+Dec 22 17:11:32.040 EST: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1/0/7, changed state to up
+Dec 22 17:11:37.744 EST: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1/0/7, changed state to down
+Dec 22 17:11:38.751 EST: %LINK-3-UPDOWN: Interface GigabitEthernet1/0/7, changed state to down
+Dec 22 17:11:42.308 EST: %LINK-3-UPDOWN: Interface GigabitEthernet1/0/7, changed state to up
+Dec 22 17:11:43.314 EST: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1/0/7, changed state to up
+Dec 22 18:46:01.527 EST: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1/0/7, changed state to down
+Dec 22 18:46:03.532 EST: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1/0/7, changed state to up
+Dec 22 21:25:41.285 EST: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1/0/7, changed state to down
+Dec 22 21:25:43.290 EST: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1/0/7, changed state to up
+Dec 24 10:30:52.018 EST: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1/0/7, changed state to down
+Dec 24 10:30:53.017 EST: %LINK-3-UPDOWN: Interface GigabitEthernet1/0/7, changed state to down
+Dec 24 10:30:59.929 EST: %LINK-3-UPDOWN: Interface GigabitEthernet1/0/7, changed state to up
+Dec 24 10:31:00.936 EST: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1/0/7, changed state to up
+Dec 24 10:31:05.734 EST: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1/0/7, changed state to down
+Dec 24 10:31:06.732 EST: %LINK-3-UPDOWN: Interface GigabitEthernet1/0/7, changed state to down
+Dec 24 10:31:10.121 EST: %LINK-3-UPDOWN: Interface GigabitEthernet1/0/7, changed state to up
+Dec 24 10:31:11.128 EST: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1/0/7, changed state to up
+SW3750#
