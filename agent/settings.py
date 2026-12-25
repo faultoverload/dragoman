@@ -17,11 +17,13 @@ import urllib.parse
 from typing import Callable, NamedTuple, Optional
 
 import capabilities
+import edgeos_flags
 import portcfg
 
 EX_CONFIG = 78   # sysexits.h: configuration error
 # A variable with one of these prefixes that is not in SPEC is a typo or a leftover, never ignored silently.
-PREFIXES = ("DEVICE_", "CISCO_", "ROUTEROS_", "SWOS_", "TPLINK_", "HORACO_", "JUNOS_", "FASTIRON_", "SNMP_", "CONTROLLER_", "HEARTBEAT_")
+PREFIXES = ("DEVICE_", "CISCO_", "ROUTEROS_", "SWOS_", "TPLINK_", "HORACO_", "JUNOS_", "FASTIRON_", "SNMP_",
+            "EDGEOS_", "CONTROLLER_", "HEARTBEAT_")
 
 
 class Setting(NamedTuple):
@@ -145,13 +147,15 @@ SPEC = [
     Setting("STATE_DIR", "/state", "all", None,
             "Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the "
             "switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000)."),
-    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "routeros", "swos", "tplink", "horaco", "junos", "fastiron", "snmp"),
+    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "routeros", "swos", "tplink", "horaco", "junos", "fastiron", "snmp", "edgeos"),
             "`sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a "
             "MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), "
             "`tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `horaco` (a Horaco or the same switch under another brand, "
             "read-only, `docs/horaco.md`), "
             "`junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, read-only, `docs/fastiron.md`) or `snmp` (TP-Link Omada, Netgear "
-            "and others, read-only, `docs/snmp.md`)."),
+            "and others, read-only, `docs/snmp.md`), `edgeos` (an EdgeRouter, presented to the "
+            "controller as a UniFi gateway; read-only until the write path is armed with "
+            "`EDGEOS_APPLY` and a feature flag, `docs/edgeos.md`)."),
     Setting("DEVICE_MAC", None, "all", mac,
             "The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network "
             "may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's "
@@ -383,11 +387,51 @@ SPEC = [
             "first, e.g. `1-24,49-52`. The agent logs the map it uses."),
     Setting("SNMP_UPLINK", None, "snmp", integer(0),
             "UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs).", empty_ok=True),
+    # EdgeOS backend (read-only): an EdgeRouter presented to the controller as a UniFi gateway
+    Setting("EDGEOS_HOST", None, "edgeos", host, "The router's management address.", required=True),
+    Setting("EDGEOS_PORT", "22", "edgeos", integer(1, 65535), "Its SSH port."),
+    Setting("EDGEOS_USER", None, "edgeos", None,
+            "Its login. The router's own users are read from its configuration (`docs/edgeos.md`).",
+            required=True),
+    Setting("EDGEOS_KEY", None, "edgeos", None,
+            "The path of its SSH private key. Key authentication only: this backend never sends a password.",
+            required=True),
+    Setting("EDGEOS_HOSTNAME", "edge-router", "edgeos", None,
+            "The hostname the controller is told. The EdgeOS hostname is not in the captures, so it is set "
+            "here rather than read."),
+    Setting("EDGEOS_FIRMWARE", "4.0.0", "edgeos", None,
+            "The firmware version the controller is told, when the router's own version does not suit it."),
+    Setting("EDGEOS_REPIN", "0", "edgeos", flag,
+            "`1` replaces the pinned SSH host key with what the router presents next, once per start; unset it "
+            "afterwards."),
+    # EdgeOS write path: every flag is off by default. The owner turns one on at a time.
+    Setting("EDGEOS_APPLY", "0", "edgeos", flag,
+            "`1` lets the agent push anything to the router at all. With it off the agent reads and nothing "
+            "else, whatever the feature flags say. `0` is the default: the first run of the write path is a "
+            "read-only seed."),
+    Setting("EDGEOS_OVERRIDE", "0", "edgeos", flag,
+            "`1` lets the agent write its own value back over a change somebody made by hand to an object the "
+            "agent owns. Without it the push is held and the report says so. The override is recorded in the "
+            "push's report."),
 ]
+
+# The feature flags of the EdgeOS write path. Each one is a setting of its own, and each one is off by
+# default: the owner turns them on one at a time, because the EdgeRouter is the house's only router and a
+# mistake takes the whole house offline.
+#
+# The list is the one in agent/edgeos_flags.py, so the settings and the code that reads them cannot drift
+# apart. The names are the environment variables the code reads.
+for _name, _feature in edgeos_flags.FEATURES.items():
+    SPEC.append(Setting(
+        _feature["env"], "0", "edgeos", flag,
+        f"`1` lets the agent push {_feature['what']} to the router. Risk: {_feature['risk']}. Off by "
+        f"default: turn it on on its own, after the dry run says what it would do."))
+
 
 BY_NAME = {s.name: s for s in SPEC}
 SCOPES = {"all": "all", "real": "all but sim", "sim": "sim", "cisco": "cisco", "routeros": "routeros",
-          "swos": "swos", "tplink": "tplink", "horaco": "horaco", "junos": "junos", "fastiron": "fastiron", "snmp": "snmp", "image": "health check"}
+          "swos": "swos", "tplink": "tplink", "horaco": "horaco", "junos": "junos", "fastiron": "fastiron",
+          "snmp": "snmp", "edgeos": "edgeos", "image": "health check"}
 
 
 # --- checking ----------------------------------------------------------------------------------------------------
@@ -476,7 +520,7 @@ def validate(env):
             errors.append(f"ROUTEROS_POE={env['ROUTEROS_POE']}: not possible with ROUTEROS_READ_ONLY=1")
     if backend == "swos" and env.get("SWOS_APPLY") == "1" and not int(env.get("SWOS_UPLINK") or 0):
         errors.append("SWOS_UPLINK: required with SWOS_APPLY=1 (nothing on SwOS undoes a change that cuts the agent off)")
-    if backend in ("routeros", "swos", "tplink", "horaco", "junos", "fastiron", "snmp"):
+    if backend in ("routeros", "swos", "tplink", "horaco", "junos", "fastiron", "snmp", "edgeos"):
         off = sorted({f for f in env.get("DEVICE_FEATURES_OFF", "").split(",") if f}
                      - ({"igmp-snooping"} if backend == "routeros" else set()))
         if off:

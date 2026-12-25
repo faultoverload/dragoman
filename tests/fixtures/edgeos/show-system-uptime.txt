@@ -1,0 +1,2 @@
+$ show system uptime
+ 10:48:44 up 277 days, 16:29,  0 users,  load average: 0.08, 0.03, 0.01

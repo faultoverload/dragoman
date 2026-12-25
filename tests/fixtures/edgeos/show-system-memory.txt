@@ -1,0 +1,5 @@
+$ show system memory
+              total        used        free      shared  buff/cache   available
+Mem:         491552      110408       59784       15100      321360      353872
+Swap:             0           0           0
+Total:       491552      110408       59784

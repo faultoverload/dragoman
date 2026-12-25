@@ -1,0 +1,17 @@
+$ show ip route
+Codes: K - kernel, C - connected, S - static, R - RIP, B - BGP
+       O - OSPF, IA - OSPF inter area
+       N1 - OSPF NSSA external type 1, N2 - OSPF NSSA external type 2
+       E1 - OSPF external type 1, E2 - OSPF external type 2
+       > - selected route, * - FIB route, p - stale info
+
+IP Route Table for VRF "default"
+S    *> 0.0.0.0/0 [210/0] via <PUBLIC-IP>, eth0
+      >           [210/0] via <PUBLIC-IP> inactive
+      >           [210/0] via <PUBLIC-IP> inactive
+C    *> 10.0.1.0/27 is directly connected, eth1
+C    *> 10.0.2.0/25 is directly connected, eth1.20
+C    *> 10.0.3.0/25 is directly connected, eth1.30
+C    *> 10.0.4.0/24 is directly connected, eth1.40
+C    *> <PUBLIC-IP>/24 is directly connected, eth0
+C    *> 127.0.0.0/8 is directly connected, lo

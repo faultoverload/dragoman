@@ -11,7 +11,59 @@ repository's GitHub container registry for every `v*` tag (`.github/workflows/ci
 `switch-b.env` hold each one's settings, `secrets/` its login (`secrets/switch-a.env.example` shows the form). Copy
 the folder, fill in the files, `docker compose up -d`, check the log for the commands the agent would send (it starts
 with `CISCO_APPLY=0`), then adopt each device in the controller. For another switch, start from its settings file in the same
-folder: `mikrotik.env`, `mikrotik-swos.env`, `tplink.env`, `horaco.env`, `juniper.env`, `icx.env` or `snmp.env`.
+folder: `mikrotik.env`, `mikrotik-swos.env`, `tplink.env`, `horaco.env`, `juniper.env`, `icx.env`, `snmp.env` or
+`edgerouter.env`.
+
+## An EdgeRouter
+
+The EdgeRouter backend is a gateway and not a switch, and it is **read-only until the write path is armed**
+(`docs/edgeos.md`). `examples/edgerouter.env` holds its settings; the SSH key goes in the secrets file (or a
+mounted path), and the agent never sends a password:
+
+    DEVICE_BACKEND=edgeos
+    DEVICE_MAC=74:83:c2:00:00:30
+    DEVICE_MODEL=UXG
+    DEVICE_MODEL_DISPLAY=Gateway Lite
+    DEVICE_HOSTNAME=edge-router
+    EDGEOS_HOST=198.51.100.30
+    EDGEOS_USER=dragoman
+    EDGEOS_KEY=/state/edgeos_key
+    EDGEOS_APPLY=0            # the master switch: off, so the agent reads and nothing else
+    EDGEOS_OVERRIDE=0
+
+**Every write flag is off by default**: `EDGEOS_APPLY=0`, `EDGEOS_OVERRIDE=0` and all eight
+`EDGEOS_FEATURE_*` flags at `0`. There is no "all" switch: the owner turns one feature on at a time, because
+this router is often the house's only router and a mistake takes the whole house offline. The staged order,
+the verify command for each step and the rollback are in **[docs/edgeos-rollout.md](edgeos-rollout.md)**.
+
+The container for it is the ordinary one, with the key mounted read-only:
+
+```yaml
+services:
+  dragoman:
+    image: ghcr.io/wmcparla/dragoman:0.15.0
+    restart: unless-stopped
+    read_only: true                 # all state is in /state
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    env_file: [./edgerouter.env, ./secrets/edgerouter.env]
+    environment:
+      INFORM_URL: http://192.0.2.1:8080/inform   # your controller, by IP address
+      DEVICE_SSH_PORT: "2222"       # an unprivileged port inside the container
+    volumes:
+      - state:/state                 # the adoption: keep it across upgrades
+      - ./secrets/edgeos_key:/state/edgeos_key:ro   # the SSH key, read-only
+    logging:
+      driver: local
+      options: {max-size: 10m, max-file: "3"}
+
+volumes:
+  state:
+```
+
+The agent needs the router's SSH port reachable from where it runs, and nothing else: it reads, and it never
+writes until the write path is armed. The router's own SSH port is 22 on the LAN; the container's port 22 is the
+controller's **adoption** login, which is a different thing (`docs/protocol.md`, "Adoption").
 
 ## The image
 
@@ -109,6 +161,10 @@ to the settings file. Never put them in `compose.yaml`, the image or a build arg
 | `SNMP_COMMUNITY` | the switch's read-only SNMP community |
 | `CONTROLLER_API_KEY` or `CONTROLLER_PASS` | the controller's API key or admin password (only with `CONTROLLER_URL`) |
 
+The EdgeRouter backend has **no password**: `EDGEOS_KEY` is the path of an SSH private key, and the agent sends
+a password never (`docs/edgeos.md`). The key is a file in the container, so it is mounted read-only rather than
+put in an env file.
+
 Anyone who can run `docker inspect` on the host sees a container's environment, so access to the Docker socket is
 access to these. The agent never logs them, and the settings check never prints a secret's value, not even a wrong
 one.
@@ -136,7 +192,7 @@ the two differ or when the code reads a variable that is not in it.
 |---|---|---|---|
 | `INFORM_URL` | `http://controller:8080/inform` | all | The controller's inform URL, `http://<controller>:8080/inform`. |
 | `STATE_DIR` | `/state` | all | Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000). |
-| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), `tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `horaco` (a Horaco or the same switch under another brand, read-only, `docs/horaco.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, read-only, `docs/fastiron.md`) or `snmp` (TP-Link Omada, Netgear and others, read-only, `docs/snmp.md`). |
+| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), `tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `horaco` (a Horaco or the same switch under another brand, read-only, `docs/horaco.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, read-only, `docs/fastiron.md`) or `snmp` (TP-Link Omada, Netgear and others, read-only, `docs/snmp.md`), `edgeos` (an EdgeRouter, presented to the controller as a UniFi gateway; read-only until the write path is armed with `EDGEOS_APPLY` and a feature flag, `docs/edgeos.md`). |
 | `DEVICE_MAC` | required | all | The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's serial. A new MAC is a new device: the controller adopts it again. Two agents with one MAC are one device to the controller, so there is no default. |
 | `DEVICE_MODEL` | `US24PRO` | all | The UniFi model code it poses as (`docs/testing.md` has tested choices). |
 | `DEVICE_MODEL_DISPLAY` | `USW-Pro-24-PoE` | all | The model's display name. |
@@ -247,6 +303,23 @@ the two differ or when the code reads a variable that is not in it.
 | `SNMP_COMMUNITY` | required | snmp | Its read-only SNMPv2c community. It travels in clear text; keep it in an env file. |
 | `SNMP_PORTS` | `auto` | snmp | `auto` (every Ethernet interface, in the switch's order) or interface numbers (ifIndex), UniFi port 1 first, e.g. `1-24,49-52`. The agent logs the map it uses. |
 | `SNMP_UPLINK` | unset | snmp | UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). |
+| `EDGEOS_HOST` | required | edgeos | The router's management address. |
+| `EDGEOS_PORT` | `22` | edgeos | Its SSH port. |
+| `EDGEOS_USER` | required | edgeos | Its login. The router's own users are read from its configuration (`docs/edgeos.md`). |
+| `EDGEOS_KEY` | required | edgeos | The path of its SSH private key. Key authentication only: this backend never sends a password. |
+| `EDGEOS_HOSTNAME` | `edge-router` | edgeos | The hostname the controller is told. The EdgeOS hostname is not in the captures, so it is set here rather than read. |
+| `EDGEOS_FIRMWARE` | `4.0.0` | edgeos | The firmware version the controller is told, when the router's own version does not suit it. |
+| `EDGEOS_REPIN` | `0` | edgeos | `1` replaces the pinned SSH host key with what the router presents next, once per start; unset it afterwards. |
+| `EDGEOS_APPLY` | `0` | edgeos | `1` lets the agent push anything to the router at all. With it off the agent reads and nothing else, whatever the feature flags say. `0` is the default: the first run of the write path is a read-only seed. |
+| `EDGEOS_OVERRIDE` | `0` | edgeos | `1` lets the agent write its own value back over a change somebody made by hand to an object the agent owns. Without it the push is held and the report says so. The override is recorded in the push's report. |
+| `EDGEOS_FEATURE_NETWORKS` | `0` | edgeos | `1` lets the agent push the networks and the VLANs (interfaces ethernet N vif M) to the router. Risk: high. Off by default: turn it on on its own, after the dry run says what it would do. |
+| `EDGEOS_FEATURE_DHCP` | `0` | edgeos | `1` lets the agent push the DHCP scopes and their static mappings to the router. Risk: medium. Off by default: turn it on on its own, after the dry run says what it would do. |
+| `EDGEOS_FEATURE_DNS` | `0` | edgeos | `1` lets the agent push the DNS forwarding (the forwarders the router listens to) to the router. Risk: low. Off by default: turn it on on its own, after the dry run says what it would do. |
+| `EDGEOS_FEATURE_WAN` | `0` | edgeos | `1` lets the agent push the WAN interface's addressing to the router. Risk: high. Off by default: turn it on on its own, after the dry run says what it would do. |
+| `EDGEOS_FEATURE_PORT_FORWARDS` | `0` | edgeos | `1` lets the agent push the port forwarding rules to the router. Risk: medium. Off by default: turn it on on its own, after the dry run says what it would do. |
+| `EDGEOS_FEATURE_STATIC_ROUTES` | `0` | edgeos | `1` lets the agent push the static routes to the router. Risk: low. Off by default: turn it on on its own, after the dry run says what it would do. |
+| `EDGEOS_FEATURE_NAT` | `0` | edgeos | `1` lets the agent push the NAT rules (the masquerade for the WAN) to the router. Risk: high. Off by default: turn it on on its own, after the dry run says what it would do. |
+| `EDGEOS_FEATURE_FIREWALL` | `0` | edgeos | `1` lets the agent push the firewall policy, as the WAN_IN and WAN_LOCAL rule sets to the router. Risk: medium. Off by default: turn it on on its own, after the dry run says what it would do. |
 <!-- env-table:end -->
 
 ## Health

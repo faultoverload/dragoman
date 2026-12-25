@@ -30,6 +30,7 @@ your UniFi gear.
 | **Brocade, Ruckus** ICX | Show only: starting point | One real ICX7250 | [fastiron](docs/fastiron.md) |
 | **Horaco**, Sodola, keepLINK and similar 2.5G | Show only: starting point | The makers' firmware in an emulator | [horaco](docs/horaco.md) |
 | **TP-Link Omada, Netgear**, others with SNMP | Show only: starting point | Other makers' virtual switches; no TP-Link or Netgear | [snmp](docs/snmp.md) |
+| **Ubiquiti EdgeRouter**, EdgeOS | Show only: starting point. A gateway, not a switch: presented to the controller as a UniFi gateway | One real EdgeRouter Lite, read-only; never presented to a controller | [edgeos](docs/edgeos.md) |
 
 - **Working** means used on a real network. Each guide says what was proven and what was not.
 - **Starting point** means expect rough edges and missing features. Don't put one on a network you need.

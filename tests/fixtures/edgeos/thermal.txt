@@ -1,0 +1,2 @@
+$ thermal
+cat: can't open '/sys/class/thermal/thermal_zone*/temp': No such file or directory

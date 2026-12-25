@@ -1,0 +1,12 @@
+$ show interfaces
+Codes: S - State, L - Link, u - Up, D - Down, A - Admin Down
+Interface    IP Address                        S/L  Description                 
+---------    ----------                        ---  -----------                 
+eth0         <PUBLIC-IP>/24                 u/u  WAN                         
+eth1         10.0.1.1/27                       u/u  LAN                         
+eth1.20      10.0.2.2/25                       u/u  Personal                    
+eth1.30      10.0.3.2/25                       u/u  Private/IoT                 
+eth1.40      10.0.4.2/24                       u/u  Testing                     
+eth2         192.168.2.1/24                    A/D  LAN2                        
+lo           127.0.0.1/8                       u/u                              
+             ::1/128                          

@@ -131,9 +131,16 @@ class ConfigApply:
         return self.state.get("pending_cfg") or None
 
     def due(self, version, now=None):
-        """Whether to apply a pushed config with this cfgversion now."""
+        """Whether to apply a pushed config with this cfgversion now.
+
+        A version the agent already applied is not due again: the controller sends the config it has
+        not seen confirmed with every answer, so without this check the same config would be pushed
+        over and over. A version that failed is due again when its pause is over.
+        """
         p = self.pending
         if not p or p.get("cfgversion") != version:
+            if version and self.state.get("cfgversion") == version:
+                return False        # this version was applied already; the controller is repeating it
             return True
         return (time.time() if now is None else now) >= p.get("next_try", 0)
 

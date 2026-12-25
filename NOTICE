@@ -1,5 +1,17 @@
 dragoman includes material from the following projects.
 
+amd989/unifi-gateway (https://github.com/amd989/unifi-gateway)
+--------------------------------------------------------------
+Copyright (c) 2026 amd989, MIT License (text below).
+
+Taken for the emulation of a UniFi gateway to a UniFi controller (no code): the model choice (the Gateway Lite,
+`UXG`, a UniFi OS gateway, rather than the deprecated `UGW3`, whose support ends with the Network 10.6 line), the
+port numbering a Gateway Lite uses (the other way round from the USG: `eth0` is the LAN and `eth1` the WAN), the
+shape of a gateway's inform payload (`port_table` with `port_idx` and `name`, `if_table`, `network_table` with a
+`host_table`, `udapi_version.versionDetail`, `routes`, `system-stats`, `uptime_stats`, `ipv4_active_leases`,
+`speedtest-status`), and the media names by link speed. Used in agent/edgeos.py and docs/edgeos-design.md, which
+read the EdgeOS device's own output and build the payload in the project's own style; no code was taken from it.
+
 disunified (https://github.com/TechBlueprints/disunified)
 ---------------------------------------------------------
 Copyright (c) 2026 Clint Goudie-Nice (TechBlueprints), MIT License (text below).

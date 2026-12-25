@@ -1,0 +1,6 @@
+$ show interfaces ethernet eth2 physical
+Settings for eth2:
+   Auto-negotiation: on
+   Speed: 10Mb/s
+   Duplex: Half
+   Link detected: no

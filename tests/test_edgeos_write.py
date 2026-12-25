@@ -1,0 +1,946 @@
+"""The EdgeOS write path: the translator, the ownership model, the lock-out guard, the atomic apply and
+the least-privilege login.
+
+The tests are in the project's style: plain unittest, pure functions over plain data, and the recorded
+transcript fake (tests/emulator/edgeos.py) for anything that would talk to a router.
+
+What is proven here and what is not:
+
+  * **PROVEN-IN-LAB**: the translator renders the EdgeOS command sets; the ownership model tells the
+    agent's own objects from the router's; the guard refuses each of the four lock-out changes; the
+    apply step builds the commit-confirm transaction, runs the three verification checks, confirms only
+    when they pass, and leaves the save to the operator; the generated command sets parse back with the
+    router's own parser (agent/edgeos_config.py) and the router's captured configuration is unchanged.
+  * **UNPROVEN-ON-HARDWARE**: that the router accepts these commands, that the commit-confirm timer
+    behaves as the vendor documents, and that the verification commands answer as they do here. None of
+    this has run against a real EdgeRouter: the fake replays a recorded transcript, and the apply step
+    runs against a fake session.
+  * **Not done here**: a VyOS container's check of the command sets' syntax. This sandbox has no Docker,
+    so the check could not be run (see the card's notes for the command that would do it).
+"""
+
+import asyncio
+import os
+import unittest
+from unittest import mock
+
+import tests.util  # noqa: F401  (puts agent/ on the path)
+
+import edgeos
+import edgeos_access as access
+import edgeos_apply as apply_
+import edgeos_config as cfg
+import edgeos_flags as flags
+import edgeos_guard as guard
+import edgeos_own as own
+import edgeos_seed as seed
+import edgeos_translate as translate
+
+# The flags of every feature, so a test can turn one on without naming the others.
+ALL_ON = {name["env"]: "1" for name in flags.FEATURES.values()}
+
+
+def env(**extra):
+    """An environment with the given feature flags on."""
+    out = dict(ALL_ON)
+    out.update(extra)
+    return out
+
+
+# A small config with one of everything.
+CONFIG = {
+    "networks": [
+        {"name": "Personal", "vlan": 20, "ip_subnet": "10.0.2.2/25", "interface": "eth1",
+         "dhcpd_enabled": True, "dhcpd_start": "10.0.2.10", "dhcpd_stop": "10.0.2.75",
+         "dhcpd_gateway": "10.0.2.2", "dhcpd_dns_1": "10.0.1.6", "dhcpd_leasetime": 86400,
+         "dhcpd_static_mappings": [{"name": "Printer1", "ip": "10.0.2.38",
+                                    "mac": "48:45:e6:18:3d:ce"}]},
+    ],
+    "dns": {"listen_on": ["eth1.20"]},
+    "wan": {"mode": "dhcp"},
+    "port_forwards": [{"name": "Plex", "forwarding_port": 32400, "forwarding_ip": "10.0.1.6",
+                       "protocol": "tcp_udp"}],
+    "routes": [{"static-route_network": "10.9.0.0/24", "static-route_nexthop": "10.0.1.2"}],
+    "nat": {"masquerade": True, "interface": "eth0"},
+    "firewall": [{"name": "allow the LAN", "action": "ALLOW", "protocol": "ALL", "ruleset": "WAN_IN",
+                  "source": "10.0.1.0/27"}],
+}
+
+
+class FlagsTest(unittest.TestCase):
+    """The feature flags: every one off by default."""
+
+    def test_every_feature_is_off_by_default(self):
+        state = flags.state({})
+        self.assertEqual(state["enabled"], [])
+        self.assertEqual(sorted(state["disabled"]), sorted(flags.FEATURE_NAMES))
+        for name in flags.FEATURE_NAMES:
+            self.assertFalse(state["features"][name]["on"], name)
+
+    def test_one_flag_turns_one_feature_on(self):
+        state = flags.state({"EDGEOS_FEATURE_STATIC_ROUTES": "1"})
+        self.assertEqual(state["enabled"], ["static_routes"])
+        self.assertNotIn("firewall", state["enabled"])
+
+    def test_nothing_else_turns_a_feature_on(self):
+        for value in ("0", "", "yes please", "true-ish", "2", "on"):
+            self.assertEqual(flags.state({"EDGEOS_FEATURE_NAT": value})["enabled"], [], value)
+
+    def test_the_apply_switch_alone_does_nothing(self):
+        self.assertFalse(flags.apply_enabled({"EDGEOS_APPLY": "1"}))
+        self.assertFalse(flags.apply_enabled({"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_NAT": "0"}))
+
+    def test_the_apply_switch_and_a_feature_together_arm_the_push(self):
+        self.assertTrue(flags.apply_enabled({"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_NAT": "1"}))
+
+    def test_the_unsupported_list_names_the_reason_and_the_evidence(self):
+        report = flags.unsupported_report()
+        for name in ("dpi", "ips", "zone_firewall", "teleport", "per_client_qos"):
+            self.assertIn(name, report)
+            self.assertIn("unsupported by hardware/OS", report[name]["reason"])
+            self.assertTrue(report[name]["evidence"])
+
+    def test_refuse_says_unsupported_by_hardware(self):
+        message = flags.refuse("dpi")
+        self.assertIn("unsupported by hardware/OS", message)
+        self.assertIn("Traffic Analysis", message)
+
+    def test_refuse_of_an_unknown_feature_is_an_error(self):
+        with self.assertRaises(KeyError):
+            flags.refuse("no such feature")
+
+
+class OwnershipTest(unittest.TestCase):
+    """The ownership model: what the agent may write, and what it must leave alone."""
+
+    def test_a_rule_in_the_range_with_the_tag_is_the_agents_own(self):
+        self.assertTrue(own.owns(5000, "dragoman: something"))
+        self.assertTrue(own.owns(5200, "dragoman: Plex"))
+
+    def test_a_rule_below_the_range_is_not_the_agents_own(self):
+        self.assertFalse(own.owns(1, "dragoman: something"))
+        self.assertFalse(own.owns(4999, "dragoman: something"))
+
+    def test_a_rule_above_the_range_is_not_the_agents_own(self):
+        self.assertFalse(own.owns(10000, "dragoman: something"))
+
+    def test_a_rule_without_the_tag_is_not_the_agents_own(self):
+        self.assertFalse(own.owns(5000, "the router's own rule"))
+        self.assertFalse(own.owns(5000, ""))
+        self.assertFalse(own.owns(5000, None))
+
+    def test_a_hand_made_rule_with_a_high_number_is_not_the_agents_own(self):
+        # The number alone is not enough: the tag is the other half.
+        self.assertFalse(own.owns(5000, "an admin's rule, numbered high by hand"))
+
+    def test_the_reason_names_the_missing_mark(self):
+        self.assertIn("below the agent's range", own.foreign(12, "dragoman: x"))
+        self.assertIn("carries no", own.foreign(5000, "no tag"))
+
+    def test_a_named_object_is_owned_by_its_description(self):
+        # A DHCP scope is named, not numbered: the tag in the description is what owns it. The router's
+        # own scopes are named by hand (`LAN`, `GuestLAN`) and carry no tag.
+        self.assertTrue(own.owns("dragoman:vlan20", "dragoman: Personal", "dhcp_scope"))
+        self.assertFalse(own.owns("LAN", "the LAN", "dhcp_scope"))
+
+    def test_a_named_object_without_the_tag_is_not_the_agents_own(self):
+        self.assertIn("carries no", own.foreign("LAN", "the LAN", "dhcp_scope"))
+
+    def test_check_writable_refuses_a_foreign_object(self):
+        with self.assertRaises(own.NotOwned):
+            own.check_writable({"kind": "firewall_rule", "number": "1", "description": "the router's own"})
+
+    def test_check_writable_lets_the_agents_own_through(self):
+        item = {"kind": "firewall_rule", "number": "5000", "description": "dragoman: mine"}
+        self.assertIs(own.check_writable(item), item)
+
+    def test_owned_objects_splits_the_agents_own_from_the_rest(self):
+        objects = [
+            {"kind": "firewall_rule", "number": "5000", "description": "dragoman: mine"},
+            {"kind": "firewall_rule", "number": "1", "description": "allow established sessions"},
+            {"kind": "nat_rule", "number": "5000", "description": "masquerade for the WAN"},
+        ]
+        mine, theirs = own.owned_objects(objects)
+        self.assertEqual([o["number"] for o in mine], ["5000"])
+        self.assertEqual(len(theirs), 2)
+
+    def test_the_agents_numbers_are_in_the_agents_range(self):
+        for kind, offset in (("firewall_rule", 0), ("nat_rule", 100), ("port_forward", 200)):
+            number = own.number_for(kind, 0)
+            self.assertTrue(own.in_range(number), (kind, number))
+
+    def test_the_agents_numbers_do_not_collide(self):
+        numbers = [own.number_for(kind, index)
+                   for kind in ("firewall_rule", "nat_rule", "port_forward")
+                   for index in range(5)]
+        self.assertEqual(len(numbers), len(set(numbers)))
+
+    def test_the_numbers_run_out_before_the_agents_range_does(self):
+        with self.assertRaises(ValueError):
+            own.number_for("firewall_rule", 9999)
+
+    def test_a_drift_is_reported(self):
+        running = [{"kind": "firewall_rule", "number": "5000", "description": "dragoman: mine",
+                    "fields": {"action": "accept"}}]
+        wanted = [{"kind": "firewall_rule", "number": "5000", "description": "dragoman: mine",
+                   "fields": {"action": "drop"}}]
+        differences = own.drift(running, wanted)
+        self.assertEqual(len(differences), 1)
+        self.assertEqual(differences[0]["change"], "changed")
+        self.assertEqual(differences[0]["fields"]["action"], ("accept", "drop"))
+
+    def test_a_missing_object_is_a_drift(self):
+        wanted = [{"kind": "firewall_rule", "number": "5000", "description": "dragoman: mine",
+                   "fields": {"action": "accept"}}]
+        differences = own.drift([], wanted)
+        self.assertEqual(differences[0]["change"], "missing")
+
+    def test_no_drift_when_the_router_already_runs_what_the_agent_wants(self):
+        item = [{"kind": "firewall_rule", "number": "5000", "description": "dragoman: mine",
+                 "fields": {"action": "accept"}}]
+        self.assertEqual(own.drift(item, item), [])
+
+    def test_a_drift_blocks_the_push(self):
+        differences = [{"kind": "firewall_rule", "number": "5000", "change": "changed"}]
+        with self.assertRaises(own.Drift):
+            own.check_drift(differences)
+
+    def test_the_owner_may_override_the_drift(self):
+        differences = [{"kind": "firewall_rule", "number": "5000", "change": "changed"}]
+        self.assertFalse(own.check_drift(differences, override=True))
+
+    def test_no_drift_blocks_nothing(self):
+        self.assertFalse(own.check_drift([]))
+
+
+class GuardTest(unittest.TestCase):
+    """The lock-out guard: the four things that may never change."""
+
+    def test_the_wans_addressing_is_refused(self):
+        with self.assertRaises(guard.LockOut) as caught:
+            guard.check(("interfaces", ("ethernet", "eth0")), {"address": "10.9.9.9/24"})
+        self.assertIn("WAN", str(caught.exception))
+
+    def test_the_wans_description_may_change(self):
+        # The guard holds the addressing, not the interface's own description.
+        guard.check(("interfaces", ("ethernet", "eth0")), {"description": "the WAN"})
+
+    def test_the_management_address_is_refused(self):
+        with self.assertRaises(guard.LockOut) as caught:
+            guard.check(("interfaces", ("ethernet", "eth1")), {"address": "10.0.1.1/27"})
+        self.assertIn("management access", str(caught.exception))
+
+    def test_a_vlan_on_the_management_interface_is_not_the_management_path(self):
+        # The VLANs on eth1 are normal networks and may be managed.
+        guard.check(("interfaces", ("ethernet", "eth1"), ("vif", "20")), {"address": "10.0.2.2/25"})
+
+    def test_the_ssh_service_is_refused(self):
+        with self.assertRaises(guard.LockOut) as caught:
+            guard.check(("service", "ssh"), {"port": "2222"})
+        self.assertIn("SSH service", str(caught.exception))
+
+    def test_the_logins_are_refused(self):
+        with self.assertRaises(guard.LockOut) as caught:
+            guard.check(("system", "login", ("user", "dragoman")), {"level": "admin"})
+        self.assertIn("logins", str(caught.exception))
+
+    def test_the_default_route_is_refused(self):
+        with self.assertRaises(guard.LockOut) as caught:
+            guard.check(("system", "static-route"), {"destination": "0.0.0.0/0",
+                                                     "next-hop": "10.0.1.254"})
+        self.assertIn("default route", str(caught.exception))
+
+    def test_an_ordinary_static_route_is_allowed(self):
+        guard.check(("system", "static-route"), {"destination": "10.9.0.0/24", "next-hop": "10.0.1.2"})
+
+    def test_the_management_dhcp_scope_is_refused(self):
+        old = guard.MGMT_ADDRESS
+        guard.MGMT_ADDRESS = "10.0.1.1/27"
+        try:
+            with self.assertRaises(guard.LockOut) as caught:
+                guard.check(("service", "dhcp-server", ("shared-network-name", "LAN"),
+                             ("subnet", "10.0.1.0/27")), {"default-router": "10.0.1.254"})
+            self.assertIn("management VLAN", str(caught.exception))
+        finally:
+            guard.MGMT_ADDRESS = old
+
+    def test_another_scope_is_not_the_management_scope(self):
+        old = guard.MGMT_ADDRESS
+        guard.MGMT_ADDRESS = "10.0.1.1/27"
+        try:
+            guard.check(("service", "dhcp-server", ("shared-network-name", "GuestLAN"),
+                         ("subnet", "10.0.3.0/25")), {"default-router": "10.0.3.2"})
+        finally:
+            guard.MGMT_ADDRESS = old
+
+    def test_the_summary_says_what_is_held(self):
+        summary = guard.protected_summary()
+        self.assertEqual(summary["wan_addressing"], "not changed")
+        self.assertEqual(summary["management_address"], "not changed")
+        self.assertEqual(summary["ssh_service"], "not changed")
+        self.assertEqual(summary["management_dhcp_scope"], "not changed")
+        self.assertEqual(summary["default_route"], "not changed")
+
+
+class TranslatorTest(unittest.TestCase):
+    """The translator: the controller's config into the EdgeOS commands."""
+
+    def test_with_every_flag_off_nothing_is_rendered(self):
+        result = translate.translate(CONFIG, {})
+        self.assertEqual(result["changes"], [])
+        self.assertEqual(result["refused"], [])
+
+    def test_with_the_flags_off_the_features_are_named(self):
+        result = translate.translate(CONFIG, {})
+        self.assertEqual(len(result["features"]["disabled"]), len(flags.FEATURE_NAMES))
+
+    def test_one_feature_renders_only_that_feature(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_STATIC_ROUTES": "1"})
+        self.assertEqual([c.feature for c in result["changes"]], ["static_routes"])
+
+    def test_the_network_becomes_a_vif(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_NETWORKS": "1"})
+        commands = translate.commands_of(result["changes"])
+        self.assertIn("set interfaces ethernet eth1 vif 20 address '10.0.2.2/25'", commands)
+
+    def test_the_dhcp_scope_becomes_a_shared_network_name(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_DHCP": "1"})
+        commands = translate.commands_of(result["changes"])
+        self.assertTrue(any("shared-network-name 'dragoman:vlan20'" in c for c in commands))
+        self.assertTrue(any("start '10.0.2.10' stop '10.0.2.75'" in c for c in commands))
+
+    def test_the_static_mapping_becomes_a_static_mapping(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_DHCP": "1"})
+        commands = translate.commands_of(result["changes"])
+        self.assertTrue(any("static-mapping 'dragoman:Printer1' mac-address '48:45:e6:18:3d:ce'" in c
+                            for c in commands))
+
+    def test_the_dns_forwarding_becomes_a_listen_on(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_DNS": "1"})
+        commands = translate.commands_of(result["changes"])
+        self.assertIn("set service dns forwarding listen-on 'eth1.20'", commands)
+
+    def test_the_port_forward_becomes_a_rule(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_PORT_FORWARDS": "1"})
+        commands = translate.commands_of(result["changes"])
+        self.assertTrue(any(c.startswith("set port-forward rule 5200 ") for c in commands))
+
+    def test_the_masquerade_becomes_a_nat_rule(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_NAT": "1"})
+        commands = translate.commands_of(result["changes"])
+        self.assertIn("set service nat rule 5100 type 'masquerade'", commands)
+
+    def test_the_firewall_policy_becomes_a_rule_set(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_FIREWALL": "1"})
+        commands = translate.commands_of(result["changes"])
+        self.assertIn("set firewall name WAN_IN rule 5000 action 'accept'", commands)
+
+    def test_the_static_route_becomes_a_static_route(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_STATIC_ROUTES": "1"})
+        commands = translate.commands_of(result["changes"])
+        self.assertIn("set system static-route destination '10.9.0.0/24'", commands)
+
+    def test_the_wan_is_refused_by_the_guard(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_WAN": "1"})
+        self.assertEqual(result["changes"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertEqual(result["refused"][0]["kind"], "lock-out")
+        self.assertIn("WAN", result["refused"][0]["reason"])
+
+    def test_a_static_wan_is_refused_with_the_reason(self):
+        config = dict(CONFIG, wan={"mode": "static"})
+        result = translate.translate(config, {"EDGEOS_FEATURE_WAN": "1"})
+        self.assertIn("cannot be fixed from outside", result["refused"][0]["reason"])
+
+    def test_every_rendered_change_is_the_agents_own(self):
+        result = translate.translate(CONFIG, env())
+        for change in result["changes"]:
+            if change.number is None:
+                continue
+            self.assertTrue(own.owns(change.number, change.description, change.kind),
+                            (change.kind, change.number, change.description))
+
+    def test_the_agents_rules_are_numbered_from_5000(self):
+        result = translate.translate(CONFIG, env())
+        numbers = [c.number for c in result["changes"]
+                   if c.kind in ("firewall_rule", "nat_rule", "port_forward")]
+        for number in numbers:
+            self.assertTrue(own.in_range(number), number)
+
+    def test_every_rendered_description_carries_the_tag(self):
+        result = translate.translate(CONFIG, env())
+        for change in result["changes"]:
+            if change.description:
+                self.assertTrue(change.description.startswith(own.TAG), change.description)
+
+    def test_a_config_the_agent_does_not_understand_is_a_refusal(self):
+        config = dict(CONFIG, networks=[{"name": "broken", "vlan": 20, "ip_subnet": "not an address"}])
+        result = translate.translate(config, {"EDGEOS_FEATURE_NETWORKS": "1"})
+        self.assertEqual(result["changes"], [])
+        self.assertEqual(len(result["refused"]), 1)
+
+    def test_a_half_a_port_forward_is_refused(self):
+        config = dict(CONFIG, port_forwards=[{"name": "Plex", "forwarding_port": 32400}])
+        result = translate.translate(config, {"EDGEOS_FEATURE_PORT_FORWARDS": "1"})
+        self.assertEqual(result["changes"], [])
+        self.assertIn("half a rule", result["refused"][0]["reason"])
+
+    def test_a_half_a_dhcp_mapping_is_refused(self):
+        config = dict(CONFIG, networks=[dict(CONFIG["networks"][0],
+                                             dhcpd_static_mappings=[{"name": "no mac", "ip": "10.0.2.38"}])])
+        result = translate.translate(config, {"EDGEOS_FEATURE_DHCP": "1"})
+        self.assertEqual(result["changes"], [])
+        self.assertIn("half a mapping", result["refused"][0]["reason"])
+
+    def test_an_unknown_firewall_action_is_refused(self):
+        config = dict(CONFIG, firewall=[{"name": "x", "action": "MAYBE", "ruleset": "WAN_IN"}])
+        result = translate.translate(config, {"EDGEOS_FEATURE_FIREWALL": "1"})
+        self.assertEqual(result["changes"], [])
+        self.assertIn("accept, drop or reject", result["refused"][0]["reason"])
+
+    def test_an_unknown_rule_set_is_refused(self):
+        config = dict(CONFIG, firewall=[{"name": "x", "action": "ALLOW", "ruleset": "WAN_OUT"}])
+        result = translate.translate(config, {"EDGEOS_FEATURE_FIREWALL": "1"})
+        self.assertEqual(result["changes"], [])
+        self.assertIn("WAN_IN", result["refused"][0]["reason"])
+
+    def test_the_default_route_is_refused_by_the_guard(self):
+        config = dict(CONFIG, routes=[{"static-route_network": "0.0.0.0/0",
+                                        "static-route_nexthop": "10.0.1.254"}])
+        result = translate.translate(config, {"EDGEOS_FEATURE_STATIC_ROUTES": "1"})
+        self.assertEqual(result["changes"], [])
+        self.assertEqual(result["refused"][0]["kind"], "lock-out")
+        self.assertIn("default route", result["refused"][0]["reason"])
+
+    def test_the_unsupported_list_is_in_the_result(self):
+        result = translate.translate(CONFIG, env())
+        self.assertIn("dpi", result["unsupported"])
+        self.assertIn("unsupported by hardware/OS", result["unsupported"]["dpi"]["reason"])
+
+    def test_the_diff_is_empty_when_the_router_already_runs_what_is_wanted(self):
+        result = translate.translate(CONFIG, env())
+        running = [{"kind": c.kind, "number": c.number, "description": c.description,
+                    "fields": c.fields} for c in result["changes"]]
+        self.assertEqual(translate.diff(result["changes"], running), [])
+
+    def test_the_diff_reports_a_hand_made_change(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_FIREWALL": "1"})
+        change = result["changes"][0]
+        running = [{"kind": change.kind, "number": change.number, "description": change.description,
+                    "fields": {"action": "drop"}}]
+        differences = translate.diff(result["changes"], running)
+        self.assertEqual(differences[0]["change"], "changed")
+        with self.assertRaises(own.Drift):
+            translate.check_drift(differences)
+        self.assertFalse(translate.check_drift(differences, override=True))
+
+
+class GeneratedSyntaxTest(unittest.TestCase):
+    """The generated commands, checked against the router's own parser.
+
+    The command sets are rendered as the router's configuration text and parsed back with the parser of
+    agent/edgeos_config.py. A command set that does not parse is a command set the router would refuse.
+
+    The rendering is done the way the router writes its own configuration (the capture of 2026-12-24):
+    a block opens with its keyword and its name, and its lines are inside it.
+    """
+
+    def _as_configuration(self, changes):
+        """The changes as the router's configuration text.
+
+        The changes carry the path they go to, so the tree is built from the paths and the leaves are
+        the command sets' own `key value` pairs. This is the shape the router's `show configuration`
+        has, and the shape the parser reads.
+
+        A block with a name of its own (a `vif 20`, a `rule 5000`) is written the way the router
+        writes it: the keyword, the name, and the braces.
+        """
+        tree = {}
+        for change in changes:
+            node = tree
+            for step in change.path:
+                key = step[0] if isinstance(step, tuple) else step
+                name = step[1] if isinstance(step, tuple) else None
+                if name is not None:
+                    node = node.setdefault(f"{key} {name}", {})
+                else:
+                    node = node.setdefault(key, {})
+            for key, value in change.fields.items():
+                if isinstance(value, dict):
+                    node.setdefault(key, {}).update(value)
+                else:
+                    node[key] = value
+
+        def render(node, indent=0):
+            out = []
+            pad = "    " * indent
+            for key, value in node.items():
+                if isinstance(value, dict):
+                    # A block with a name of its own: the router writes the keyword and the name on the
+                    # same line (`start 10.0.2.10 { stop 10.0.2.75 }`, `rule 5000 { ... }`).
+                    out.append(f"{pad}{key} {{")
+                    out.extend(render(value, indent + 1))
+                    out.append(f"{pad}}}")
+                else:
+                    out.append(f"{pad}{key} {value}")
+            return out
+
+        return "\n".join(render(tree)) + "\n"
+
+    def test_the_generated_command_sets_parse(self):
+        result = translate.translate(CONFIG, env())
+        text = self._as_configuration(result["changes"])
+        tree = cfg.parse(text)
+        self.assertIsNotNone(tree.child("interfaces"))
+        self.assertIsNotNone(tree.child("service"))
+        self.assertIsNotNone(tree.child("port-forward"))
+        self.assertIsNotNone(tree.child("firewall"))
+        self.assertIsNotNone(tree.child("system"))
+
+    def test_the_generated_networks_are_read_back_as_the_vifs_they_should_be(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_NETWORKS": "1"})
+        tree = cfg.parse(self._as_configuration(result["changes"]))
+        node = tree.find(("interfaces", ("ethernet", "eth1"), ("vif", "20")))
+        self.assertIsNotNone(node)
+        self.assertEqual(node.value_of("address"), "10.0.2.2/25")
+        self.assertEqual(node.value_of("description"), "dragoman: Personal")
+
+    def test_the_generated_dhcp_scope_is_read_back(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_DHCP": "1"})
+        tree = cfg.parse(self._as_configuration(result["changes"]))
+        node = tree.find(("service", "dhcp-server", ("shared-network-name", "dragoman:vlan20"),
+                          ("subnet", "10.0.2.0/25")))
+        self.assertIsNotNone(node)
+        self.assertEqual(node.value_of("default-router"), "10.0.2.2")
+        start = node.block_of("start")
+        self.assertEqual(start.value_of("stop"), "10.0.2.75")
+
+    def test_the_generated_firewall_rule_is_read_back(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_FIREWALL": "1"})
+        tree = cfg.parse(self._as_configuration(result["changes"]))
+        node = tree.find(("firewall", ("name", "WAN_IN"), ("rule", "5000")))
+        self.assertIsNotNone(node)
+        self.assertEqual(node.value_of("action"), "accept")
+        self.assertEqual(node.value_of("description"), "dragoman: allow the LAN")
+
+    def test_the_generated_port_forward_is_read_back(self):
+        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_PORT_FORWARDS": "1"})
+        tree = cfg.parse(self._as_configuration(result["changes"]))
+        node = tree.find(("port-forward", ("rule", "5200")))
+        self.assertIsNotNone(node)
+        forward = node.block_of("forward-to")
+        self.assertEqual(forward.value_of("address"), "10.0.1.6")
+        self.assertEqual(forward.value_of("port"), "32400")
+
+    def test_the_generated_commands_do_not_touch_the_routers_own_objects(self):
+        # The router's own rules are numbered 1 and 2 and have no tag: nothing the agent generates may
+        # name them.
+        result = translate.translate(CONFIG, env())
+        for change in result["changes"]:
+            for command in change.commands:
+                self.assertNotIn("rule 1 ", command)
+                self.assertNotIn("rule 2 ", command)
+
+    def test_the_routers_own_configuration_is_unchanged_by_the_generated_commands(self):
+        # The router's captured configuration is read back and the seed is the same as before: the
+        # translator touches nothing by itself.
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "edgeos",
+                               "show-configuration.txt")) as fh:
+            text = fh.read()
+        before = seed.seed(text)
+        translate.translate(CONFIG, env())
+        after = seed.seed(text)
+        self.assertEqual(before, after)
+
+
+class ApplyTest(unittest.TestCase):
+    """The atomic apply: the transaction, the verification, the confirm and the save."""
+
+    def test_the_transaction_uses_the_wrapper(self):
+        script = apply_.wrapper_script(["set interfaces ethernet eth1 vif 20 address '10.0.2.2/25'"], 5)
+        # The wrapper is called through a shell function, so the line stays readable in the router's log.
+        self.assertIn("/opt/vyatta/sbin/vyatta-cfg-cmd-wrapper", script)
+        self.assertIn("cw begin", script)
+        self.assertIn("cw commit-confirm 5", script)
+        self.assertIn("cw end", script)
+
+    def test_every_set_is_guarded(self):
+        script = apply_.wrapper_script(["set a b", "set c d"], 5)
+        self.assertEqual(script.count("|| { cw end; exit 2; }"), 2)
+
+    def test_a_failed_step_ends_the_transaction(self):
+        script = apply_.wrapper_script(["set a b"], 5)
+        self.assertIn("cw set a b || { cw end; exit 2; }", script)
+
+    def test_the_delete_command_is_rendered_from_the_path(self):
+        self.assertEqual(apply_.delete_command(("port-forward", ("rule", "5200"))),
+                         "delete port-forward rule 5200")
+
+    def test_the_confirm_script_confirms(self):
+        script = apply_.confirm_script()
+        self.assertIn("cw confirm", script)
+        self.assertIn("cw begin", script)
+
+    def test_the_save_is_left_to_the_operator(self):
+        # vyatta-save-config.pl asks for a password on the router's terminal: the agent cannot type it.
+        self.assertIn("vyatta-save-config.pl", apply_.save_script())
+        self.assertNotIn("vyatta-cfg-cmd-wrapper", apply_.save_script())
+
+    def test_the_apply_does_nothing_when_there_is_nothing_to_do(self):
+        applier = apply_.Applier(None)
+        result = asyncio.run(applier.apply([]))
+        self.assertFalse(result["changed"])
+        self.assertFalse(result["confirmed"])
+
+    def _session(self, answers, asked=None):
+        """A fake session that answers from a dict and records what it was asked."""
+
+        class Fake:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def run(self, command, timeout=None):
+                if asked is not None:
+                    asked.append(command)
+                for needle, answer in answers.items():
+                    if needle in command:
+                        return answer
+                return ("", "", 0)
+
+        return Fake()
+
+    def _factory(self, answers, asked=None):
+        return lambda: self._session(answers, asked)
+
+    def test_a_good_push_is_committed_confirmed_and_not_saved(self):
+        asked = []
+        answers = {
+            "show version": ("Version: v3.0.1", "", 0),
+            "ping count 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
+            "nslookup": ("Name: localhost\nAddress: 127.0.0.1", "", 0),
+            "cw confirm": ("", "", 0),
+        }
+        applier = apply_.Applier(self._factory(answers, asked), gateway="10.0.1.254")
+        result = asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+        self.assertTrue(result["changed"])
+        self.assertTrue(result["confirmed"])
+        self.assertFalse(result["saved"])
+        self.assertEqual(len(result["checks"]), 3)
+        self.assertTrue(all(check["ok"] for check in result["checks"]))
+        # The transaction was sent, and the confirm after it.
+        self.assertTrue(any("commit-confirm" in command for command in asked))
+        self.assertTrue(any("cw confirm" in command for command in asked))
+
+    def test_a_failed_management_session_is_not_confirmed(self):
+        # The transaction's session works; the verification's new session does not. That is the case
+        # the check is for: the change is committed, and the agent cannot reach the router any more.
+        opened = []
+
+        class Session:
+            def __init__(self, broken):
+                self.broken = broken
+
+            async def __aenter__(self):
+                if self.broken:
+                    raise OSError("the session could not be opened")
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def run(self, command, timeout=None):
+                if "commit-confirm" in command:
+                    return ("", "", 0)
+                return ("Version: v3.0.1", "", 0)
+
+        def factory():
+            # The first session is the transaction's; every one after it is the verification's.
+            broken = len(opened) > 0
+            opened.append(True)
+            return Session(broken)
+
+        applier = apply_.Applier(factory, gateway="10.0.1.254")
+        with self.assertRaises(apply_.NotConfirmed) as caught:
+            asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+        self.assertIn("not confirmed", str(caught.exception))
+        # The checks say which one failed.
+        failed = [check for check in caught.exception.checks if check["ok"] is False]
+        self.assertTrue(failed)
+        self.assertEqual(failed[0]["check"], "management_session")
+
+    def test_a_failed_wan_ping_is_not_confirmed(self):
+        asked = []
+        answers = {
+            "show version": ("Version: v3.0.1", "", 0),
+            "ping count 3": ("100% packet loss", "", 1),
+            "nslookup": ("Name: localhost\nAddress: 127.0.0.1", "", 0),
+        }
+        applier = apply_.Applier(self._factory(answers, asked), gateway="10.0.1.254")
+        with self.assertRaises(apply_.NotConfirmed):
+            asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+        self.assertFalse(any("cw confirm" in command for command in asked))
+
+    def test_a_failed_dns_lookup_is_not_confirmed(self):
+        asked = []
+        answers = {
+            "show version": ("Version: v3.0.1", "", 0),
+            "ping count 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
+            "nslookup": ("** server can't find localhost", "", 1),
+        }
+        applier = apply_.Applier(self._factory(answers, asked), gateway="10.0.1.254")
+        with self.assertRaises(apply_.NotConfirmed):
+            asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+        self.assertFalse(any("cw confirm" in command for command in asked))
+
+    # --- what the review of 2026-12-25 found --------------------------------------------------------------
+    def test_a_refused_commit_confirm_is_not_a_success(self):
+        # The script's exit status is its last command's. `commit-confirm` is guarded like every `set`, so a
+        # router that refuses it ends the script with a status the agent reads as a refusal.
+        script = apply_.wrapper_script(["set a b"], 5)
+        self.assertIn("cw commit-confirm 5 || { cw end; exit 3; }", script)
+        self.assertIn("exit 3", apply_.confirm_script())
+
+    def test_a_script_that_exits_three_is_a_refused_push_not_a_confirmed_one(self):
+        answers = {"cw begin": ("", "commit-confirm: unknown command", 3)}
+        applier = apply_.Applier(self._factory(answers), gateway="10.0.1.254")
+        with self.assertRaises(apply_.ApplyRefused):
+            asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+
+    def test_the_ping_is_read_from_the_real_summary_line(self):
+        real = ("PING 10.0.1.254 (10.0.1.254) 56(84) bytes of data.\n64 bytes from 10.0.1.254: icmp_seq=1 ttl=64 "
+                "time=0.4 ms\n\n--- 10.0.1.254 ping statistics ---\n3 packets transmitted, 3 received, 0% packet "
+                "loss, time 2003ms\n")
+        self.assertEqual(apply_._ping_received(real), 3)
+        self.assertEqual(apply_._ping_received("3 packets transmitted, 0 received, 100% packet loss"), 0)
+        self.assertEqual(apply_._ping_received("ping: unknown host"), 0)
+
+    def test_a_push_is_confirmed_on_the_real_ping_output(self):
+        answers = {
+            "show version": ("Version: v3.0.1", "", 0),
+            "ping count 3": ("--- gw ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss", "", 0),
+            "nslookup": ("Name: localhost\nAddress: 127.0.0.1", "", 0),
+        }
+        applier = apply_.Applier(self._factory(answers), gateway="10.0.1.254")
+        result = asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+        self.assertTrue(result["confirmed"])
+
+    def test_a_ping_that_got_nothing_back_is_not_confirmed(self):
+        answers = {
+            "show version": ("Version: v3.0.1", "", 0),
+            "ping count 3": ("3 packets transmitted, 0 received, 100% packet loss", "", 0),
+            "nslookup": ("Name: localhost\nAddress: 127.0.0.1", "", 0),
+        }
+        applier = apply_.Applier(self._factory(answers), gateway="10.0.1.254", tries=1)
+        with self.assertRaises(apply_.NotConfirmed):
+            asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+
+    def test_a_confirm_that_would_come_after_the_routers_own_timer_is_not_sent(self):
+        asked = []
+        answers = {
+            "show version": ("Version: v3.0.1", "", 0),
+            "ping count 3": ("3 packets transmitted, 3 received", "", 0),
+            "nslookup": ("Name: localhost\nAddress: 127.0.0.1", "", 0),
+        }
+        applier = apply_.Applier(self._factory(answers, asked), gateway="10.0.1.254", minutes=5)
+        clock = iter([0.0, 400.0, 400.0, 400.0, 400.0])
+        with mock.patch.object(apply_, "_now", lambda: next(clock)):
+            with self.assertRaises(apply_.NotConfirmed):
+                asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+        self.assertFalse(any("cw confirm" in command for command in asked))
+
+    def test_a_refused_transaction_is_not_committed(self):
+        answers = {"cw begin": ("", "Error: the transaction was refused", 2)}
+        applier = apply_.Applier(self._factory(answers))
+        with self.assertRaises(apply_.ApplyRefused):
+            asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+
+    def test_the_report_says_what_was_checked(self):
+        asked = []
+        answers = {
+            "show version": ("Version: v3.0.1", "", 0),
+            "ping count 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
+            "nslookup": ("Address: 127.0.0.1", "", 0),
+        }
+        applier = apply_.Applier(self._factory(answers, asked), gateway="10.0.1.254")
+        result = asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+        report = apply_.report(result)
+        self.assertTrue(report["confirmed"])
+        self.assertEqual(len(report["checks"]), 3)
+        self.assertIn("save_command", report)
+
+    def test_is_confirmed_ignores_a_check_that_was_not_run(self):
+        self.assertTrue(apply_.is_confirmed([{"ok": True}, {"ok": None}]))
+        self.assertFalse(apply_.is_confirmed([{"ok": True}, {"ok": False}]))
+
+
+class AccessTest(unittest.TestCase):
+    """The least-privilege login: what the agent needs, and what the code enforces."""
+
+    def test_edgeos_has_two_roles(self):
+        self.assertEqual(access.ROLES, ("admin", "operator"))
+
+    def test_an_operator_cannot_show_the_configuration(self):
+        self.assertFalse(access.ROLE_CAN["operator"]["show configuration"])
+        self.assertFalse(access.ROLE_CAN["operator"]["change the configuration"])
+
+    def test_an_admin_can(self):
+        self.assertTrue(access.ROLE_CAN["admin"]["show configuration"])
+        self.assertTrue(access.ROLE_CAN["admin"]["change the configuration"])
+
+    def test_the_agent_logs_in_as_admin_and_says_why(self):
+        self.assertEqual(access.AGENT_ROLE, "admin")
+        self.assertIn("only two roles", access.AGENT_ROLE_REASON)
+        self.assertIn("show configuration", access.AGENT_ROLE_REASON)
+
+    def test_the_read_allow_list_holds_only_reads(self):
+        for command in access.READ_COMMANDS:
+            self.assertFalse(access.is_write(command), command)
+
+    def test_a_write_command_is_recognised(self):
+        for command in ("set interfaces ethernet eth1 address 10.0.1.1/27",
+                        "delete port-forward rule 5200",
+                        "commit", "commit-confirm 5", "save", "configure"):
+            self.assertTrue(access.is_write(command), command)
+
+    def test_the_read_check_refuses_a_write(self):
+        with self.assertRaises(ValueError):
+            access.check_read("set interfaces ethernet eth1 address 10.0.1.1/27")
+
+    def test_the_read_check_lets_a_read_through(self):
+        self.assertEqual(access.check_read("show configuration"), "show configuration")
+
+    def test_the_read_allow_list_and_the_backends_agree(self):
+        self.assertEqual(set(access.READ_COMMANDS), set(edgeos.ALLOWED))
+
+    def test_the_write_allow_list_covers_what_the_translator_writes(self):
+        result = translate.translate(CONFIG, env())
+        for change in result["changes"]:
+            access.check_writable(change.path)
+
+    def test_a_path_outside_the_write_allow_list_is_refused(self):
+        with self.assertRaises(ValueError):
+            access.check_writable(("system", "login", ("user", "dragoman")))
+
+    def test_the_wan_interface_is_not_on_the_write_allow_list(self):
+        # The WAN's addressing is the guard's, and the write allow-list agrees: there is no path to it.
+        self.assertFalse(access.writable(("interfaces", ("ethernet", "eth0"))))
+
+    def test_the_management_interface_is_not_on_the_write_allow_list(self):
+        self.assertFalse(access.writable(("interfaces", ("ethernet", "eth1"))))
+
+    def test_a_vlan_is_on_the_write_allow_list(self):
+        self.assertTrue(access.writable(("interfaces", ("ethernet", "eth1"), ("vif", "20"))))
+
+    def test_only_a_key_is_allowed(self):
+        self.assertEqual(access.check_auth("key"), "key")
+        for method in ("password", "keyboard-interactive", "none"):
+            with self.assertRaises(ValueError):
+                access.check_auth(method)
+
+    def test_the_group_must_be_vyattacfg(self):
+        self.assertEqual(access.check_group("vyattacfg"), "vyattacfg")
+        with self.assertRaises(ValueError):
+            access.check_group("users")
+
+    def test_the_login_plan_says_no_password(self):
+        plan = access.login_plan({"EDGEOS_HOST": "10.0.1.1", "EDGEOS_USER": "dragoman",
+                                   "EDGEOS_KEY": "/state/edgeos_key"})
+        self.assertFalse(plan["password_used"])
+        self.assertEqual(plan["role"], "admin")
+        self.assertEqual(plan["group"], "vyattacfg")
+        self.assertEqual(plan["auth"], "key")
+
+    def test_a_world_readable_key_is_refused(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".key", delete=False) as fh:
+            fh.write("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+            path = fh.name
+        try:
+            os.chmod(path, 0o644)
+            with self.assertRaises(ValueError):
+                access.check_key(path)
+            os.chmod(path, 0o600)
+            self.assertEqual(access.check_key(path), path)
+        finally:
+            os.unlink(path)
+
+    def test_a_missing_key_is_refused(self):
+        with self.assertRaises(ValueError):
+            access.check_key("/no/such/key")
+
+    def test_a_public_key_is_not_a_private_key(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".pub", delete=False) as fh:
+            fh.write("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI\n")
+            path = fh.name
+        try:
+            self.assertFalse(access.looks_private(path))
+        finally:
+            os.unlink(path)
+
+
+class NoWriteByDefaultTest(unittest.TestCase):
+    """Nothing changes the router unless the owner says so."""
+
+    def test_the_backend_says_it_is_read_only(self):
+        # `read_only` is a property, so it has to be read off an instance: read off the class it
+        # would be the property object itself, and the assertion would pass whatever the flags
+        # say. The backend reads the flags of the environment it runs in.
+        class Fake(edgeos.EdgeOSBackend):
+            def __init__(self):
+                self.host = "10.0.1.1"
+
+        backend = Fake()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("EDGEOS_APPLY", None)
+            for feature in flags.FEATURES.values():
+                os.environ.pop(feature["env"], None)
+            self.assertTrue(backend.read_only)
+        with mock.patch.dict(os.environ, {"EDGEOS_APPLY": "1",
+                                          flags.FEATURES["nat"]["env"]: "1"}, clear=False):
+            self.assertFalse(backend.read_only)
+
+    def test_the_wan_gateway_is_found_for_the_verification(self):
+        # Without it the WAN ping was never part of a push's verification: the applier was built with no
+        # gateway, and the check said "no gateway address is known, so the check was not run".
+        route = ("Codes: K - kernel route, C - connected, S - static\n\n"
+                 "S    *> 0.0.0.0/0 [210/0] via 198.51.100.1, eth0\n"
+                 "C    *> 10.0.1.0/27 is directly connected, eth1\n")
+
+        class Fake(edgeos.EdgeOSBackend):
+            def __init__(self, text):
+                self.host = "10.0.1.1"
+                self.text = text
+
+            async def _ask(self):
+                return {"show ip route": self.text}, {}
+
+        self.assertEqual(Fake(route)._wan_gateway(), "198.51.100.1")
+        # A router whose routes could not be named (the captures redact the public next hop) has no gateway to
+        # ping, and the verification says it ran two checks.
+        self.assertIsNone(Fake("S    *> 0.0.0.0/0 [210/0] via <PUBLIC-IP>, eth0\n")._wan_gateway())
+
+    def test_the_write_modules_hold_no_client_of_their_own(self):
+        # The write path is a set of pure functions and a session wrapper: nothing here opens a
+        # connection by itself.
+        for module in (translate, apply_, guard, own, flags, access):
+            with open(module.__file__) as fh:
+                source = fh.read()
+            self.assertNotIn("asyncssh.connect", source, module.__name__)
+
+    def test_the_read_session_refuses_a_write_command(self):
+        for command in ("set interfaces ethernet eth1 address 10.0.1.1/27", "commit", "save",
+                        "delete port-forward rule 1", "configure"):
+            with self.assertRaises(edgeos.CommandRefused):
+                edgeos.check_command(command)
+
+    def test_the_read_session_lets_the_reads_through(self):
+        for command in edgeos.ALLOWED:
+            self.assertEqual(edgeos.check_command(command), command)
+
+
+if __name__ == "__main__":
+    unittest.main()

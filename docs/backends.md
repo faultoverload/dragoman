@@ -2,11 +2,14 @@
 
 A backend is the part of the agent that knows one kind of switch: it reads the switch for the inform and turns the
 controller's `system_cfg` into the switch's own configuration. The agent around it (inform, adoption, lifecycle,
-capability claims, the heartbeat) is the same for every switch. Nine exist: the simulated switch (`Ports` in
+capability claims, the heartbeat) is the same for every switch. Ten exist: the simulated switch (`Ports` in
 `agent/dragoman.py`, `DEVICE_BACKEND=sim`), the Catalyst (`agent/cisco.py`, `DEVICE_BACKEND=cisco`, `docs/cisco.md`),
 MikroTik (`agent/routeros.py`, `routeros`, `docs/routeros.md`; on SwOS Lite `agent/swos.py`, `swos`, `docs/swos.md`),
 TP-Link Easy Smart (`agent/tplink.py`, `tplink`, `docs/tplink.md`), the read-only Horaco (`agent/horaco.py`, `horaco`, `docs/horaco.md`), Juniper (`agent/junos.py`, `junos`, `docs/junos.md`),
-the read-only Brocade and Ruckus ICX (`agent/fastiron.py`, `fastiron`, `docs/fastiron.md`) and read-only SNMP (`agent/snmp.py`, `snmp`, `docs/snmp.md`). This page is the checklist for
+the read-only Brocade and Ruckus ICX (`agent/fastiron.py`, `fastiron`, `docs/fastiron.md`) and read-only SNMP (`agent/snmp.py`, `snmp`, `docs/snmp.md`), and the
+read-only EdgeRouter (`agent/edgeos.py`, `edgeos`, `docs/edgeos.md`), which is a gateway and not a switch: it
+is presented to the controller as a UniFi gateway (UXG), and it is read-only until the write path is armed
+with `EDGEOS_APPLY` and a feature flag. This page is the checklist for
 another.
 
 ## The interface

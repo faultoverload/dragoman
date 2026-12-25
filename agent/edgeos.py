@@ -1,0 +1,1194 @@
+"""EdgeOS backend: an EdgeRouter Lite presented to the controller as a UniFi gateway (UXG).
+
+  read     over SSH, key authentication only, and only the commands on the allow-list below. The output
+           comes from the EdgeRouter's own `show` commands and from a few reads of /proc and /sys
+  model    UXG, the UniFi Gateway Lite: a UniFi OS gateway, which the 10.6.x controller provisions with the
+           "udapi" config format. The USG (UGW3) would also be accepted, but 10.6.x is the last line that
+           supports it (docs/edgeos.md)
+  ports    the UXG numbers its ports the other way round from the USG: eth0 is the LAN and eth1 the WAN.
+           The EdgeRouter's eth0 is its WAN and eth1 its LAN, so the two are swapped in the port table
+  write    only when the owner turns it on. Every feature sits behind its own flag and every flag is off by
+           default; the push is a dry run until EDGEOS_APPLY=1. The change is made in one commit-confirm
+           transaction and is undone by the router itself unless the agent verifies the router and confirms
+           (agent/edgeos_apply.py). The agent only ever touches its own objects: the rules from 5000 up with
+           the `dragoman:` tag (agent/edgeos_own.py). The WAN's addressing, the management access, the
+           management VLAN's DHCP scope and the default route are never changed (agent/edgeos_guard.py).
+
+The EdgeRouter is the owner's only router and the house's WAN edge, so the module refuses anything but a read
+**unless the owner turned the write path on**: the command allow-list is checked in the code that sends the
+command, not only in the caller. The parsers are in edgeos_parse.py; the tests are in tests/test_edgeos.py,
+tests/test_edgeos_write.py and the recorded-transcript fake is in tests/emulator/edgeos.py.
+"""
+
+import asyncio
+import logging
+import os
+import re
+import time
+
+import asyncssh
+
+import edgeos_access as access_
+import edgeos_apply as apply_
+import edgeos_cfg as cfg_
+import edgeos_drift as drift_
+import edgeos_flags as flags_
+import edgeos_guard as guard
+import edgeos_live as live
+import edgeos_own as edgeos_own
+import edgeos_parse as parse
+import edgeos_seed as seed
+import edgeos_translate as translate_
+import pin
+from backend import Backend
+
+log = logging.getLogger("dragoman.edgeos")
+
+SSH_TIMEOUT = 30          # seconds for the connection and the login
+READ_EVERY = 30           # seconds between readings
+MAX_OUTPUT = 4 * 1024 * 1024    # characters of one command
+
+# The only commands this module may send. Every one of them is a read: a `show`, or a read of a file in
+# /proc or /sys. A command that is not on this list is refused before it reaches the router, and the refusal
+# is logged. The list is a whitelist on purpose: this is the house's only router.
+ALLOWED = (
+    "show version",
+    "show system uptime",
+    "show system memory",
+    "show hardware cpu",
+    "show interfaces",
+    "show interfaces detail",
+    "show interfaces ethernet eth0 physical",
+    "show interfaces ethernet eth1 physical",
+    "show interfaces ethernet eth2 physical",
+    "show arp",
+    "show dhcp leases",
+    "show dhcp statistics",
+    "show ip route",
+    "show ubnt offload",
+    # The running configuration. It is a read: it says what the router is configured to do, and
+    # nothing about it changes the router. The seed and the drift check read it.
+    "show configuration",
+)
+# The reads of /proc and /sys. These are files, not commands, and they are named in full so that nothing
+# else can be read.
+ALLOWED_FILES = (
+    "/proc/net/dev",
+    "/proc/meminfo",
+    "/proc/loadavg",
+    "/proc/cpuinfo",
+    "/sys/class/thermal/thermal_zone0/temp",
+)
+
+# The commands the reading needs; the answer of any of these must be there.
+NEEDED = (
+    "show version",
+    "show system uptime",
+    "show system memory",
+    "show interfaces detail",
+    "show interfaces ethernet eth0 physical",
+    "show interfaces ethernet eth1 physical",
+    "show interfaces ethernet eth2 physical",
+    "show ip route",
+)
+
+# The UXG model this backend presents (docs/edgeos.md).
+MODEL = "UXG"
+MODEL_DISPLAY = "Gateway Lite"
+# The firmware the controller is told about, when the operator pins one.
+FIRMWARE = os.environ.get("EDGEOS_FIRMWARE", "4.0.0")
+# The udapi features and schema versions the gateway claims. The set is the prior art's (amd989/unifi-gateway,
+# NOTICE); it says which config sections the controller sends, and the write card must re-check it against a
+# real controller. Nothing here is a udapi feature the EdgeRouter has: the agent runs no udapi config plane.
+#
+# A controller sends the sections a device claims in `udapi_version.versionDetail`, so every section the
+# agent's parser reads is named here. The schema numbers are the prior art's, except for the sections the
+# captured UniFi OS gateway of 2026-12-24 carries its own number for (tests/fixtures/controller/
+# udapi-net-cfg.json): `interfaces` 20, `firewall/filter` 3, `firewall/nat` 7, `routes/static` 1,
+# `services/dhcpServers` 2, `services/dnsForwarder` 4, `vlans` 1. A number the agent cannot honour is
+# left out rather than claimed: the agent does not run a udapi config plane, so it must not ask for a
+# section it cannot read.
+UDAPI_VERSION_DETAIL = {
+    "interfaces": 20,
+    "services/dhcpServers": 2,
+    "services/dnsForwarder": 4,
+    "vlans": 1,
+    "routes/static": 1,
+    "firewall/filter": 3,
+    "firewall/nat": 7,
+    "routes/tables": 1,
+    "services/ntpClient": 1,
+    "services/sshServer": 1,
+    "services/systemLog": 1,
+    "services/lldp": 1,
+    "system/users": 1,
+}
+# The controller's media names by link speed (Mb/s): the prior art's table.
+MEDIA_BY_SPEED = {10: "FE", 100: "FE", 1000: "GE", 2500: "2.5GE", 10000: "10GE"}
+
+# The EdgeRouter's physical ports, in the order the agent presents them. The UXG's own numbering is eth0 for
+# the LAN and eth1 for the WAN, so the EdgeRouter's eth0 (its WAN) is the UXG's eth1.
+PORTS = (
+    # (edgeos name, uxg name, role, uxg port_idx)
+    ("eth0", "eth1", "wan", 2),
+    ("eth1", "eth0", "lan", 1),
+    ("eth2", "eth2", "lan", 3),
+)
+
+
+class CommandRefused(ValueError):
+    """A command that is not on the allow-list, or that the router refused."""
+
+
+class EdgeError(ValueError):
+    """The router's answer is not what the parsers were written for."""
+
+
+def check_command(command):
+    """Raise CommandRefused unless `command` is on the allow-list. The check happens before the command is
+    sent, so a command that would change the router never leaves the agent."""
+    if command in ALLOWED:
+        return command
+    raise CommandRefused(f"not sent, as this backend only reads: {command[:80]!r}")
+
+
+def check_file(path):
+    """Raise CommandRefused unless `path` is one of the files this backend may read."""
+    if path in ALLOWED_FILES:
+        return path
+    raise CommandRefused(f"not read, as this backend only reads the files on its list: {path[:80]!r}")
+
+
+class Cli:
+    """One login on the router, over SSH. The commands come from the allow-list."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self._session = None
+
+    async def __aenter__(self):
+        self._session = await self.conn.create_process(term_type="vt100", term_size=(200, 0),
+                                                        errors="replace")
+        return self
+
+    async def __aexit__(self, *exc):
+        if self._session is not None:
+            self._session.close()
+            self._session = None
+
+    async def run(self, command):
+        """The output of one read-only command. Raises CommandRefused for anything not on the allow-list."""
+        check_command(command)
+        out = await self._session.run(command, check=False)
+        text = out.stdout or ""
+        if len(text) > MAX_OUTPUT:
+            raise EdgeError(f"{command}: endless output")
+        return text
+
+    async def read_file(self, path):
+        """The content of one file in /proc or /sys."""
+        check_file(path)
+        out = await self._session.run(f"cat {path}", check=False)
+        return out.stdout or ""
+
+
+class EdgeOS:
+    """The router's readings, taken over SSH.
+
+    `session` is anything with the two coroutines the backend needs: run(command) and read_file(path). The
+    recorded-transcript fake in tests/emulator/edgeos.py is one, so the parsers can be tested against the
+    real output of this device without the device.
+    """
+
+    def __init__(self, session):
+        self.session = session
+
+    async def _ask(self, commands):
+        out = {}
+        for command in commands:
+            out[command] = await self.session.run(command)
+        return out
+
+    async def read(self):
+        """Everything the inform needs, read now. Raises OSError or EdgeError when the router does not answer."""
+        answers = await self._ask(ALLOWED)
+        files = {}
+        for path in ALLOWED_FILES:
+            try:
+                files[path] = await self.session.read_file(path)
+            except Exception as exc:       # a file that is not there (no thermal zone) is not a failure
+                log.debug("edgeos: %s not read (%s)", path, exc)
+                files[path] = ""
+        return answers, files
+
+
+# --- the readings, as plain data -------------------------------------------------------------------------
+
+def build(answers, files):
+    """The whole reading, as plain data. Pure: the answer of each command in, the reading out."""
+    detail = parse.interfaces_detail(answers["show interfaces detail"])
+    # The VLAN ids: from /proc/net/dev, which names the VLAN interfaces (eth1.20 is VLAN 20). The
+    # capture's `ip -d link` says the same thing, but that is a command and not on the allow-list,
+    # while the file is.
+    vlans = parse.net_dev(files.get("/proc/net/dev", ""))
+    if not vlans:
+        # The file was not readable: the interface names carry the ids as well.
+        vlans = {name: int(name.rsplit(".", 1)[1]) for name in detail
+                 if re.fullmatch(r"eth\d+\.\d+", name)}
+    physical = {}
+    for edgeos_name, _uxg, _role, _idx in PORTS:
+        key = f"show interfaces ethernet {edgeos_name} physical"
+        physical[edgeos_name] = parse.physical(answers[key], edgeos_name)
+
+    brief = parse.interfaces_brief(answers["show interfaces"])
+    arp = parse.arp(answers["show arp"])
+    leases = parse.dhcp_leases(answers["show dhcp leases"])
+    pool_stats = parse.dhcp_statistics(answers["show dhcp statistics"])
+    version = parse.version(answers["show version"])
+    memory = parse.memory(answers["show system memory"])
+    up = parse.uptime(answers["show system uptime"])
+    load = parse.load_average(answers["show system uptime"])
+    routes = parse.routes(answers["show ip route"])
+    offload = parse.offload(answers["show ubnt offload"])
+    cpu = parse.hardware_cpu(answers["show hardware cpu"])
+    # The CPU's own description, from the file under the CLI's feet.
+    cpuinfo = parse.cpuinfo(files.get("/proc/cpuinfo", ""))
+    # The thermal zone, if this device has one. The EdgeRouter Lite has none: the `cat` fails and
+    # the reading says so, rather than the payload carrying a made-up temperature.
+    thermal = parse.temperature(files.get("/sys/class/thermal/thermal_zone0/temp", ""))
+
+    # The devices that are not interfaces of the router: the loopback and the internal queue.
+    interfaces = {name: info for name, info in detail.items()
+                  if name not in ("lo", "imq0") and not name.startswith("imq")}
+
+    return {
+        "version": version,
+        "uptime": up,
+        "load": load,
+        "memory": memory,
+        "detail": interfaces,
+        "physical": physical,
+        "brief": brief,
+        "vlans": vlans,
+        "arp": arp,
+        "leases": leases,
+        "pool_stats": pool_stats,
+        "routes": routes,
+        "offload": offload,
+        "cpu": cpu,
+        "cpuinfo": cpuinfo,
+        "temperature": thermal,
+    }
+
+
+def _clients(reading):
+    """The clients the router knows about: {mac: {ip, vlan, name, source}}.
+
+    Two sources, merged: the DHCP leases (which say who asked for an address, and until when) and the ARP
+    table (which says who is on which interface right now). A MAC in both takes the lease's address.
+    """
+    clients = {}
+    for lease in reading["leases"]:
+        clients[lease["mac"]] = {"ip": lease["ip"], "vlan": None, "name": lease["name"], "source": "dhcp"}
+    for iface, entries in reading["arp"].items():
+        vlan = reading["vlans"].get(iface)
+        for entry in entries:
+            mac = entry["mac"]
+            found = clients.get(mac)
+            if found:
+                found.setdefault("vlan", vlan)
+                continue
+            clients[mac] = {"ip": entry["ip"], "vlan": vlan, "name": None, "source": "arp"}
+    # The VLAN of a leased client comes from the network its address is in.
+    for mac, client in clients.items():
+        if client["vlan"] is None:
+            client["vlan"] = vlan_of(client["ip"], reading)
+    return clients
+
+
+def _mask(prefix):
+    """The four octet masks of a prefix length: /24 is [255, 255, 255, 0], /25 is [255, 255, 255, 128]."""
+    bits = max(0, min(32, int(prefix)))
+    out = []
+    for i in range(4):
+        left = bits - i * 8          # the bits of this octet that are in the network
+        out.append((0xFF << (8 - left)) & 0xFF if 0 < left < 8 else (0xFF if left >= 8 else 0))
+    return out
+
+
+def _same_network(one, other, prefix):
+    """Whether two IPv4 addresses are in the same network of that prefix length."""
+    mask = _mask(prefix)
+    return all((one[i] & mask[i]) == (other[i] & mask[i]) for i in range(4))
+
+
+def vlan_of(address, reading):
+    """The VLAN id whose network holds `address`, or None."""
+    try:
+        octets = [int(o) for o in address.split(".")]
+    except (AttributeError, ValueError):
+        return None
+    if len(octets) != 4:
+        return None
+    for name, info in reading["detail"].items():
+        vlan = reading["vlans"].get(name)
+        if vlan is None:
+            continue
+        for cidr in info["addresses"]:
+            if "/" not in cidr:
+                continue
+            addr, prefix = cidr.split("/")
+            try:
+                a = [int(o) for o in addr.split(".")]
+            except ValueError:
+                continue
+            if len(a) != 4:
+                continue
+            if _same_network(octets, a, int(prefix)):
+                return vlan
+    return None
+
+
+def networks(reading):
+    """The networks the router serves: one entry per interface with an address, and one per VLAN."""
+    out = []
+    for name, info in sorted(reading["detail"].items()):
+        addresses = [a for a in info["addresses"] if "/" in a]
+        if not addresses:
+            continue
+        vlan = reading["vlans"].get(name)
+        out.append({
+            "name": name,
+            "description": info["description"] or name,
+            "addresses": addresses,
+            "vlan": vlan,
+            "up": info["state"] == "up" and info["link"],
+            "mac": info["mac"],
+            "counters": info["counters"],
+            "speed": reading["physical"].get(name, {}).get("speed", 0),
+            "full": reading["physical"].get(name, {}).get("full", True),
+        })
+    return out
+
+
+def port_table(reading, clients):
+    """The inform's port_table: one entry per physical port, in the UXG's numbering."""
+    table = []
+    for edgeos_name, uxg_name, role, idx in PORTS:
+        info = reading["detail"].get(edgeos_name, {})
+        speed = reading["physical"].get(edgeos_name, {}).get("speed", 0)
+        entry = {
+            "port_idx": idx,
+            "name": uxg_name,
+            "ifname": edgeos_name,
+            "media": MEDIA_BY_SPEED.get(speed, "GE"),
+            "speed": speed,
+            "full_duplex": reading["physical"].get(edgeos_name, {}).get("full", True),
+            "up": bool(info.get("state") == "up" and info.get("link")),
+            "enable": bool(info.get("admin", True)),
+            "is_uplink": role == "wan",
+            "mac": info.get("mac") or "00:00:00:00:00:00",
+            "rx_bytes": info.get("counters", {}).get("rx_bytes", 0),
+            "tx_bytes": info.get("counters", {}).get("tx_bytes", 0),
+            "rx_packets": info.get("counters", {}).get("rx_packets", 0),
+            "tx_packets": info.get("counters", {}).get("tx_packets", 0),
+            "rx_errors": info.get("counters", {}).get("rx_errors", 0),
+            "tx_errors": info.get("counters", {}).get("tx_errors", 0),
+            "rx_dropped": info.get("counters", {}).get("rx_dropped", 0),
+            "tx_dropped": info.get("counters", {}).get("tx_dropped", 0),
+            "rx_multicast": info.get("counters", {}).get("rx_multicast", 0),
+        }
+        if role == "lan":
+            # A UniFi OS gateway reports its clients here: the controller reads the USG's network_table
+            # host_table for the USG only, and without this shows every client as offline.
+            entry["mac_table"] = [
+                {"mac": mac, "ip": client["ip"], "vlan": client["vlan"] or 0, "age": 0, "uptime": 0,
+                 "static": False, **({"hostname": client["name"]} if client["name"] else {})}
+                for mac, client in sorted(clients.items())
+            ]
+        table.append(entry)
+    # UniFi expects the ports in the order of their port_idx, the first one first.
+    return sorted(table, key=lambda entry: entry["port_idx"])
+
+
+def if_table(reading, rates=None):
+    """The inform's if_table: one entry per interface, with its address and counters.
+
+    `rates` is the throughput from edgeos_live: {interface: {"rx_bps": ..., "tx_bps": ...}}.
+    An interface without a measured rate gets 0, which is what the controller reads as "no
+    traffic": the rate is only known from the second reading on.
+    """
+    rates = rates or {}
+    out = []
+    for name, info in sorted(reading["detail"].items()):
+        addresses = [a for a in info["addresses"] if "/" in a]
+        ipv4 = [a for a in addresses if not a.startswith("fe80:") and ":" not in a]
+        ipv6 = [a for a in addresses if ":" in a]
+        speed = reading["physical"].get(name, {}).get("speed", 0)
+        entry = {
+            "name": name,
+            "mac": info.get("mac") or "00:00:00:00:00:00",
+            "up": bool(info.get("state") == "up" and info.get("link")),
+            "full_duplex": reading["physical"].get(name, {}).get("full", True),
+            "speed": speed,
+            "enable": bool(info.get("admin", True)),
+            "num_port": 1,
+            "uptime": reading.get("uptime") or 0,
+        }
+        if ipv4:
+            entry["ip"], prefix = ipv4[0].split("/")
+            entry["netmask"] = _netmask(int(prefix))
+        if ipv6:
+            entry["ipv6"] = [a.split("/")[0] for a in ipv6]
+        c = info.get("counters", {})
+        rate = rates.get(name) or {}
+        entry.update({
+            "rx_bytes": c.get("rx_bytes", 0), "tx_bytes": c.get("tx_bytes", 0),
+            "rx_packets": c.get("rx_packets", 0), "tx_packets": c.get("tx_packets", 0),
+            "rx_errors": c.get("rx_errors", 0), "tx_errors": c.get("tx_errors", 0),
+            "rx_dropped": c.get("rx_dropped", 0), "tx_dropped": c.get("tx_dropped", 0),
+            "rx_multicast": c.get("rx_multicast", 0),
+            "rx_bps": rate.get("rx_bps", 0), "tx_bps": rate.get("tx_bps", 0),
+            "drops": c.get("rx_dropped", 0) + c.get("tx_dropped", 0),
+        })
+        out.append(entry)
+    return out
+
+
+def _netmask(prefix):
+    """The dotted netmask of a prefix length."""
+    bits = int(prefix)
+    value = ((1 << bits) - 1) << (32 - bits) if bits else 0
+    return ".".join(str((value >> shift) & 0xFF) for shift in (24, 16, 8, 0))
+
+
+def network_table(reading, clients, counts=None, rates=None):
+    """The inform's network_table: one entry per network the router serves.
+
+    `counts` is the client count of each network (edgeos_live.client_counts) and `rates` the
+    throughput per interface. The lease count of a network is the one the DHCP server reports
+    (`show dhcp statistics`), not the number of clients seen: the two are different things and
+    the controller reads the first.
+    """
+    counts = counts or {}
+    rates = rates or {}
+    out = []
+    for net in networks(reading):
+        address = net["addresses"][0]
+        c = net["counters"]
+        rate = rates.get(net["name"]) or {}
+        entry = {
+            "name": net["name"],
+            "address": address,
+            "addresses": net["addresses"],
+            "mac": net["mac"] or "00:00:00:00:00:00",
+            "mtu": "1500",
+            "speed": str(net["speed"]),
+            "duplex": "full" if net["full"] else "half",
+            "autoneg": "true",
+            "l1up": "true" if net["up"] else "false",
+            "up": "true" if net["up"] else "false",
+            "stats": {
+                "rx_bytes": str(c.get("rx_bytes", 0)), "tx_bytes": str(c.get("tx_bytes", 0)),
+                "rx_packets": str(c.get("rx_packets", 0)), "tx_packets": str(c.get("tx_packets", 0)),
+                "rx_errors": str(c.get("rx_errors", 0)), "tx_errors": str(c.get("tx_errors", 0)),
+                "rx_dropped": str(c.get("rx_dropped", 0)), "tx_dropped": str(c.get("tx_dropped", 0)),
+                "rx_multicast": str(c.get("rx_multicast", 0)), "multicast": str(c.get("rx_multicast", 0)),
+                "rx_bps": rate.get("rx_bps", 0), "tx_bps": rate.get("tx_bps", 0),
+            },
+        }
+        if net["vlan"] is not None:
+            entry["vlan"] = net["vlan"]
+        # The hosts of this network: the clients whose address is in it.
+        hosts = [mac for mac, client in clients.items()
+                 if in_network(client["ip"], net["addresses"])]
+        entry["host_table"] = [
+            {"mac": mac, "ip": clients[mac]["ip"], "vlan": clients[mac]["vlan"] or 0, "age": 0,
+             "uptime": 0, "static": False}
+            for mac in sorted(hosts)
+        ]
+        # The lease count: the DHCP server's own figure when it serves this network, and the
+        # number of clients the router knows about otherwise.
+        counted = counts.get(net["name"]) or {}
+        entry["active_dhcp_lease_count"] = counted.get("dhcp_lease_count", len(hosts))
+        entry["client_count"] = counted.get("clients", len(hosts))
+        out.append(entry)
+    return out
+
+
+def in_network(address, addresses):
+    """Whether `address` is in one of the CIDR networks."""
+    try:
+        octets = [int(o) for o in address.split(".")]
+    except (AttributeError, ValueError):
+        return False
+    if len(octets) != 4:
+        return False
+    for cidr in addresses:
+        if "/" not in cidr:
+            continue
+        addr, prefix = cidr.split("/")
+        try:
+            a = [int(o) for o in addr.split(".")]
+        except ValueError:
+            continue
+        if len(a) != 4:
+            continue
+        if _same_network(octets, a, int(prefix)):
+            return True
+    return False
+
+
+def inform_routes(reading):
+    """The inform's routes: [{pfx, nh}] from the router's routing table."""
+    out = []
+    for route in reading["routes"]:
+        nh = [{"intf": route["intf"], "t": "C>*" if route["kind"] == "C" else "S>*"}]
+        if route["via"]:
+            nh[0]["via"] = route["via"]
+        if route["metric"] is not None:
+            nh[0]["metric"] = f"{route['metric']}/0"
+        out.append({"pfx": route["prefix"], "nh": nh})
+    return out
+
+
+def active_leases(reading):
+    """The inform's ipv4_active_leases: [{mac, ip, hostname, leaseExpiry}]."""
+    out = []
+    for lease in reading["leases"]:
+        entry = {"mac": lease["mac"], "ip": lease["ip"]}
+        if lease["expiry"] is not None:
+            entry["leaseExpiry"] = lease["expiry"]
+        if lease["name"]:
+            entry["hostname"] = lease["name"]
+        out.append(entry)
+    return out
+
+
+def gateway_payload(reading, state, ip, inform_url, hostname="edge-router", rates=None):
+    """The whole inform payload of a UniFi gateway (UXG), as the controller expects it.
+
+    The fields and their names come from the prior art (amd989/unifi-gateway, NOTICE) and from
+    docs/edgeos.md; the values come from the router's own readings.
+
+    `rates` is the throughput from edgeos_live (the change of the counters between two readings).
+    """
+    import edgeos_live as live
+    clients = _clients(reading)
+    counts = live.client_counts(reading)
+    rates = rates or {}
+    version = reading["version"]
+    memory = reading.get("memory") or {}
+    up = reading.get("uptime") or 0
+    total = memory.get("total") or 0
+    used = memory.get("used") or 0
+    lan = reading["detail"].get("eth1", {})
+    lan_addresses = [a for a in lan.get("addresses", []) if "/" in a and ":" not in a]
+    lan_ip, lan_prefix = (lan_addresses[0].split("/") if lan_addresses else ("0.0.0.0", "24"))
+    wan = reading["detail"].get("eth0", {})
+    wan_state = live.wan_state(reading)
+    offload = reading.get("offload") or {}
+
+    payload = {
+        # identity
+        "mac": lan.get("mac") or "00:00:00:00:00:00",
+        "serial": version.get("serial") or (lan.get("mac") or "").replace(":", ""),
+        "model": MODEL,
+        "model_display": MODEL_DISPLAY,
+        "version": version.get("version", FIRMWARE),
+        "hostname": hostname,
+        "ip": lan_ip,
+        "netmask": _netmask(int(lan_prefix)),
+        "inform_url": inform_url,
+        # the inform's own state
+        "default": not state.get("adopted", False),
+        "state": 2 if state.get("adopted") else 1,
+        "discovery_response": False,
+        "time": int(state.get("now") or 0),
+        "uptime": up,
+        # the gateway's own tables
+        "port_table": port_table(reading, clients),
+        "if_table": if_table(reading, rates),
+        "network_table": network_table(reading, clients, counts, rates),
+        "routes": inform_routes(reading),
+        "ipv4_active_leases": active_leases(reading),
+        # The live figures the parent card's reading did not carry. They are the router's own
+        # numbers, and the controller has no other source for them.
+        "wan_state": wan_state,
+        "client_counts": counts,
+        "dhcp_leases": live.lease_table(reading),
+        "routing_table": live.routing_table(reading),
+        "system-stats": {
+            # EdgeOS has no command that gives a CPU percentage: the value is left at 0 rather than invented.
+            "cpu": "0.0",
+            "mem": f"{100 * used / total:.1f}" if total else "0.0",
+            "uptime": str(up),
+        },
+        "sys_stats": {
+            "loadavg_1": reading["load"][0] if reading.get("load") else 0,
+            "loadavg_5": reading["load"][1] if len(reading.get("load") or []) > 1 else 0,
+            "loadavg_15": reading["load"][2] if len(reading.get("load") or []) > 2 else 0,
+            "mem_total": total,
+            "mem_used": used,
+            "mem_free": memory.get("free", 0),
+        },
+        # WAN health. The EdgeRouter has no latency command in the captures, so the figures are 0: the
+        # controller then shows the WAN without a latency, which is honest.
+        "uptime_stats": {
+            "WAN": {
+                "uptime": up if wan_state.get("up") else 0,
+                "availability": 0,
+                "latency_average": 0,
+                "time_period": 300,
+                "monitors": [],
+                "alerting_monitors": [],
+            }
+        },
+        # What this gateway cannot do, said plainly. `has_dpi` is not hardcoded: it is what `show ubnt offload`
+        # says about the Traffic Analysis module on this router, so the claim cannot drift from the device.
+        "has_dpi": offload.get("dpi") == "enabled",
+        "has_fan": False,
+        # The temperature sensor, or its absence, is read from the device too: this router has no
+        # thermal zone, so the capture answers with the shell's error and the claim is False.
+        "has_temperature": reading.get("temperature") is not None,
+        "has_eth1": True,
+        "isolated": False,
+        "locating": False,
+        "uplink": "eth1",       # the UXG's WAN port
+        "config_network_wan": {"type": "dhcp"},
+        "speedtest-status": {
+            "latency": 0, "rundate": 0, "runtime": 0,
+            "status_download": 0, "status_ping": 0, "status_summary": 0, "status_upload": 0,
+            "xput_download": 0, "xput_upload": 0,
+        },
+        # The udapi features the gateway claims. Without them the controller sends no udapi config sections
+        # at all (the prior art says so); the write card decides what may be claimed.
+        "udapi_version": {"versionDetail": dict(UDAPI_VERSION_DETAIL)},
+        "fw_caps": 3,
+        "required_version": "4.0.0",
+    }
+    return payload
+
+
+# --- the backend -------------------------------------------------------------------------------------------
+
+class EdgeOSBackend(Backend):
+    """The EdgeRouter, presented to the controller as a UniFi gateway.
+
+    The backend reads by default and writes only when the owner turned the write path on: the apply
+    flag (`EDGEOS_APPLY`) and at least one feature flag have to be on. With the flags off, `apply()`
+    translates the controller's config and reports what it would do, and nothing is sent.
+
+    The write itself is the atomic commit-confirm of agent/edgeos_apply.py: the router undoes the
+    change by itself unless the agent can verify the router afterwards (a new management session, a
+    ping of the WAN gateway and a DNS lookup) and confirms it.
+    """
+
+    label, docs = "edgeos", "docs/edgeos.md"
+    # The agent's own device login (devauth.py), which every backend runs: `device-ssh` is that, not the switch's
+    # own console. No switch feature is claimed: this backend changes nothing the controller's switch
+    # features would act on, so the controller is offered nothing it could not act on.
+    features = frozenset({"device-ssh"})
+    # The router keeps the configuration: the push is a commit-confirm transaction, so a config that was
+    # applied and confirmed is still on the router after the agent restarts. The agent therefore does not
+    # re-apply the saved config at every start (dragoman.py): that would write to the router again for
+    # nothing, and the drift check would call every hand-made change a drift.
+    keeps_config = True
+
+    def __init__(self, state_dir, mac=None):
+        self.host = os.environ["EDGEOS_HOST"]
+        self.port = int(os.environ.get("EDGEOS_PORT", "22"))
+        self.user = os.environ["EDGEOS_USER"]
+        self.key = os.environ["EDGEOS_KEY"]
+        self.hostname = os.environ.get("EDGEOS_HOSTNAME", "edge-router")
+        self.pins = pin.Pins(state_dir, repin=os.environ.get("EDGEOS_REPIN", "0") == "1",
+                             repin_var="EDGEOS_REPIN")
+        self._reading = None
+        self._error = None
+        self._last = 0.0
+        # The throughput: the counters of the last reading, and the rates worked out from them.
+        self._rates = live.Rates()
+        # The seed: the router's own configuration, imported into the controller's view. It is
+        # kept so the next reading can be compared with it (the drift check).
+        self._seed = None
+        self._seed_error = None
+        # The write path's flags: every feature is off by default, and so is the push itself.
+        self.flags = flags_.state(os.environ)
+        self.override = flags_.override_enabled(os.environ)
+        # The last push's report, so the agent's log says what happened.
+        self.last_push = None
+        log.info("edgeos backend: %s, %s; the only commands it may send are on its allow-list",
+                 self.host, "read-only" if self.read_only else
+                 f"the write path is armed for {', '.join(self.flags['enabled']) or 'nothing'}")
+
+    @property
+    def guard(self):
+        """The guard for this router.
+
+        It is this router's own guard and not the process's: the facts it holds (which network is the
+        management network, and what the management address is) belong to one router, so two routers in
+        one agent cannot overwrite each other's facts.
+        """
+        if getattr(self, "_guard", None) is None:
+            self._guard = guard.Guard()
+        return self._guard
+
+    @property
+    def read_only(self):
+        """Whether the backend may not change the router.
+
+        It may not, unless the owner turned the write path on: the apply flag and at least one
+        feature flag. With the flags off the backend reads, and `apply()` reports what it would do
+        without sending anything.
+        """
+        return not flags_.apply_enabled(os.environ)
+
+    # --- the read side -----------------------------------------------------------------------------------------
+
+    async def _ask(self):
+        """One SSH session, and one reading."""
+        async with self.pins.ssh(self.host, self.port, username=self.user,
+                                  client_keys=[self.key], agent_path=None,
+                                  connect_timeout=SSH_TIMEOUT, login_timeout=SSH_TIMEOUT) as conn:
+            async with Cli(conn) as cli:
+                return await EdgeOS(cli).read()
+
+    def read(self):
+        """The reading, taken now. Raises OSError or EdgeError when the router does not answer."""
+        try:
+            answers, files = asyncio.run(self._ask())
+        except asyncssh.Error as exc:
+            raise ConnectionError(str(exc) or type(exc).__name__) from None
+        except (OSError, TimeoutError) as exc:
+            raise ConnectionError(str(exc) or type(exc).__name__) from None
+        return build(answers, files)
+
+    def tick(self):
+        """Refresh the reading, at most every READ_EVERY seconds. Must not raise."""
+        now = time.time()
+        if now - self._last < READ_EVERY:
+            return
+        self._last = now
+        try:
+            self._reading = self.read()
+            self._error = None
+            # The throughput, from this reading and the one before it.
+            self._rates.apply(self._reading, now)
+        except Exception as exc:
+            self._error = str(exc)
+            log.info("edgeos: reading of %s failed (%s); the last one is kept", self.host, exc)
+
+    def seed(self):
+        """The router's own configuration, imported into the controller's view.
+
+        Nothing is pushed: the seed is plain data, and every object in it says the router owns it.
+
+        The seed is what the controller's view is built from, so it is read once and kept. The
+        drift check reads the configuration again (read_config()) and compares it with this.
+        """
+        if self._seed is not None:
+            return self._seed
+        current = self.read_config()
+        if current is None:
+            return None
+        self._seed = current
+        self._seed_error = None
+        return self._seed
+
+    def read_config(self):
+        """The router's running configuration, imported into the controller's view. Read now."""
+        try:
+            answers, _files = asyncio.run(self._ask())
+        except Exception as exc:
+            self._seed_error = str(exc)
+            log.info("edgeos: the configuration of %s could not be read (%s)", self.host, exc)
+            return None
+        try:
+            current = seed.seed(answers["show configuration"])
+        except Exception as exc:
+            self._seed_error = str(exc)
+            log.info("edgeos: the configuration of %s could not be parsed (%s)", self.host, exc)
+            return None
+        self._hold_management(current)
+        return current
+
+    def _learn_management(self):
+        """Learn this router's management address, if it is not known yet.
+
+        The address is read off the router's own configuration, so the guard follows the device. The
+        read is skipped when the guard already knows the address: the router is not read twice for
+        the same fact.
+
+        A router that does not answer leaves the guard as it was: the other refusals still stand.
+        """
+        if self.guard.mgmt_address:
+            return self.guard.mgmt_address
+        try:
+            answers, _files = asyncio.run(self._ask())
+        except Exception as exc:                       # noqa: BLE001 - the push must not break
+            log.info("edgeos: the configuration of %s could not be read (%s); the management address "
+                     "is not known", self.host, exc)
+            return None
+        try:
+            current = seed.seed(answers["show configuration"])
+        except Exception as exc:                       # noqa: BLE001 - the push must not break
+            log.info("edgeos: the configuration of %s could not be parsed (%s); the management address "
+                     "is not known", self.host, exc)
+            return None
+        self._hold_management(current)
+        return self.guard.mgmt_address
+
+    def _hold_management(self, current):
+        """Tell this router's guard which network is the management network.
+
+        The management VLAN is the untagged one on the management interface: the agent's SSH session
+        runs over it, and the DHCP scope that serves it is what the guard holds. The subnet comes
+        from the router's own configuration, so the guard follows the device and not a constant.
+
+        Nothing is held when the configuration says nothing about it: the guard's other three
+        refusals still stand, and the management scope is then not identifiable.
+        """
+        for network in (current or {}).get("networks") or []:
+            if network.get("name") != guard.MGMT_INTERFACE or network.get("vlan") is not None:
+                continue
+            for address in network.get("addresses") or []:
+                if "/" in str(address):
+                    self.guard.learn(address=str(address), subnet=str(address))
+                    return self.guard.mgmt_subnet
+        return None
+
+    def drift(self):
+        """The differences between the router's configuration now and the seed.
+
+        Read-only: the report names the differences and repairs nothing. This backend never
+        writes to the router.
+
+        The seed is the configuration the controller's view was built from; the running
+        configuration is read again for this check. A router that was changed by hand shows up
+        here, and nothing is done about it.
+        """
+        kept = self._seed
+        if kept is None:
+            kept = self.seed()
+        current = self.read_config()
+        if current is None or kept is None:
+            return {"read_only": True, "repaired": False, "differences": [], "count": 0,
+                    "summary": "no drift report: the configuration could not be read",
+                    "in_sync": False, "available": False}
+        report = drift_.report(current, kept)
+        report["available"] = True
+        return report
+
+    def table(self):
+        """The port table, in the shape the agent expects of a switch: one dict per UniFi port.
+
+        The gateway's own port_table is in gateway_payload(); this is the same ports as the agent's rate
+        bookkeeping and drift checks expect.
+        """
+        reading = self._reading or {}
+        clients = _clients(reading)
+        rows = []
+        for entry in port_table(reading, clients):
+            rows.append({
+                "port_idx": entry["port_idx"],
+                "name": entry["name"],
+                "up": entry["up"],
+                "enable": entry["enable"],
+                "speed": entry["speed"],
+                "media": entry["media"],
+                "full_duplex": entry["full_duplex"],
+                "is_uplink": entry["is_uplink"],
+                "mac": entry["mac"],
+                "rx_bytes": entry["rx_bytes"],
+                "tx_bytes": entry["tx_bytes"],
+                "rx_packets": entry["rx_packets"],
+                "tx_packets": entry["tx_packets"],
+                "rx_errors": entry["rx_errors"],
+                "tx_errors": entry["tx_errors"],
+                "rx_dropped": entry["rx_dropped"],
+                "tx_dropped": entry["tx_dropped"],
+                "rx_multicast": entry["rx_multicast"],
+                "mac_table": entry.get("mac_table", []),
+                "mac_table_count": len(entry.get("mac_table", [])),
+            })
+        return rows
+
+    def system(self):
+        """{uptime, cpu, mem_total, mem_used}: what the router reports."""
+        reading = self._reading or {}
+        memory = reading.get("memory") or {}
+        out = {}
+        if reading.get("uptime"):
+            out["uptime"] = reading["uptime"]
+        if memory.get("total"):
+            out["mem_total"] = memory["total"]
+            out["mem_used"] = memory["used"]
+        # No CPU percentage: EdgeOS has no command that gives one, and the agent must not invent one.
+        return out
+
+    def lldp(self):
+        """No LLDP neighbours: the EdgeRouter does not run LLDP, and nothing in the captures offers any."""
+        return []
+
+    def environment(self):
+        """The temperature, if this device has a sensor, and the fan.
+
+        The EdgeRouter Lite has no thermal zone: the capture of the read is the shell's error, so
+        there is no temperature to report. The claim comes from the reading, not from a constant.
+        """
+        reading = self._reading or {}
+        temperature = reading.get("temperature")
+        return {"general_temperature": temperature, "has_fan": False,
+                "has_temperature": temperature is not None,
+                "overheating": False}
+
+    def problem(self):
+        """Why the agent cannot do its job right now, or None."""
+        return self._error
+
+    # --- the adoption flow ---------------------------------------------------------------------------------------
+
+    def adopted(self):
+        """A new adoption: the seed is dropped.
+
+        The seed is the router's configuration imported into the **previous** controller's view of
+        the device. A new controller has a view of its own, and the objects in the old seed say
+        "owned by the router" in the old controller's language, so they must not be carried into
+        the new one: the seed is read again from the router, and the new controller's own config
+        arrives on top of it.
+
+        The router itself is not touched: this is a read, and the router keeps running what it runs.
+        """
+        self._seed = None
+        self._seed_error = None
+
+    def forgotten(self):
+        """The controller forgot the device: the seed is dropped too.
+
+        The router keeps its own configuration; the agent simply stops holding the old controller's
+        view of it. Nothing is written to the router, and nothing is repaired.
+        """
+        self._seed = None
+        self._seed_error = None
+
+    def adopt_guard(self, login, url=None):
+        """Why an adoption must be refused, or None to allow it.
+
+        An adoption over inform is refused while the write path is armed, exactly as every other
+        backend refuses it while it applies (docs/protocol.md, "Adoption"): a controller that takes
+        the device over a key that is public would push a config to a router that the agent may be
+        about to change. With the write path off (the default) an adoption is allowed, and the
+        first thing the agent does with the new controller's config is a dry run.
+
+        The `login` is "factory" (the controller's SSH set-adopt), "site" (a site login) or
+        "inform" (a key in mgmt_cfg); only an adoption over inform is refused.
+        """
+        if login == "inform" and not self.read_only:
+            return ("the write path is armed (EDGEOS_APPLY=1): an adoption over inform is refused, because the "
+                    "controller could push a config to the router over a public key")
+        return None
+
+    def gateway_payload(self, state, ip, inform_url):
+        """The whole inform payload of a UniFi gateway. The agent uses it in place of its own.
+
+        The agent lays its own fields over this one (the MAC it is known by, the inform URL, the
+        cfgversion), so what is built here is the device's half: the network table, the routes, the
+        leases, the udapi version the controller reads to decide what to send.
+
+        None when the router has not been read yet: the agent then sends the identity fields only,
+        and the controller shows the device as pending.
+        """
+        reading = self._reading or {}
+        if not reading:
+            return None
+        state = dict(state)
+        # The inform's own clock. The agent's state does not carry one, so it is taken here.
+        state["now"] = int(time.time())
+        return gateway_payload(reading, state, ip, inform_url, self.hostname, self._rates.rates)
+
+    # --- the write side -----------------------------------------------------------------------------------------
+
+    def apply(self, system_cfg):
+        """Make the router run the controller's config.
+
+        The shape of it:
+
+          1. The controller's `system_cfg` is read (the udapi document a UXG is provisioned with).
+          2. It is translated into the EdgeOS command sets, and every change is checked against the
+             lock-out guard and the ownership rule before it becomes a command.
+          3. **Nothing is sent** unless the apply flag and at least one feature flag are on. With
+             the flags off the translation is reported and the router is left alone: the dry run.
+          4. With the flags on, the change is made in one commit-confirm transaction, verified, and
+             confirmed. The save is left to the operator.
+
+        The return value is what the agent expects of `apply()`: True when the router runs the
+        config, False when it refused part of it, and None when the push broke off. A push that was
+        held (a drift, a refusal by the guard) is False, and the reason is in `last_push`.
+        """
+        try:
+            config = cfg_.parse(system_cfg)
+        except cfg_.NotAConfig as exc:
+            log.info("edgeos: the controller's config was not read (%s); nothing was sent to %s", exc, self.host)
+            self.last_push = {"sent": False, "reason": str(exc)}
+            return False
+        cfg_.map_interfaces(config)
+        env = os.environ
+        # The guard must know this router's management address before it judges the config: the
+        # address is read off the router's own configuration, and without it the guard cannot tell a
+        # config that moves the management network from one that keeps it.
+        self._learn_management()
+        try:
+            result = translate_.translate(config, env, self.guard)
+        except Exception as exc:                      # noqa: BLE001 - the push must not break the agent
+            log.info("edgeos: the controller's config could not be translated (%s); nothing was sent to %s",
+                     exc, self.host)
+            self.last_push = {"sent": False, "reason": f"the config could not be translated: {exc}"}
+            return False
+        changes = result["changes"]
+        refused = result["refused"]
+        for item in refused:
+            log.info("edgeos: %s was not pushed: %s", item["feature"], item["reason"])
+        if not result["features"]["apply"]:
+            log.info("edgeos: the write path is off (EDGEOS_APPLY=%s, features on: %s); %d change(s) were "
+                     "rendered and none was sent to %s",
+                     env.get("EDGEOS_APPLY", "0"), ", ".join(result["features"]["enabled"]) or "none",
+                     len(changes), self.host)
+            self.last_push = {"sent": False, "dry_run": True, "changes": [c.as_dict() for c in changes],
+                              "refused": refused, "features": result["features"],
+                              "unsupported": result["unsupported"],
+                              "reason": "the write path is off: nothing was sent"}
+            return True
+        if not changes:
+            log.info("edgeos: the controller's config asks for nothing the agent writes; %s was not changed",
+                     self.host)
+            self.last_push = {"sent": False, "changes": [], "refused": refused,
+                              "features": result["features"],
+                              "unsupported": result["unsupported"],
+                              "reason": "there was nothing to change"}
+            return True
+        override = flags_.override_enabled(env)
+        # The drift check: a change somebody made by hand to an object the agent owns holds the
+        # push, unless the owner overrode it.
+        try:
+            differences = translate_.diff(changes, self._owned_objects())
+            translate_.check_drift(differences, override)
+        except Exception as exc:                      # noqa: BLE001 - a held push is not a crash
+            log.info("edgeos: the push was held (%s); nothing was sent to %s", exc, self.host)
+            self.last_push = {"sent": False, "held": True, "reason": str(exc),
+                              "changes": [c.as_dict() for c in changes], "refused": refused}
+            return False
+        # The push itself: one commit-confirm, verified, then confirmed.
+        # The router's own next hop: the WAN check of the verification pings it. Without it the check is not run,
+        # and a push is confirmed on two checks, not three: the report says so.
+        gateway = self._wan_gateway()
+        if not gateway:
+            log.info("edgeos: no default route's next hop was found on %s; the WAN ping is not part of the "
+                     "verification", self.host)
+        applier = apply_.Applier(self._write_session, override=override, gateway=gateway)
+        try:
+            outcome = asyncio.run(applier.apply(changes))
+        except apply_.NotConfirmed as exc:
+            log.info("edgeos: the change was committed but not confirmed (%s); the router goes back to the "
+                     "configuration it had", exc)
+            self.last_push = {"sent": True, "confirmed": False, "checks": exc.checks, "reason": str(exc)}
+            return False
+        except apply_.ApplyRefused as exc:
+            log.info("edgeos: the router refused the change (%s); nothing was committed", exc)
+            self.last_push = {"sent": False, "reason": str(exc)}
+            return False
+        log.info("edgeos: %d change(s) committed and confirmed on %s; %s", len(changes), self.host,
+                 outcome.get("reason"))
+        self.last_push = apply_.report(outcome)
+        return True
+
+    def _wan_gateway(self):
+        """The next hop of the router's default route, read from `show ip route`; None when it is not known."""
+        try:
+            answers, _files = asyncio.run(self._ask())
+            routes = parse.routes(answers["show ip route"])
+        except Exception as exc:                       # noqa: BLE001 - the push must not break
+            log.info("edgeos: the routes of %s could not be read (%s)", self.host, exc)
+            return None
+        for route in routes:
+            if route.get("prefix") == "0.0.0.0/0" and route.get("via") and live._is_address(route["via"]):
+                return route["via"]
+        return None
+
+    def _owned_objects(self):
+        """The agent's own objects as they are on the router now.
+
+        Only the objects the agent owns are returned: the router's own rules are never in this
+        list, so the drift check never says a hand-made rule drifted.
+
+        The three kinds the ownership model numbers are read from the seed (agent/edgeos_seed.py):
+        the firewall rules of each rule set, the NAT rules and the port-forwarding rules. The
+        fields compared are the ones the translator renders, so a difference in another field does
+        not hold the push.
+        """
+        current = self.read_config()
+        if not current:
+            return []
+        objects = []
+        for ruleset in (current.get("firewall") or {}).get("rulesets") or []:
+            for rule in ruleset.get("rules") or []:
+                objects.append({
+                    "kind": "firewall_rule",
+                    "number": rule.get("number"),
+                    "description": rule.get("description"),
+                    "fields": {f: rule.get(f) for f in ("action", "protocol")},
+                })
+        for rule in current.get("nat") or []:
+            objects.append({
+                "kind": "nat_rule",
+                "number": rule.get("number"),
+                "description": rule.get("description"),
+                "fields": {f: rule.get(f) for f in ("type", "outbound-interface")},
+            })
+        for rule in (current.get("port_forwards") or {}).get("rules") or []:
+            objects.append({
+                "kind": "port_forward",
+                "number": rule.get("number"),
+                "description": rule.get("description"),
+                "fields": {f: rule.get(f) for f in ("protocol", "original-port", "address", "port")},
+            })
+        owned, _foreign = edgeos_own.owned_objects(objects)
+        return owned
+
+    def _write_session(self):
+        """A session for the write path: the same login as the read path, on the same key.
+
+        The session's group is the one the transaction needs: `vyattacfg`, or the files the
+        transaction writes belong to the wrong group and no other administrator can change them.
+        """
+        return _WriteSession(self)
+
+    def write_plan(self):
+        """The login the write path uses, as plain data: the role, the method and the group.
+
+        This is what the agent's log says at start, and what the tests check. The role is `admin`
+        because EdgeOS has no role that can read the configuration and change it; the trade-off is
+        written down in agent/edgeos_access.py.
+        """
+        return access_.login_plan(os.environ)
+
+
+class _WriteSession:
+    """The write path's SSH session.
+
+    It is separate from the read session of agent/edgeos.py: the read session's command allow-list
+    has no write command on it at all, and a write must never be sent through it.
+    """
+
+    def __init__(self, backend):
+        self.backend = backend
+
+    async def __aenter__(self):
+        self._conn = await self.backend.pins.ssh(
+            self.backend.host, self.backend.port, username=self.backend.user,
+            client_keys=[self.backend.key], agent_path=None,
+            connect_timeout=SSH_TIMEOUT, login_timeout=SSH_TIMEOUT)
+        return apply_.Session(self._conn, group=access_.CONFIG_GROUP)
+
+    async def __aexit__(self, *exc):
+        self._conn.close()
+        return False

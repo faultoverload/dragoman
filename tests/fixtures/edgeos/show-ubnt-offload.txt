@@ -1,0 +1,20 @@
+$ show ubnt offload
+IP offload module   : loaded
+IPv4
+  forwarding: enabled
+  vlan      : enabled
+  pppoe     : enabled
+  gre       : enabled
+  bonding   : disabled
+IPv6
+  forwarding: enabled
+  vlan      : disabled
+  pppoe     : enabled
+  bonding   : disabled
+
+IPSec offload module: loaded
+
+Traffic Analysis    :
+  export    : disabled
+  dpi       : disabled
+    version       : 1.564

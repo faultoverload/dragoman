@@ -1,0 +1,89 @@
+$ show interfaces detail
+eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 1000
+    link/ether 80:2a:a8:d3:1f:e8 brd ff:ff:ff:7a:c5:19
+    inet <PUBLIC-IP>/24 brd <PUBLIC-IP> scope global eth0
+       valid_lft forever preferred_lft forever
+    inet6 fe80::822a:a8ff:fed3:1fe8/64 scope link 
+       valid_lft forever preferred_lft forever
+    Description: WAN
+
+    RX:  bytes    packets     errors    dropped    overrun      mcast
+    60592245816230 43966811860          0     212728          0      39943
+    TX:  bytes    packets     errors    dropped    carrier collisions
+    12832876732912 27031338760          0          0          0          0
+eth1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 1000
+    link/ether 80:2a:a8:7e:d4:c1 brd ff:ff:ff:7a:c5:19
+    inet 10.0.1.1/27 brd 10.0.1.31 scope global eth1
+       valid_lft forever preferred_lft forever
+    inet6 fe80::822a:a8ff:fe7e:d4c1/64 scope link 
+       valid_lft forever preferred_lft forever
+    Description: LAN
+
+    RX:  bytes    packets     errors    dropped    overrun      mcast
+    15934678200439 30865180931          0     404906          0     927543
+    TX:  bytes    packets     errors    dropped    carrier collisions
+    63376879719266 47722474765          0          0          0          0
+eth1.20@eth1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 1000
+    link/ether 80:2a:a8:7e:d4:c1 brd ff:ff:ff:7a:c5:19
+    inet 10.0.2.2/25 brd 10.0.2.127 scope global eth1.20
+       valid_lft forever preferred_lft forever
+    inet6 fe80::822a:a8ff:fe7e:d4c1/64 scope link 
+       valid_lft forever preferred_lft forever
+    Description: Personal
+
+    RX:  bytes    packets     errors    dropped    overrun      mcast
+    45023208993  268005774          0          0          0     464279
+    TX:  bytes    packets     errors    dropped    carrier collisions
+    32889342349  226595362          0          0          0          0
+eth1.30@eth1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 1000
+    link/ether 80:2a:a8:7e:d4:c1 brd ff:ff:ff:7a:c5:19
+    inet 10.0.3.2/25 brd 10.0.3.127 scope global eth1.30
+       valid_lft forever preferred_lft forever
+    inet6 fe80::822a:a8ff:fe7e:d4c1/64 scope link 
+       valid_lft forever preferred_lft forever
+    Description: Private/IoT
+
+    RX:  bytes    packets     errors    dropped    overrun      mcast
+    3319403566   35897729          0          0          0     401324
+    TX:  bytes    packets     errors    dropped    carrier collisions
+    5388315268   34146850          0          0          0          0
+eth1.40@eth1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 1000
+    link/ether 80:2a:a8:7e:d4:c1 brd ff:ff:ff:7a:c5:19
+    inet 10.0.4.2/24 brd 10.0.4.255 scope global eth1.40
+       valid_lft forever preferred_lft forever
+    inet6 fe80::822a:a8ff:fe7e:d4c1/64 scope link 
+       valid_lft forever preferred_lft forever
+    Description: Testing
+
+    RX:  bytes    packets     errors    dropped    overrun      mcast
+           108          2          0          0          0          0
+    TX:  bytes    packets     errors    dropped    carrier collisions
+       1850273      17605          0          0          0          0
+eth2: <BROADCAST,MULTICAST> mtu 1500 qdisc noqueue state DOWN group default qlen 1000
+    link/ether 80:2a:a8:9d:ee:4f brd ff:ff:ff:7a:c5:19
+    inet 192.168.2.1/24 brd 192.168.2.255 scope global eth2
+       valid_lft forever preferred_lft forever
+    Description: LAN2
+
+    RX:  bytes    packets     errors    dropped    overrun      mcast
+             0          0          0          0          0          0
+    TX:  bytes    packets     errors    dropped    carrier collisions
+             0          0          0          0          0          0
+imq0: <NOARP,UP,LOWER_UP> mtu 16000 qdisc pfifo_fast state UNKNOWN group default qlen 11000
+    link/void 
+
+    RX:  bytes    packets     errors    dropped    overrun      mcast
+             0          0          0          0          0          0
+    TX:  bytes    packets     errors    dropped    carrier collisions
+             0          0          0          0          0          0
+lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1
+    link/loopback 00:00:00:fb:dd:e9 brd 00:00:00:fb:dd:e9
+    inet 127.0.0.1/8 scope host lo
+       valid_lft forever preferred_lft forever
+    inet6 ::1/128 scope host 
+       valid_lft forever preferred_lft forever
+
+    RX:  bytes    packets     errors    dropped    overrun      mcast
+       9857715      58067          0          0          0          0
+    TX:  bytes    packets     errors    dropped    carrier collisions
+       9857715      58067          0          0          0          0
