@@ -1,0 +1,6 @@
+$ show cpu utilization
+CPU utilization service is on.
+
+CPU utilization
+---------------
+five seconds: 53%; one minute: 35%; five minutes: 8%

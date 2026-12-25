@@ -1,0 +1,25 @@
+$ show interfaces counters gigabitethernet 2
+      Port       InUcastPkts  InMcastPkts  InBcastPkts    InOctets   
+---------------- ------------ ------------ ------------ ------------ 
+      gi2         3141634923    15625574     48345938   206945242310 
+                                                        7            
+
+      Port       OutUcastPkts OutMcastPkts OutBcastPkts  OutOctets   
+---------------- ------------ ------------ ------------ ------------ 
+      gi2         710189238     72912829     23940191   494777161049 
+                                                        1            
+
+Alignment Errors: 0
+FCS Errors: 39
+Single Collision Frames: 0
+Multiple Collision Frames: 0
+SQE Test Errors: 0
+Deferred Transmissions: 0
+Late Collisions: 0
+Excessive Collisions: 0
+Carrier Sense Errors: 0
+Oversize Packets: 0
+Internal MAC Rx Errors: 47
+Symbol Errors: 0
+Received Pause Frames: 0
+Transmitted Pause Frames: 0

@@ -11,6 +11,7 @@ import fastiron
 import horaco
 import junos
 import routeros
+import sg300
 import snmp
 import swos
 import tplink
@@ -19,6 +20,7 @@ LOGIN = {"HOST": "192.0.2.9", "USER": "u", "PW": "p"}
 WRITING = {
     "CISCO": (cisco.CiscoBackend, {**LOGIN, "PORTS": "Te1/0/1-12", "UPLINK": "12"}),
     "ROUTEROS": (routeros.RouterOSBackend, {**LOGIN, "PORTS": "ether1-3"}),
+    "SG300": (sg300.Sg300Backend, {**LOGIN, "PORTS": "auto"}),
     "SWOS": (swos.SwosBackend, {**LOGIN, "UPLINK": "1"}),
     "TPLINK": (tplink.TplinkBackend, {**LOGIN, "UPLINK": "8"}),
     "JUNOS": (junos.JunosBackend, {**LOGIN, "PORTS": "ge-0/0/0"}),

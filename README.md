@@ -30,6 +30,7 @@ your UniFi gear.
 | **Brocade, Ruckus** ICX | Show only: starting point | One real ICX7250 | [fastiron](docs/fastiron.md) |
 | **Horaco**, Sodola, keepLINK and similar 2.5G | Show only: starting point | The makers' firmware in an emulator | [horaco](docs/horaco.md) |
 | **TP-Link Omada, Netgear**, others with SNMP | Show only: starting point | Other makers' virtual switches; no TP-Link or Netgear | [snmp](docs/snmp.md) |
+| **Cisco 300 series**, SG300 | Show and change: starting point | The recorded output of one SG300-10PP; no switch has run the agent | [sg300](docs/sg300.md) |
 
 - **Working** means used on a real network. Each guide says what was proven and what was not.
 - **Starting point** means expect rough edges and missing features. Don't put one on a network you need.
@@ -115,34 +116,34 @@ On anything but the RTL9302D, read [Using it on another switch](docs/switch.md#u
 
 What you can set from UniFi. The show-only switches are left out.
 
-| | OpenWrt | Catalyst | RouterOS | SwOS Lite | TP-Link | Juniper |
-|---|:-:|:-:|:-:|:-:|:-:|:-:|
-| VLANs, tagged and untagged | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Port on or off | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Port names | ✅ | ✅ | ✅ | ✅ | – | ✅ |
-| Port speed | ✅ | ✅ | – | – | – | – |
-| Spanning tree | ✅ | ✅ | ✅ | ✅ | – | ✅ |
-| Edge ports, BPDU guard | ✅ | ✅ | ✅ | – | – | ✅ |
-| Loop protection | ✅ | ✅ | ✅ | – | – | – |
-| Link aggregation (LACP) | opt-in | ✅ | ✅ | – | – | – |
-| IGMP snooping | ✅ | ✅ | ✅ | – | – | – |
-| Port isolation | ✅ | ✅ | – | – | – | – |
-| Port mirroring | ✅ | ✅ | – | – | – | – |
-| Storm control | ✅ | ✅ | – | – | – | – |
-| Egress rate limits | ✅ | ✅ | – | – | – | – |
-| Jumbo frames | ✅ | ✅ | – | – | – | – |
-| DHCP snooping | ✅ | ✅ | – | – | – | – |
-| Port security | ✅ | ✅ | – | – | – | – |
-| Blocked clients | ✅ | ✅ | – | – | – | – |
-| 802.1X with RADIUS | ✅ | ✅ | – | – | – | – |
-| Voice VLAN (LLDP-MED) | ✅ | ✅ | – | – | – | – |
-| ACL rules by IP address | ✅ | ✅ | – | – | – | – |
-| ACL rules by MAC address | ✅ | – | – | – | – | – |
-| Routing, static routes, DHCP server | opt-in | ✅ | – | – | – | – |
-| QoS profiles | opt-in | – | – | – | – | – |
-| PoE | untested | – | untested | – | – | – |
-| Reset port counters | ✅ | ✅ | ✅ | – | – | ✅ |
-| Restart the switch | opt-in | opt-in | opt-in | – | – | opt-in |
+| | OpenWrt | Catalyst | RouterOS | SwOS Lite | TP-Link | Juniper | SG300 |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| VLANs, tagged and untagged | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Port on or off | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Port names | ✅ | ✅ | ✅ | ✅ | – | ✅ | ✅ |
+| Port speed | ✅ | ✅ | – | – | – | – | – |
+| Spanning tree | ✅ | ✅ | ✅ | ✅ | – | ✅ | ✅ |
+| Edge ports, BPDU guard | ✅ | ✅ | ✅ | – | – | ✅ | – |
+| Loop protection | ✅ | ✅ | ✅ | – | – | – | – |
+| Link aggregation (LACP) | opt-in | ✅ | ✅ | – | – | – | – |
+| IGMP snooping | ✅ | ✅ | ✅ | – | – | – | ✅ |
+| Port isolation | ✅ | ✅ | – | – | – | – | – |
+| Port mirroring | ✅ | ✅ | – | – | – | – | – |
+| Storm control | ✅ | ✅ | – | – | – | – | – |
+| Egress rate limits | ✅ | ✅ | – | – | – | – | – |
+| Jumbo frames | ✅ | ✅ | – | – | – | – | – |
+| DHCP snooping | ✅ | ✅ | – | – | – | – | – |
+| Port security | ✅ | ✅ | – | – | – | – | – |
+| Blocked clients | ✅ | ✅ | – | – | – | – | – |
+| 802.1X with RADIUS | ✅ | ✅ | – | – | – | – | – |
+| Voice VLAN (LLDP-MED) | ✅ | ✅ | – | – | – | – | – |
+| ACL rules by IP address | ✅ | ✅ | – | – | – | – | – |
+| ACL rules by MAC address | ✅ | – | – | – | – | – | – |
+| Routing, static routes, DHCP server | opt-in | ✅ | – | – | – | – | – |
+| QoS profiles | opt-in | – | – | – | – | – | – |
+| PoE | untested | – | untested | – | – | – | untested |
+| Reset port counters | ✅ | ✅ | ✅ | – | – | ✅ | – |
+| Restart the switch | opt-in | opt-in | opt-in | – | – | opt-in | – |
 
 ✅ built in · **opt-in** off until you turn it on in the settings · **untested** written, never run on a switch · – not
 available

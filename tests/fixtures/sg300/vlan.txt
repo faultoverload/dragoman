@@ -1,0 +1,10 @@
+$ show vlan
+Created by: D-Default, S-Static, G-GVRP, R-Radius Assigned VLAN, V-Voice VLAN
+
+Vlan       Name           Tagged Ports      UnTagged Ports      Created by    
+---- ----------------- ------------------ ------------------ ---------------- 
+ 1           1                               gi1-10,Po1-8           V         
+ 10       Private                                                   S         
+ 20       Public          gi1-2,gi4-10                              S         
+ 30      Private2            gi1-10                                 S         
+ 40       Testing            gi1-10                                 S         

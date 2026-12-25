@@ -133,6 +133,10 @@ class Backend(abc.ABC):
     limits = {}                # switch_caps counts; 0 or absent leaves a count out
     table_stale = False        # True while table() repeats an old reading (rates then repeat instead of reading 0)
     shell = None               # an async callable(process) giving an SSH login the switch's CLI, or None
+    # The UniFi model this backend poses as, when it has one: (model code, display name, system id). The agent
+    # uses it when the operator has not set DEVICE_MODEL, DEVICE_MODEL_DISPLAY and DEVICE_SYSID, so a backend
+    # for a switch with its own shape does not have to be told which model to draw. None: the agent's defaults.
+    model = None
 
     # --- read side: called on every inform --------------------------------------------------------------------
     @abc.abstractmethod

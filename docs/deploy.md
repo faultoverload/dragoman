@@ -11,7 +11,7 @@ repository's GitHub container registry for every `v*` tag (`.github/workflows/ci
 `switch-b.env` hold each one's settings, `secrets/` its login (`secrets/switch-a.env.example` shows the form). Copy
 the folder, fill in the files, `docker compose up -d`, check the log for the commands the agent would send (it starts
 with `CISCO_APPLY=0`), then adopt each device in the controller. For another switch, start from its settings file in the same
-folder: `mikrotik.env`, `mikrotik-swos.env`, `tplink.env`, `horaco.env`, `juniper.env`, `icx.env` or `snmp.env`.
+folder: `mikrotik.env`, `mikrotik-swos.env`, `tplink.env`, `horaco.env`, `juniper.env`, `icx.env`, `sg300.env` or `snmp.env`.
 
 ## The image
 
@@ -105,6 +105,8 @@ to the settings file. Never put them in `compose.yaml`, the image or a build arg
 | Setting | What |
 |---|---|
 | `CISCO_PW`, `ROUTEROS_PW`, `SWOS_PW`, `TPLINK_PW`, `HORACO_PW`, `JUNOS_PW`, `FASTIRON_PW` | the switch's login |
+| `SG300_PW` | the 300 series' login (the SSH session asks for the user name and the password inside it) |
+| `SG300_ENABLE_PW` | the 300 series' privileged password, when the login it takes is not already privileged |
 | `FASTIRON_ENABLE_PW` | an ICX's `enable` password, if it asks for one |
 | `SNMP_COMMUNITY` | the switch's read-only SNMP community |
 | `CONTROLLER_API_KEY` or `CONTROLLER_PASS` | the controller's API key or admin password (only with `CONTROLLER_URL`) |
@@ -112,6 +114,59 @@ to the settings file. Never put them in `compose.yaml`, the image or a build arg
 Anyone who can run `docker inspect` on the host sees a container's environment, so access to the Docker socket is
 access to these. The agent never logs them, and the settings check never prints a secret's value, not even a wrong
 one.
+
+## A Cisco 300 series
+
+The SG300 backend's settings file is **[examples/sg300.env](../examples/sg300.env)**, and the password goes in a
+secrets file of its own (`secrets/sg300.env`, `secrets/switch-a.env.example` shows the form). One container, one
+switch, the controller elsewhere on the network:
+
+```yaml
+services:
+  sg300:
+    image: ghcr.io/wmcparla/dragoman:0.15.0   # or build it: build: ../agent
+    restart: unless-stopped
+    read_only: true                 # all state is in /state
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    env_file: [./sg300.env, ./secrets/sg300.env]
+    environment:
+      INFORM_URL: http://192.0.2.1:8080/inform   # your controller, by IP address
+      DEVICE_IP: 192.0.2.21          # an address of this Docker host the controller can reach
+      DEVICE_SSH_PORT: "2222"       # an unprivileged port inside the container
+    ports: ["192.0.2.21:22:2222"]   # the controller's adoption login
+    volumes: [sg300:/state]         # the adoption: keep it across upgrades
+    logging:
+      driver: local
+      options: {max-size: 10m, max-file: "3"}
+
+volumes:
+  sg300:
+```
+
+`DEVICE_IP` and the published port are the bridge-networking way round, described in "Networking" above: the
+controller adopts over the inform connection and reaches the agent's own SSH login on the published port. The
+switch itself is reached over SSH on port 22 (`SG300_HOST`), which the container does not need published.
+
+**The four write flags are all off by default**, and they are the only settings that can change the switch:
+
+| Flag | Default | What it turns on |
+|---|---|---|
+| `SG300_APPLY` | `0` | the agent sends the commands the controller's config asks for. With `0` the agent still makes the plan, shows it in the log and sends nothing |
+| `SG300_SAVE` | `0` | the agent writes the startup config (`copy running-config startup-config`) after a change it confirmed. With `0` a change that was not confirmed disappears at the next reload |
+| `SG300_OVERRIDE` | `0` | the agent pushes over a change that was made on the switch by hand. With `0` the drift is reported and nothing is sent |
+| `SG300_ALLOW_RELOAD` | `0` | the controller's Restart reloads the switch. With `0` the request is only logged |
+
+`SG300_ROLLBACK` is **not** a write flag but it is the one that matters if a flag is left on: it is the
+**watchdog**, in **minutes** (the unit `reload in` takes), and it is armed before every push and taken off after
+a confirmed one. `SG300_ROLLBACK=0` turns it off, and then a push that cut the agent off needs a console.
+
+**Do not turn any of them on before the staged runbook has been followed**:
+**[sg300-rollout.md](sg300-rollout.md)**. The order there is read-only first, then one spare port, then one VLAN,
+then the rest, with the access point's port the last thing to touch.
+
+The full table of settings is below, generated from `agent/settings.py`; the SG300's own rows are the `sg300`
+ones.
 
 ## Settings
 
@@ -136,7 +191,7 @@ the two differ or when the code reads a variable that is not in it.
 |---|---|---|---|
 | `INFORM_URL` | `http://controller:8080/inform` | all | The controller's inform URL, `http://<controller>:8080/inform`. |
 | `STATE_DIR` | `/state` | all | Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000). |
-| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), `tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `horaco` (a Horaco or the same switch under another brand, read-only, `docs/horaco.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, read-only, `docs/fastiron.md`) or `snmp` (TP-Link Omada, Netgear and others, read-only, `docs/snmp.md`). |
+| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), `tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `horaco` (a Horaco or the same switch under another brand, read-only, `docs/horaco.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, read-only, `docs/fastiron.md`), `snmp` (TP-Link Omada, Netgear and others, read-only, `docs/snmp.md`) or `sg300` (a Cisco 300 series, `docs/sg300.md`). |
 | `DEVICE_MAC` | required | all | The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's serial. A new MAC is a new device: the controller adopts it again. Two agents with one MAC are one device to the controller, so there is no default. |
 | `DEVICE_MODEL` | `US24PRO` | all | The UniFi model code it poses as (`docs/testing.md` has tested choices). |
 | `DEVICE_MODEL_DISPLAY` | `USW-Pro-24-PoE` | all | The model's display name. |
@@ -247,6 +302,23 @@ the two differ or when the code reads a variable that is not in it.
 | `SNMP_COMMUNITY` | required | snmp | Its read-only SNMPv2c community. It travels in clear text; keep it in an env file. |
 | `SNMP_PORTS` | `auto` | snmp | `auto` (every Ethernet interface, in the switch's order) or interface numbers (ifIndex), UniFi port 1 first, e.g. `1-24,49-52`. The agent logs the map it uses. |
 | `SNMP_UPLINK` | unset | snmp | UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). |
+| `SG300_HOST` | required | sg300 | The switch's management address. |
+| `SG300_PORT` | `22` | sg300 | Its SSH port. |
+| `SG300_USER` | required | sg300 | Its login (`docs/sg300.md`). |
+| `SG300_PW` | required | sg300 | Its password. Keep it in an env file. |
+| `SG300_ENABLE_PW` | unset | sg300 | The password of the privileged session the switch asks for inside the SSH session, when the login it takes is not already privileged. Keep it in an env file. |
+| `SG300_PORTS` | `auto` | sg300 | `auto` (every port the switch reports, in its order) or its own port numbers, UniFi port 1 first, e.g. `1-8,9-10`. The agent logs the map it uses. |
+| `SG300_UPLINK` | unset | sg300 | UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). |
+| `SG300_APPLY` | `0` | sg300 | `1` applies the translated config; `0` only logs the commands it would send. |
+| `SG300_SAVE` | `0` | sg300 | `1` writes the startup config after a change the agent confirmed; `0` leaves the startup config alone, so a change that was not confirmed disappears at the next reload. |
+| `SG300_GUARD_NATIVE` | unset | sg300 | The ports whose untagged VLAN must never change (the trunk to the switch above). The agent refuses a config that would change it, because the management address hangs on it. |
+| `SG300_GUARD_PORTS` | unset | sg300 | The ports whose VLAN membership must never change (the port the access point is on). The agent refuses a config that would change it. |
+| `SG300_POE_BUDGET` | `0` | sg300 | The switch's PoE budget in watts, for a switch that does not report it. 62 on an SG300-10PP. |
+| `SG300_ROLLBACK` | `30` | sg300 | Minutes the switch has to reload itself if a push cuts the agent off (`reload in <minutes>`), which brings back the startup config that was not written (`docs/sg300.md`, "Applying"). 0 turns the watchdog off. |
+| `SG300_OVERRIDE` | `0` | sg300 | `1` pushes over a change that was made on the switch by hand (drift); `0` reports the drift and sends nothing. |
+| `SG300_ALLOW_RELOAD` | `0` | sg300 | `1` lets the controller's Restart reload the switch; `0` only logs the request. |
+| `SG300_REPIN` | `0` | sg300 | `1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it afterwards. |
+| `SG300_TIMEOUT` | `60` | sg300 | Seconds the agent waits for the switch to answer before it gives up on the session. The 300 series asks a question before it does the thing and waits for the answer, so the wait has to be bounded. |
 <!-- env-table:end -->
 
 ## Health

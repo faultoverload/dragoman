@@ -1,0 +1,47 @@
+$ show mac address-table
+Flags: I - Internal usage VLAN
+Aging time is 300 sec
+
+    Vlan          Mac Address         Port       Type    
+------------ --------------------- ---------- ---------- 
+     1         00:15:fa:df:95:a1      gi7      dynamic   
+     1         00:e1:6d:a0:05:c0       0         self    
+     1         50:eb:f6:89:a5:18      gi7      dynamic   
+     1         78:45:58:b0:d7:35      gi2      dynamic   
+     1         80:2a:a8:bb:14:98      gi7      dynamic   
+     1         a4:bb:6d:4b:0e:05      gi7      dynamic   
+     20        00:15:fa:df:95:a1      gi7      dynamic   
+     20        00:15:fa:f0:ac:3b      gi7      dynamic   
+     20        00:1f:7b:68:0d:db      gi2      dynamic   
+     20        00:1f:7b:d1:3b:b1      gi2      dynamic   
+     20        00:e0:4c:2c:00:b3      gi7      dynamic   
+     20        14:2b:2f:d2:74:15      gi2      dynamic   
+     20        3c:9b:d6:a9:a8:26      gi7      dynamic   
+     20        52:ae:1a:d8:0a:3e      gi2      dynamic   
+     20        64:57:25:f9:97:30      gi2      dynamic   
+     20        6c:2a:df:1f:12:4f      gi2      dynamic   
+     20        74:56:3c:a3:73:29      gi7      dynamic   
+     20        7c:78:b2:ff:4c:99      gi2      dynamic   
+     20        7c:d5:66:1c:7e:65      gi2      dynamic   
+     20        80:2a:a8:bb:14:98      gi7      dynamic   
+     20        88:56:a6:2e:9c:13      gi2      dynamic   
+     20        88:56:a6:25:cc:46      gi2      dynamic   
+     20        ac:b4:80:a9:c8:a4      gi7      dynamic   
+     20        b0:72:bf:fb:a5:35      gi2      dynamic   
+     20        b4:8a:0a:b1:90:bc      gi2      dynamic   
+     20        c4:5b:be:b6:e5:54      gi2      dynamic   
+     20        c4:5b:be:f9:7d:a1      gi2      dynamic   
+     20        c4:5b:be:d1:0b:9a      gi2      dynamic   
+     20        c4:5b:be:9d:fb:6f      gi2      dynamic   
+     20        c4:5b:be:12:1b:f1      gi2      dynamic   
+     20        c4:dd:57:13:48:1a      gi2      dynamic   
+     20        d6:8e:d3:0e:16:ae      gi2      dynamic   
+     20        e4:b0:63:f3:a8:4b      gi2      dynamic   
+     20        e8:68:e7:32:64:d2      gi2      dynamic   
+     20        e8:68:e7:63:34:5f      gi2      dynamic   
+     20        e8:68:e7:a2:f2:94      gi2      dynamic   
+     20        f8:28:19:c2:5b:75      gi2      dynamic   
+     20        fa:ea:d4:be:85:3f      gi2      dynamic   
+     30        00:15:fa:df:95:a1      gi7      dynamic   
+     30        00:15:fa:31:e4:fb      gi7      dynamic   
+     40        00:15:fa:df:95:a1      gi7      dynamic   

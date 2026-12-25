@@ -1,0 +1,10 @@
+$ show ip interface
+    IP Address        I/F    I/F Status  Type   Redirect Status 
+                             admin/oper                         
+------------------ --------- ---------- ------- -------- ------ 
+10.0.1.10/27       vlan 1    UP/UP      Static  enable   Valid  
+
+
+  Gateway IP Address        Activity status       Type   
+----------------------- ----------------------- -------- 
+10.0.1.1                Active                  static   

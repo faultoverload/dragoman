@@ -1,0 +1,103 @@
+$ show running-config
+config-file-header
+switcha005c0
+v1.4.11.4 / R800_NIK_1_4_219_025
+CLI v1.0
+set system mode switch 
+
+file SSD indicator encrypted
+@
+ssd-control-start
+ssd config
+ssd file passphrase control unrestricted
+no ssd file integrity control
+ssd-control-end cb0a3fdb1f3a1af4e4430033719968c0
+!
+vlan database
+vlan 10,20,30,40
+exit
+voice vlan oui-table add 0001e3 Siemens_AG_phone________
+voice vlan oui-table add 00036b Cisco_phone_____________
+voice vlan oui-table add 00096e Avaya___________________
+voice vlan oui-table add 000fe2 H3C_Aolynk______________
+voice vlan oui-table add 0060b9 Philips_and_NEC_AG_phone
+voice vlan oui-table add 00d01e Pingtel_phone___________
+voice vlan oui-table add 00e075 Polycom/Veritel_phone___
+voice vlan oui-table add 00e0bb 3Com_phone______________
+ip dhcp relay address 10.0.2.2
+ip dhcp relay address 10.0.3.2
+ip dhcp relay address 10.0.4.2
+hostname switcha005c0
+no passwords complexity enable
+username cisco password <REDACTED>
+username hermes password <REDACTED>
+ip ssh server
+clock timezone EST -5
+clock summer-time EDT recurring usa
+clock source sntp
+sntp unicast client enable
+sntp unicast client poll
+sntp server 10.0.1.1 poll
+!
+interface vlan 1
+ ip address 10.0.1.10 255.255.255.224
+ no ip address dhcp
+!
+interface vlan 10
+ name Private
+!
+interface vlan 20
+ name Public
+!
+interface vlan 30
+ name Private2
+!
+interface vlan 40
+ name Testing
+!
+interface gigabitethernet1
+ switchport trunk allowed vlan add 20,30,40
+ no cdp log mismatch native
+!
+interface gigabitethernet2
+ description "AP Hallway A"
+ switchport trunk allowed vlan add 20,30,40
+ no cdp log mismatch native
+!
+interface gigabitethernet3
+ description SBC
+ switchport trunk allowed vlan add 30,40
+ no cdp log mismatch native
+!
+interface gigabitethernet4
+ description "SBC IoT"
+ switchport trunk allowed vlan add 20,30,40
+ no cdp log mismatch native
+!
+interface gigabitethernet5
+ switchport trunk allowed vlan add 20,30,40
+ no cdp log mismatch native
+!
+interface gigabitethernet6
+ switchport trunk allowed vlan add 20,30,40
+ no cdp log mismatch native
+!
+interface gigabitethernet7
+ description "Uplink to SW3750 Gi1/0/23"
+ switchport trunk allowed vlan add 20,30,40
+ no cdp log mismatch native
+!
+interface gigabitethernet8
+ switchport trunk allowed vlan add 20,30,40
+ no cdp log mismatch native
+!
+interface gigabitethernet9
+ switchport trunk allowed vlan add 20,30,40
+ no cdp log mismatch native
+!
+interface gigabitethernet10
+ switchport trunk allowed vlan add 20,30,40
+ no cdp log mismatch native
+!
+exit
+ip default-gateway 10.0.1.1

@@ -283,6 +283,27 @@ def with_environment(body, env):
     return body
 
 
+def identity(ports):
+    """(model code, display name, system id) the agent poses as.
+
+    A backend that has a model of its own (backend.Backend.model) is drawn as that model, unless the
+    operator has set DEVICE_MODEL, DEVICE_MODEL_DISPLAY or DEVICE_SYSID: the settings are then the
+    operator's own word and the backend does not overrule them. A backend with no model of its own uses the
+    agent's defaults (a USW Pro 24 PoE), as every backend did before.
+
+    A backend that is not one (a test's stand-in) has no model: the defaults are used then too.
+    """
+    model = getattr(ports, "model", None)
+    if not isinstance(model, (tuple, list)) or len(model) != 3 or not isinstance(model[0], str):
+        return MODEL, MODEL_DISPLAY, SYSID
+    code, display, sysid = model
+    # The operator's own settings win, one by one: the model code, the display name and the system id are
+    # three separate settings and the operator may set only one of them.
+    return (os.environ.get("DEVICE_MODEL", code),
+            os.environ.get("DEVICE_MODEL_DISPLAY", display),
+            int(os.environ.get("DEVICE_SYSID") or sysid))
+
+
 def payload(state, ports, ip):
     now = time.time()
     table = RATES.apply(LEARN.apply(ports.table(), now), now, stale=getattr(ports, "table_stale", False))
@@ -299,8 +320,11 @@ def payload(state, ports, ip):
         percent["cpu"] = real["cpu"]
     adopted = state["adopted"]
     serial = MAC.replace(":", "").upper()
+    # The model the agent poses as: the backend's own when it has one and the operator has not set the
+    # settings, so a backend for a switch with its own shape draws that shape and not a 24-port default.
+    model, display, sysid = identity(ports)
     return with_environment({
-        "mac": MAC, "serial": serial, "model": MODEL, "model_display": MODEL_DISPLAY,
+        "mac": MAC, "serial": serial, "model": model, "model_display": display,
         "version": DEVICE.version(state),
         # The controller refuses a hostname in inform_url ("invalid inform_ip", HTTP 400): report an IP literal.
         "hostname": HOSTNAME, "ip": ip, "netmask": "255.255.255.0",
@@ -310,7 +334,7 @@ def payload(state, ports, ip):
         **lifecycle.ConfigApply(state).report(),   # cfgversion (only what was applied), commit_errors
         "architecture": "armv7l", "kernel_version": "3.6.5", "board_rev": 20, "bootrom_version": "usw-lab",
         "manufacturer_id": 61, "required_version": "4.3.22", "required_versions": ["4.3.22"],
-        **({"sysid": SYSID} if SYSID else {}),
+        **({"sysid": sysid} if sysid else {}),
         "uptime": uptime, "time": int(now), "time_ms": int((now % 1) * 1000),
         "inform_min_interval": 15, "uplink": "eth0", "isolated": False, "internet": True,
         "has_fan": True, "fan_level": 40, "has_temperature": True, "general_temperature": 41,
@@ -693,6 +717,9 @@ def main():
     elif kind == "snmp":
         from snmp import SnmpBackend
         ports = SnmpBackend(STATE_DIR, mac=MAC)
+    elif kind == "sg300":
+        from sg300 import Sg300Backend
+        ports = Sg300Backend(STATE_DIR, mac=MAC)
     else:
         ports = Ports()
     off = [f for f in os.environ.get("DEVICE_FEATURES_OFF", "").split(",") if f]

@@ -21,7 +21,7 @@ import portcfg
 
 EX_CONFIG = 78   # sysexits.h: configuration error
 # A variable with one of these prefixes that is not in SPEC is a typo or a leftover, never ignored silently.
-PREFIXES = ("DEVICE_", "CISCO_", "ROUTEROS_", "SWOS_", "TPLINK_", "HORACO_", "JUNOS_", "FASTIRON_", "SNMP_", "CONTROLLER_", "HEARTBEAT_")
+PREFIXES = ("DEVICE_", "CISCO_", "ROUTEROS_", "SWOS_", "TPLINK_", "HORACO_", "JUNOS_", "FASTIRON_", "SNMP_", "SG300_", "CONTROLLER_", "HEARTBEAT_")
 
 
 class Setting(NamedTuple):
@@ -131,6 +131,13 @@ def icx_list(v):
         fastiron.expand(v)
 
 
+def sg300_ports(v):
+    """The 300 series' own port numbers, as a list like "1-8,10"."""
+    if v != "auto":
+        import sg300_cli
+        sg300_cli.expand_ports(v)
+
+
 def readable_file(v):
     if not os.path.isfile(v) or not os.access(v, os.R_OK):
         raise ValueError("is not a readable file in the container (mount it)")
@@ -145,13 +152,13 @@ SPEC = [
     Setting("STATE_DIR", "/state", "all", None,
             "Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the "
             "switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000)."),
-    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "routeros", "swos", "tplink", "horaco", "junos", "fastiron", "snmp"),
+    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "routeros", "swos", "tplink", "horaco", "junos", "fastiron", "snmp", "sg300"),
             "`sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a "
             "MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), "
             "`tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `horaco` (a Horaco or the same switch under another brand, "
             "read-only, `docs/horaco.md`), "
-            "`junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, read-only, `docs/fastiron.md`) or `snmp` (TP-Link Omada, Netgear "
-            "and others, read-only, `docs/snmp.md`)."),
+            "`junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, read-only, `docs/fastiron.md`), `snmp` (TP-Link Omada, Netgear "
+            "and others, read-only, `docs/snmp.md`) or `sg300` (a Cisco 300 series, `docs/sg300.md`)."),
     Setting("DEVICE_MAC", None, "all", mac,
             "The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network "
             "may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's "
@@ -383,11 +390,53 @@ SPEC = [
             "first, e.g. `1-24,49-52`. The agent logs the map it uses."),
     Setting("SNMP_UPLINK", None, "snmp", integer(0),
             "UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs).", empty_ok=True),
+    # Cisco 300 series backend
+    Setting("SG300_HOST", None, "sg300", host, "The switch's management address.", required=True),
+    Setting("SG300_PORT", "22", "sg300", integer(1, 65535), "Its SSH port."),
+    Setting("SG300_USER", None, "sg300", None, "Its login (`docs/sg300.md`).", required=True),
+    Setting("SG300_PW", None, "sg300", None, "Its password. Keep it in an env file.", secret=True, required=True),
+    Setting("SG300_ENABLE_PW", None, "sg300", None,
+            "The password of the privileged session the switch asks for inside the SSH session, when the login it "
+            "takes is not already privileged. Keep it in an env file.", secret=True, empty_ok=True),
+    Setting("SG300_PORTS", "auto", "sg300", sg300_ports,
+            "`auto` (every port the switch reports, in its order) or its own port numbers, UniFi port 1 first, e.g. "
+            "`1-8,9-10`. The agent logs the map it uses."),
+    Setting("SG300_UPLINK", None, "sg300", integer(0),
+            "UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs).", empty_ok=True),
+    Setting("SG300_APPLY", "0", "sg300", flag,
+            "`1` applies the translated config; `0` only logs the commands it would send."),
+    Setting("SG300_SAVE", "0", "sg300", flag,
+            "`1` writes the startup config after a change the agent confirmed; `0` leaves the startup config alone, "
+            "so a change that was not confirmed disappears at the next reload."),
+    Setting("SG300_GUARD_NATIVE", None, "sg300", sg300_ports,
+            "The ports whose untagged VLAN must never change (the trunk to the switch above). The agent refuses a "
+            "config that would change it, because the management address hangs on it.", empty_ok=True),
+    Setting("SG300_GUARD_PORTS", None, "sg300", sg300_ports,
+            "The ports whose VLAN membership must never change (the port the access point is on). The agent refuses "
+            "a config that would change it.", empty_ok=True),
+    Setting("SG300_POE_BUDGET", "0", "sg300", integer(0, 1000),
+            "The switch's PoE budget in watts, for a switch that does not report it. 62 on an SG300-10PP."),
+    Setting("SG300_ROLLBACK", "30", "sg300", integer(0, 900),
+            "Minutes the switch has to reload itself if a push cuts the agent off (`reload in <minutes>`), "
+            "which brings back the startup config that was not written (`docs/sg300.md`, \"Applying\"). "
+            "0 turns the watchdog off."),
+    Setting("SG300_OVERRIDE", "0", "sg300", flag,
+            "`1` pushes over a change that was made on the switch by hand (drift); `0` reports the drift and "
+            "sends nothing."),
+    Setting("SG300_ALLOW_RELOAD", "0", "sg300", flag,
+            "`1` lets the controller's Restart reload the switch; `0` only logs the request."),
+    Setting("SG300_REPIN", "0", "sg300", flag,
+            "`1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it "
+            "afterwards."),
+    Setting("SG300_TIMEOUT", "60", "sg300", integer(1, 3600),
+            "Seconds the agent waits for the switch to answer before it gives up on the session. The 300 series "
+            "asks a question before it does the thing and waits for the answer, so the wait has to be bounded."),
 ]
 
 BY_NAME = {s.name: s for s in SPEC}
 SCOPES = {"all": "all", "real": "all but sim", "sim": "sim", "cisco": "cisco", "routeros": "routeros",
-          "swos": "swos", "tplink": "tplink", "horaco": "horaco", "junos": "junos", "fastiron": "fastiron", "snmp": "snmp", "image": "health check"}
+          "swos": "swos", "tplink": "tplink", "horaco": "horaco", "junos": "junos", "fastiron": "fastiron",
+          "snmp": "snmp", "sg300": "sg300", "image": "health check"}
 
 
 # --- checking ----------------------------------------------------------------------------------------------------
@@ -476,12 +525,25 @@ def validate(env):
             errors.append(f"ROUTEROS_POE={env['ROUTEROS_POE']}: not possible with ROUTEROS_READ_ONLY=1")
     if backend == "swos" and env.get("SWOS_APPLY") == "1" and not int(env.get("SWOS_UPLINK") or 0):
         errors.append("SWOS_UPLINK: required with SWOS_APPLY=1 (nothing on SwOS undoes a change that cuts the agent off)")
-    if backend in ("routeros", "swos", "tplink", "horaco", "junos", "fastiron", "snmp"):
+    if backend in ("routeros", "swos", "tplink", "horaco", "junos", "fastiron", "snmp", "sg300"):
         off = sorted({f for f in env.get("DEVICE_FEATURES_OFF", "").split(",") if f}
                      - ({"igmp-snooping"} if backend == "routeros" else set()))
         if off:
             errors.append(f"DEVICE_FEATURES_OFF: this backend cannot withhold {', '.join(off)}; it can withhold "
                           + ("igmp-snooping" if backend == "routeros" else "nothing"))
+    if backend == "sg300":
+        import sg300_cli
+        count = len(sg300_cli.expand_ports(env.get("SG300_PORTS", "auto"))) or 10
+        for name in ("SG300_UPLINK", "SG300_GUARD_NATIVE", "SG300_GUARD_PORTS"):
+            value = env.get(name)
+            if not value:
+                continue
+            numbers = sg300_cli.expand_ports(value)
+            if numbers and max(numbers) > count:
+                errors.append(f"{name}={value}: not a port in SG300_PORTS (1-{count})")
+        if env.get("SG300_APPLY") == "1" and not env.get("SG300_GUARD_NATIVE"):
+            warnings.append("SG300_GUARD_NATIVE unset: a config may change the untagged VLAN of the uplink, which "
+                            "is where the management address hangs")
     if backend != "sim":
         import controller_api
         if env.get("CONTROLLER_URL"):
