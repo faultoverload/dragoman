@@ -589,3 +589,12 @@ class WritePortsSettingTest(unittest.TestCase):
         self.assertTrue(any("SG300_WRITE_PORTS" in w for w in warnings), warnings)
         _, warnings = self.check(SG300_APPLY="1", SG300_WRITE_PORTS="3")
         self.assertFalse(any("SG300_WRITE_PORTS" in w for w in warnings), warnings)
+
+    def test_applying_with_the_watchdog_off_is_an_error(self):
+        # The switch undoes a change that cuts the agent off only when the watchdog is armed.
+        errors, _ = self.check(SG300_APPLY="1", SG300_ROLLBACK="0")
+        self.assertTrue(any("SG300_ROLLBACK" in e for e in errors), errors)
+        errors, _ = self.check(SG300_APPLY="1")
+        self.assertFalse(any("SG300_ROLLBACK" in e for e in errors), errors)
+        errors, _ = self.check(SG300_ROLLBACK="0")
+        self.assertFalse(any("SG300_ROLLBACK" in e for e in errors), errors)

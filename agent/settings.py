@@ -667,7 +667,7 @@ SPEC = [
     Setting("SG300_ROLLBACK", "30", "sg300", integer(0, 900),
             "Minutes the switch has to reload itself if a push cuts the agent off (`reload in <minutes>`), "
             "which brings back the startup config that was not written (`docs/sg300.md`, \"Applying\"). "
-            "0 turns the watchdog off."),
+            "Required with `SG300_APPLY=1`: with `0` nothing is pushed."),
     Setting("SG300_OVERRIDE", "0", "sg300", flag,
             "`1` pushes over a change that was made on the switch by hand (drift); `0` reports the drift and "
             "sends nothing."),
@@ -866,6 +866,9 @@ def validate(env):
             numbers = sg300_cli.expand_ports(value)
             if numbers and max(numbers) > count:
                 errors.append(f"{name}={value}: not a port in SG300_PORTS (1-{count})")
+        if env.get("SG300_APPLY") == "1" and not int(env.get("SG300_ROLLBACK", "30") or 0):
+            errors.append("SG300_ROLLBACK: required with SG300_APPLY=1 (nothing on the switch undoes a change that "
+                          "cuts the agent off); a number of minutes, 30 by default")
         if env.get("SG300_APPLY") == "1" and not env.get("SG300_WRITE_PORTS"):
             warnings.append("SG300_WRITE_PORTS unset: a config may change any port the guard does not protect; name the "
                             "one spare port for the first change")

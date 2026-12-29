@@ -36,6 +36,8 @@ READ_EVERY = 30
 MAX_OUTPUT = 8 * 1024 * 1024        # characters of one command
 # The 300 series firmware of 1.4.x offers only these key exchanges and this host key type. They are behind the
 # current ones, so a newer firmware never uses them; they are added, not replaced.
+SSH_GAP = 3.0         # seconds between two connections to the switch (docs/sg300.md, "Protocol mismatch")
+SSH_RETRIES = 3       # more tries for a connect the switch answered with text
 LEGACY = {"kex_algs": "+diffie-hellman-group-exchange-sha1,diffie-hellman-group1-sha1",
           "server_host_key_algs": "+ssh-rsa",
           "encryption_algs": "+aes256-cbc,aes192-cbc,aes128-cbc,3des-cbc"}
@@ -378,6 +380,9 @@ class Sg300Backend(PolledBackend):
         self.write_ports = (frozenset(sg300_cli.expand_ports(os.environ["SG300_WRITE_PORTS"]))
                             if os.environ.get("SG300_WRITE_PORTS") else None)
         self.save = os.environ.get("SG300_SAVE", "0") == "1"
+        # The switch answers a connection that follows the last one too closely with the text "Protocol mismatch." (one
+        # in twenty; none in thirty connects 3 s apart): leave a gap between connections and try a failed one again.
+        self.pins.ssh_gap, self.pins.ssh_retries = SSH_GAP, SSH_RETRIES
         # The minutes the switch has to reload itself if the push cuts the agent off. The watchdog is the
         # `reload in <minutes>` of the 300 series: the switch reboots and comes back with the startup
         # config, which was not written, so the old working config is back. 0 turns the watchdog off.
@@ -729,12 +734,18 @@ class Sg300Backend(PolledBackend):
             log.info("translator: drift on %s is pushed over (SG300_OVERRIDE=1): %s", self.host,
                      "; ".join(d.words() for d in drift))
         log.info("translator: %s on %s, not saved until they are confirmed", plan.summary(), self.host)
+        if not self.watchdog:
+            # Every change this agent makes is undone by the switch itself unless the agent confirms it. With the
+            # watchdog off nothing undoes a change that cuts the agent off, so nothing is sent.
+            log.info("translator: REFUSED on %s: the rollback watchdog is off (SG300_ROLLBACK=0), so nothing is "
+                     "sent; set SG300_ROLLBACK to a number of minutes", self.host)
+            return False
         armed = self._arm()
-        if self.watchdog and not armed:
+        if not armed:
             # The rollback is the only way back from a lock-out without a console, and `reload in` is
             # ASSUMED-SYNTAX on this firmware. A push without it is a push the operator did not agree to.
-            log.info("translator: REFUSED on %s: the rollback watchdog could not be armed, so nothing is sent "
-                     "(SG300_ROLLBACK=0 turns the watchdog off on purpose)", self.host)
+            log.info("translator: REFUSED on %s: the rollback watchdog could not be armed, so nothing is sent",
+                     self.host)
             return False
         try:
             asyncio.run(self._send(plan.commands))

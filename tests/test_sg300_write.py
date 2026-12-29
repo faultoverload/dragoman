@@ -403,7 +403,7 @@ class Emulated(unittest.TestCase):
     # --- the apply -----------------------------------------------------
     def test_the_apply_pushes_and_saves(self):
         switch = Sg300()
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         b._cfg = self.config()
         b._reconcile()
         self.assertIn("configure terminal", switch.typed)
@@ -415,7 +415,7 @@ class Emulated(unittest.TestCase):
         # A switch that ignores the change: the read-back does not show it, so the startup config is not
         # written and the change is undone.
         switch = Sg300(broken=True)
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         b._cfg = self.config()
         b._reconcile()
         self.assertNotIn("copy running-config startup-config", switch.typed)
@@ -424,14 +424,14 @@ class Emulated(unittest.TestCase):
 
     def test_write_ports_that_name_the_changed_port_let_the_push_go(self):
         switch = Sg300()
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="0", SG300_WRITE_PORTS="3")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="5", SG300_WRITE_PORTS="3")
         b._cfg = self.config()
         b._reconcile()
         self.assertIn("description \"SBC New\"", switch.typed)
 
     def test_write_ports_that_do_not_name_the_changed_port_send_nothing(self):
         switch = Sg300()
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="0", SG300_WRITE_PORTS="5")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="5", SG300_WRITE_PORTS="5")
         b._cfg = self.config()
         b._reconcile()
         self.assertNotIn("description \"SBC New\"", switch.typed)
@@ -442,7 +442,7 @@ class Emulated(unittest.TestCase):
         # The switch refuses a command with its own "%" answer: the push stops there, nothing after it is
         # sent, and the startup config is not written.
         switch = Sg300(refuse={"description \"SBC New\"": "% Invalid input detected at '^' marker."})
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         b._cfg = self.config()
         b._reconcile()
         self.assertNotIn("copy running-config startup-config", switch.typed)
@@ -452,7 +452,7 @@ class Emulated(unittest.TestCase):
 
     def test_a_session_that_drops_mid_apply_is_not_saved(self):
         switch = Sg300(drop_after="description \"SBC New\"")
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         b._cfg = self.config()
         b._reconcile()
         self.assertFalse(switch.saved)
@@ -467,13 +467,15 @@ class Emulated(unittest.TestCase):
         # The switch's own question was answered.
         self.assertIn("y", switch.typed)
 
-    def test_the_watchdog_is_not_armed_when_it_is_off(self):
+    def test_a_push_is_refused_when_the_watchdog_is_off(self):
+        # Every change is undone by the switch itself unless the agent confirms it: with SG300_ROLLBACK=0 nothing
+        # undoes a change that cuts the agent off, so nothing is sent, not even the watchdog.
         switch = Sg300()
         b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="0")
         b._cfg = self.config()
         b._reconcile()
-        self.assertNotIn("reload in 0", switch.typed)
         self.assertFalse([c for c in switch.typed if c.startswith("reload")])
+        self.assertEqual([], [c for c in switch.typed if c.startswith(("vlan", "interface", "switchport"))])
 
     def test_the_watchdog_is_armed_outside_the_configuration_mode(self):
         # `reload` is an EXEC command of the 300 series: in the configuration mode the switch refuses it,
@@ -494,7 +496,7 @@ class Emulated(unittest.TestCase):
         # `copy startup-config running-config` is an EXEC command too: in the configuration mode the
         # switch refuses it, and the change would not be undone.
         switch = Sg300(broken=True)
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         b._cfg = self.config()
         b._reconcile()
         # The mode the session was in when the revert was sent: the EXEC prompt, not the configuration
@@ -504,7 +506,7 @@ class Emulated(unittest.TestCase):
     # --- the guard -----------------------------------------------------
     def test_a_config_that_would_cut_the_ap_off_is_refused(self):
         switch = Sg300()
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         # The controller wants gi2 (the access point's port) on another VLAN.
         b._cfg = ("switch.port.2.name=AP\n"
                   "switch.port.2.pvid=10\n"
@@ -515,7 +517,7 @@ class Emulated(unittest.TestCase):
 
     def test_a_config_that_would_delete_the_management_vlan_is_refused(self):
         switch = Sg300()
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         # The controller's config names VLANs 20, 30 and 40 but not VLAN 1: the switch's own address
         # (10.0.1.10) is on VLAN 1, so the plan would delete the VLAN the agent talks to the switch on.
         b._cfg = (self.config() +
@@ -533,7 +535,7 @@ class Emulated(unittest.TestCase):
     # --- the drift -----------------------------------------------------
     def test_a_hand_made_change_is_reported_and_not_pushed_over(self):
         switch = Sg300()
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         b._cfg = self.config()
         b._reconcile()
         # Somebody changes the switch by hand: the description of gi3 is not what the agent applied.
@@ -548,7 +550,7 @@ class Emulated(unittest.TestCase):
 
     def test_the_drift_is_pushed_over_with_the_override(self):
         switch = Sg300()
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0", SG300_OVERRIDE="1")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5", SG300_OVERRIDE="1")
         b._cfg = self.config()
         b._reconcile()
         switch.running = switch.running.replace('description "SBC New"', 'description "By Hand"')
@@ -559,7 +561,7 @@ class Emulated(unittest.TestCase):
     # --- the applied record --------------------------------------------
     def test_the_applied_record_is_written(self):
         switch = Sg300()
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="0")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="5")
         b._cfg = self.config()
         b._reconcile()
         self.assertTrue(os.path.exists(b.applied_file))
@@ -603,7 +605,7 @@ class Reviewed(unittest.TestCase):
 
     def test_the_ap_port_is_guarded_when_the_neighbours_are_read(self):
         switch = Sg300()
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="0")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="5")
         b._cfg = self.AP_CONFIG
         b._reconcile()
         self.assertEqual(self.sent(switch), [])
@@ -613,7 +615,7 @@ class Reviewed(unittest.TestCase):
         # The guard finds the access point's port from the LLDP table. An answer that is not a table finds
         # nothing; "nothing found" must not mean "nothing to protect".
         switch = Sg300(garble={"show lldp neighbors": "% garbage ~~"})
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="0")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="5")
         b._cfg = self.AP_CONFIG
         b._reconcile()
         self.assertEqual(self.sent(switch), [], "the access point's port was changed with the guard blind")
@@ -621,14 +623,14 @@ class Reviewed(unittest.TestCase):
 
     def test_a_blind_guard_still_lets_a_description_through(self):
         switch = Sg300(garble={"show lldp neighbors": "% garbage ~~"})
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="0")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="5")
         b._cfg = self.config()
         b._reconcile()
         self.assertIn('description "SBC New"', switch.typed)
 
     def test_the_operator_naming_the_ports_clears_a_blind_guard(self):
         switch = Sg300(garble={"show lldp neighbors": "% garbage ~~"})
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="0",
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="5",
                          SG300_GUARD_PORTS="2,7")
         b._cfg = self.AP_CONFIG
         b._reconcile()
@@ -645,7 +647,7 @@ class Reviewed(unittest.TestCase):
 
     def test_the_uplink_is_never_disabled(self):
         switch = Sg300()
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="0")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="5")
         b._cfg = ("switch.port.7.name=Uplink\nswitch.port.7.pvid=1\nswitch.port.7.opmode=switch\n"
                   "switch.port.7.status=disabled\n")
         b._reconcile()
@@ -668,7 +670,7 @@ class Reviewed(unittest.TestCase):
     def test_a_shutdown_is_in_the_applied_record(self):
         # Without it the next, different push sees the port as changed by hand and refuses.
         switch = Sg300()
-        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="0")
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="5")
         b._cfg = ("switch.port.1.name=Port 1\nswitch.port.1.pvid=1\nswitch.port.1.opmode=switch\n"
                   "switch.port.3.name=SBC\nswitch.port.3.pvid=1\nswitch.port.3.opmode=switch\n"
                   "switch.port.3.status=disabled\n")

@@ -190,8 +190,8 @@ This is the first stage in which the agent writes to the switch, and the first o
     SG300_ROLLBACK=30          # the watchdog: the switch reloads itself in 30 minutes if this cuts the agent off
     docker compose restart sg300
 
-**Before you set `SG300_APPLY=1`, check that the watchdog is on.** With `SG300_ROLLBACK=0` there is no watchdog, and
-a push that cuts the agent off needs the console. The agent says so in the log when the switch refuses to arm it:
+**The watchdog is mandatory.** With `SG300_ROLLBACK=0` the agent refuses to start with `SG300_APPLY=1`, and a push is
+never sent unless the switch took the watchdog. The agent says so in the log when the switch refuses to arm it:
 
     translator: 10.0.1.10 did not take the watchdog (...); a lock-out would need a console
 

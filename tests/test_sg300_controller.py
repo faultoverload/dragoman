@@ -229,7 +229,7 @@ class Restart(unittest.TestCase):
 
     def test_the_applied_record_survives_a_restart(self):
         switch = Sg300()
-        b = Backend(self, switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        b = Backend(self, switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         backend = b.backend
         backend._cfg = ("switch.port.3.name=SBC New\n"
                         "switch.port.3.pvid=1\n"
@@ -242,7 +242,7 @@ class Restart(unittest.TestCase):
         self.assertEqual(record["ports"]["3"]["name"], "SBC New")
 
         # A new backend over the same state directory: what an agent restart looks like.
-        again = b.restart(SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        again = b.restart(SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         with open(again.applied_file) as fh:
             after = json.load(fh)
         self.assertEqual(after, record)
@@ -253,28 +253,28 @@ class Restart(unittest.TestCase):
     def test_the_switchs_own_config_is_still_there_after_a_restart(self):
         # The switch is the source of truth: it runs what the agent applied, and it says so again.
         switch = Sg300()
-        b = Backend(self, switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        b = Backend(self, switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         backend = b.backend
         backend._cfg = ("switch.port.3.name=SBC New\n"
                         "switch.port.3.pvid=1\n"
                         "switch.port.3.opmode=switch\n")
         backend._reconcile()
         self.assertIn('description "SBC New"', switch.running)
-        again = b.restart(SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        again = b.restart(SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         live = again.read_config()
         self.assertEqual(live.ports[3].name, "SBC New")
 
     def test_a_restart_with_a_different_switch_sees_a_drift(self):
         # Somebody changed the switch by hand while the agent was down: the drift check says so.
         switch = Sg300()
-        b = Backend(self, switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        b = Backend(self, switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         backend = b.backend
         backend._cfg = ("switch.port.3.name=SBC New\n"
                         "switch.port.3.pvid=1\n"
                         "switch.port.3.opmode=switch\n")
         backend._reconcile()
         switch.running = switch.running.replace('description "SBC New"', 'description "By Hand"')
-        again = b.restart(SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        again = b.restart(SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         live = again.read_config()
         drift = again._drift(live)
         self.assertTrue(any(d.where == "port 3" and d.field == "name" for d in drift), drift)
@@ -287,7 +287,7 @@ class Push(unittest.TestCase):
 
     def setUp(self):
         self.switch = Sg300()
-        self.b = Backend(self, self.switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        self.b = Backend(self, self.switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         self.backend = self.b.backend
 
     def config(self):
@@ -389,7 +389,7 @@ class Push(unittest.TestCase):
         # the port the operator names (SG300_GUARD_PORTS); the switch's own LLDP names only the access
         # point, so the uplink comes from the setting.
         switch = Sg300()
-        b = Backend(self, switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0",
+        b = Backend(self, switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5",
                     SG300_GUARD_PORTS="7")
         backend = b.backend
         backend._cfg = ("switch.port.7.name=Uplink to SW3750 Gi1/0/23\n"
@@ -402,7 +402,7 @@ class Push(unittest.TestCase):
         # The VLAN the switch's own address is on (VLAN 1) is never deleted: the controller's config names
         # VLANs 20, 30 and 40 but not VLAN 1, so the plan would delete the VLAN the agent talks on.
         switch = Sg300()
-        b = Backend(self, switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        b = Backend(self, switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         backend = b.backend
         backend._cfg = ("switch.port.3.name=SBC New\n"
                         "switch.port.3.pvid=1\n"
@@ -463,7 +463,7 @@ class Commands(unittest.TestCase):
 
     def setUp(self):
         self.switch = Sg300()
-        self.b = Backend(self, self.switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="0")
+        self.b = Backend(self, self.switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
         self.backend = self.b.backend
         self.backend.tick()     # the first read: the table is empty until the switch has answered
 

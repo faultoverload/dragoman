@@ -161,7 +161,8 @@ switch itself is reached over SSH on port 22 (`SG300_HOST`), which the container
 
 `SG300_ROLLBACK` is **not** a write flag but it is the one that matters if a flag is left on: it is the
 **watchdog**, in **minutes** (the unit `reload in` takes), and it is armed before every push and taken off after
-a confirmed one. `SG300_ROLLBACK=0` turns it off, and then a push that cut the agent off needs a console.
+a confirmed one. It is required with `SG300_APPLY=1`: with `SG300_ROLLBACK=0` the agent refuses to start with apply on,
+and a push is never sent without it.
 
 **Do not turn any of them on before the staged runbook has been followed**:
 **[sg300-rollout.md](sg300-rollout.md)**. The order there is read-only first, then one spare port, then one VLAN,
@@ -419,7 +420,7 @@ the two differ or when the code reads a variable that is not in it.
 | `SG300_GUARD_PORTS` | unset | sg300 | The ports whose VLAN membership must never change (the port the access point is on). The agent refuses a config that would change it. |
 | `SG300_WRITE_PORTS` | unset | sg300 | The only ports a push may change, e.g. `3`. A config that would change any other port is refused whole, and no VLAN is deleted while this is set. Unset: any port that the guard does not protect. Set it to one spare port for the first change. |
 | `SG300_POE_BUDGET` | `0` | sg300 | The switch's PoE budget in watts, for a switch that does not report it. 62 on an SG300-10PP. |
-| `SG300_ROLLBACK` | `30` | sg300 | Minutes the switch has to reload itself if a push cuts the agent off (`reload in <minutes>`), which brings back the startup config that was not written (`docs/sg300.md`, "Applying"). 0 turns the watchdog off. |
+| `SG300_ROLLBACK` | `30` | sg300 | Minutes the switch has to reload itself if a push cuts the agent off (`reload in <minutes>`), which brings back the startup config that was not written (`docs/sg300.md`, "Applying"). Required with `SG300_APPLY=1`: with `0` nothing is pushed. |
 | `SG300_OVERRIDE` | `0` | sg300 | `1` pushes over a change that was made on the switch by hand (drift); `0` reports the drift and sends nothing. |
 | `SG300_ALLOW_RELOAD` | `0` | sg300 | `1` lets the controller's Restart reload the switch; `0` only logs the request. |
 | `SG300_REPIN` | `0` | sg300 | `1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it afterwards. |
