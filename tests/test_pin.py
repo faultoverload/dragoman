@@ -303,5 +303,6 @@ class ReconnectGapTest(unittest.TestCase):
 
     def test_the_sg300_backend_asks_for_the_gap_and_the_retries(self):
         import sg300
-        self.assertGreaterEqual(sg300.SSH_GAP, 3.0)
+        self.assertGreaterEqual(sg300.PRODUCTION_SSH_GAP, 3.0)
+        self.assertEqual(sg300.SSH_GAP, 0.0, "tests.util turns the gap off for the emulator")
         self.assertGreaterEqual(sg300.SSH_RETRIES, 1)

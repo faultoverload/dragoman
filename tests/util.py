@@ -10,3 +10,13 @@ FIXTURES = os.path.join(ROOT, "tests", "fixtures")
 def fixture(name):
     with open(os.path.join(FIXTURES, name)) as fh:
         return fh.read()
+
+
+def no_ssh_gap():
+    """The SG300 backend leaves 3 s between connections to its switch (a real SG300 answers a faster one with text).
+    The tests talk to an emulator on 127.0.0.1, which has no such habit, and would pay the 3 s at every connect."""
+    import sg300
+    sg300.SSH_GAP = 0.0
+
+
+no_ssh_gap()

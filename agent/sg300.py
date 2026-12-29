@@ -36,7 +36,8 @@ READ_EVERY = 30
 MAX_OUTPUT = 8 * 1024 * 1024        # characters of one command
 # The 300 series firmware of 1.4.x offers only these key exchanges and this host key type. They are behind the
 # current ones, so a newer firmware never uses them; they are added, not replaced.
-SSH_GAP = 3.0         # seconds between two connections to the switch (docs/sg300.md, "Protocol mismatch")
+PRODUCTION_SSH_GAP = 3.0
+SSH_GAP = PRODUCTION_SSH_GAP   # seconds between two connections to the switch (docs/sg300.md); a test sets it to 0
 SSH_RETRIES = 3       # more tries for a connect the switch answered with text
 LEGACY = {"kex_algs": "+diffie-hellman-group-exchange-sha1,diffie-hellman-group1-sha1",
           "server_host_key_algs": "+ssh-rsa",
