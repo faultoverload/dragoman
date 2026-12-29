@@ -1,9 +1,8 @@
 """The contract between the agent and a switch backend (README.md, docs/protocol.md "Backends").
 
-The agent (dragoman.py) speaks UniFi's protocol; a backend drives one switch. Five exist: the simulated switch
-(dragoman.Ports), a Cisco Catalyst (cisco.CiscoBackend), MikroTik RouterOS (routeros.RouterOSBackend), Juniper Junos
-(junos.JunosBackend) and read-only SNMP (snmp.SnmpBackend); the last three share polled.PolledBackend. A new one subclasses Backend or PolledBackend,
-implements the abstract methods, and overrides whichever of the others its hardware can do. A method left at its default here claims nothing and does nothing, and says so in the log.
+The agent (dragoman.py) speaks UniFi's protocol; a backend drives one switch. docs/backends.md lists them.
+A new one subclasses Backend or PolledBackend, implements the abstract methods, and overrides whichever of the others its
+hardware can do. A method left at its default here claims nothing and does nothing, and says so in the log.
 
 What the controller is told the switch can do comes from the backend alone:
 
@@ -112,6 +111,13 @@ def dispatch(target, reply):
         if port is None:
             log.info("cmd %s: no port in the command; ignored", cmd)
             return
+        # A stack (the simulated switch's experiment) also takes the command's unit_id.
+        stack_port = getattr(target, "stack_port", None)
+        if stack_port:
+            port = stack_port(port, reply.get("unit_id"))
+            if port is None:
+                log.info("cmd %s: no such port in the stack; ignored", cmd)
+                return
         args = (port,) + extra
     elif takes == "mac":
         if not isinstance(reply.get("mac"), str):
@@ -129,6 +135,11 @@ class Backend(abc.ABC):
     which the SSH server calls from its own thread."""
 
     features = frozenset()     # capabilities.FEATURES names this backend honours
+    @property
+    def offers(self):
+        """What the controller is offered: the features, and in a backend that has it as a setting, "poe"."""
+        return self.features
+
     optional = None            # features an operator may withhold (DEVICE_FEATURES_OFF); None: any of them
     limits = {}                # switch_caps counts; 0 or absent leaves a count out
     table_stale = False        # True while table() repeats an old reading (rates then repeat instead of reading 0)
@@ -158,6 +169,18 @@ class Backend(abc.ABC):
         """Top-level inform fields read from the switch (general_temperature, has_fan, overheating, ...); a None
         value drops the agent's made-up field. {} keeps them."""
         return {}
+
+    # The MAC the switch gives its neighbours over LLDP, lower case, if a backend reads it. They do not know DEVICE_MAC, so the
+    # inform carries this one as `service_mac`: without it the controller draws a second, unknown switch (docs/protocol.md, "Informs").
+    chassis = None
+
+    def inform(self, body):
+        """The finished inform, for a device that is no switch (accesspoint.AccessPoint) to put its own tables in."""
+        return body
+
+    def keep(self, system_cfg):
+        """What to save of the controller's config, to apply again at the next start: all of it, unless the backend needs less."""
+        return system_cfg
 
     # --- write side ---------------------------------------------------------------------------------------------
     @abc.abstractmethod

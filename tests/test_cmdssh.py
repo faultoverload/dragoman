@@ -17,6 +17,7 @@ import tests.util  # noqa: F401  (puts agent/ on the path)
 import asyncssh
 from passlib.hash import sha512_crypt
 
+from backend import dispatch
 import cisco_cmd
 import devauth
 import dragoman
@@ -171,11 +172,11 @@ class FakeBackend:
                       {"port_idx": 2, "is_uplink": True, "enable": True}]
         self.rc = mock.Mock()
         self.uplink = None
-        self.applied = []
+        self.reloads = 0
         self.pins = pin.Pins(state_dir, repin=False)
 
-    def apply(self, text):
-        self.applied.append(text)
+    def reloaded(self):
+        self.reloads += 1
 
 
 class DeviceAuthTest(unittest.TestCase):
@@ -200,6 +201,16 @@ class DeviceAuthTest(unittest.TestCase):
         self.assertIsNone(auth.check("nobody", "x"))
         auth.reset()
         self.assertEqual(auth.check("ubnt", "ubnt"), "factory")
+
+    def test_an_unknown_name_takes_the_same_work(self):
+        auth = devauth.DeviceAuth()
+        auth.configure(site_cfg())
+        for user, pw in ((SITE_USER, "wrong"), ("other", "wrong"), ("other", SITE_PW), ("", SITE_PW), ("nobody", "x")):
+            with self.subTest(user, pw=pw), mock.patch.object(devauth, "CRYPT", mock.Mock(wraps=devauth.CRYPT)) as crypt:
+                self.assertIsNone(auth.check(user, pw))
+                self.assertEqual(crypt.mock_calls, [mock.call.verify(pw, auth.account(SITE_USER))])
+        auth.configure("users.status=disabled\nusers.1.name=x\n")      # no account at all
+        self.assertIsNone(auth.check("x", "x"))
 
     def test_site_turning_off_password_login(self):
         auth = devauth.DeviceAuth()
@@ -245,9 +256,10 @@ class AgentSSHTest(unittest.TestCase):
             self.shells.append(process.get_terminal_type())
             process.stdout.write("console\r\n")
             process.exit(0)
+        self.shell = shell
 
         self.server = self.loop.run(sshd.create(lambda url, key, login: self.adopted.append((url, key, login)), self.tmp.name,
-                                                0, self.auth, shell))
+                                                0, self.auth, lambda process: self.shell(process)))
         self.port = ipv4_port(self.server)
 
     def tearDown(self):
@@ -274,6 +286,87 @@ class AgentSSHTest(unittest.TestCase):
             async with self.connect(SITE_USER, SITE_PW) as c:
                 return (await c.run("echo hi")).exit_status
         self.assertEqual(asyncio.run(as_site()), 0)
+
+    def test_a_session_ends_with_the_sites_login(self):
+        changes = {"forgotten": self.auth.reset,
+                   "another password": lambda: self.auth.configure(site_cfg()),     # another hash
+                   "no such user": lambda: self.auth.configure(site_cfg().replace(SITE_USER, "other")),
+                   "passwords off": lambda: self.auth.configure(site_cfg("sshd.auth.passwd=disabled\n"))}
+        cfg = site_cfg()
+
+        async def go(change):
+            async with self.connect(SITE_USER, SITE_PW) as c:
+                self.assertEqual((await c.run("echo hi")).exit_status, 0)
+                self.auth.configure(cfg)            # the controller sends the same login with every config
+                await asyncio.sleep(0.3)
+                self.assertEqual((await c.run("echo hi")).exit_status, 0)
+                change()
+                await asyncio.wait_for(c.wait_closed(), 5)
+        for name, change in changes.items():
+            with self.subTest(name):
+                self.auth.configure(cfg)
+                asyncio.run(go(change))
+
+    def test_a_command_right_after_the_change_is_refused(self):
+        self.auth.configure(site_cfg())
+        self.auth.on_change = lambda: None     # the session is not closed yet
+
+        async def go():
+            async with self.connect(SITE_USER, SITE_PW) as c:
+                self.auth.reset()
+                return await c.run("syswrapper.sh set-adopt http://ctl:8080/inform " + "a" * 32)
+        r = asyncio.run(go())
+        self.assertEqual((r.exit_status, self.adopted), (1, []))
+        self.assertIn("log in again", r.stderr)
+
+    def test_the_session_that_adopts_stays_open(self):
+        async def go():
+            async with self.connect("ubnt", "ubnt") as c:
+                adopt = "syswrapper.sh set-adopt http://ctl:8080/inform " + "a" * 32
+                first = (await c.run(adopt)).exit_status
+                self.auth.configure(site_cfg())
+                await asyncio.sleep(0.3)
+                return first, (await c.run(adopt)).exit_status
+        self.assertEqual(asyncio.run(go()), (0, 0))
+        self.assertEqual([login for *_, login in self.adopted], ["factory"] * 2)    # dragoman.py refuses the second
+
+    def test_open_sessions_are_limited(self):
+        async def go():
+            conns = [await self.connect("ubnt", "ubnt") for _ in range(sshd.MAX_OPEN_SOURCE + 3)]
+            await asyncio.sleep(0.3)
+            closed = [c.is_closed() for c in conns]
+            last = (await conns[-1].run("true")).exit_status
+            for c in conns:
+                c.close()
+            return closed, last
+        self.assertEqual(asyncio.run(go()), ([True] * 3 + [False] * sshd.MAX_OPEN_SOURCE, 0))
+
+    def test_the_oldest_of_all_goes_at_the_total(self):
+        gate, conns = sshd.Gate(), [mock.Mock() for _ in range(sshd.MAX_OPEN + 1)]
+        for i, c in enumerate(conns):
+            gate.logged_in(c, str(i))
+        self.assertEqual([c.abort.called for c in conns], [True] + [False] * sshd.MAX_OPEN)
+
+    def test_an_open_console_ends_with_the_login(self):
+        ended = threading.Event()
+
+        async def waiting(process):
+            try:
+                await process.stdin.read()
+            finally:
+                ended.set()
+
+        async def go():
+            async with self.connect(SITE_USER, SITE_PW) as c:
+                await c.create_process(term_type="xterm")
+                await asyncio.sleep(0.3)
+                self.assertFalse(ended.is_set())
+                self.auth.reset()
+                await asyncio.wait_for(c.wait_closed(), 5)
+        self.auth.configure(site_cfg())
+        self.shell = waiting
+        asyncio.run(go())
+        self.assertTrue(ended.wait(5))
 
     def test_console_only_for_site_credentials(self):
         async def shell(user, pw):
@@ -314,44 +407,44 @@ class CiscoCommandsTest(unittest.TestCase):
         self.assertEqual(cisco_cmd.members(["GigabitEthernet1/0/1", "TenGigabitEthernet1/1/3"]), [1])
 
     def test_locate_lights_the_beacon_of_each_member(self):
-        self.cmd.command({"cmd": "set-locate"})
+        dispatch(self.cmd, {"cmd": "set-locate"})
         self.assertIn("hw-module beacon on switch 2", self.ios.lines)
-        self.cmd.command({"cmd": "unset-locate"})
+        dispatch(self.cmd, {"cmd": "unset-locate"})
         self.assertIn("hw-module beacon off switch 2", self.ios.lines)
 
     def test_locate_on_a_switch_without_beacon_sends_no_config(self):
         self.ios.beacon = "*2        NOT SUPPORTED"
         with self.assertLogs("dragoman.cisco", "INFO") as logs:
-            self.cmd.command({"cmd": "set-locate"})
+            dispatch(self.cmd, {"cmd": "set-locate"})
         self.assertEqual(self.ios.lines, ["terminal length 0", "show beacon all"])
         self.assertIn("no beacon LED", "\n".join(logs.output))
 
     def test_power_cycle_only_logs_without_bounce(self):
-        self.cmd.command({"cmd": "power-cycle", "port": 1})
+        dispatch(self.cmd, {"cmd": "power-cycle", "port": 1})
         self.assertEqual(self.ios.lines, [])
 
     def test_power_cycle_bounces_the_link(self):
         self.cmd.bounce = True
-        self.cmd.command({"cmd": "power-cycle", "port": 1})
+        dispatch(self.cmd, {"cmd": "power-cycle", "port": 1})
         sent = [l for l in self.ios.lines if l not in ("terminal length 0", "configure terminal", "end")]
         self.assertEqual(sent, ["interface TenGigabitEthernet2/0/1", "shutdown",
                                 "interface TenGigabitEthernet2/0/1", "no shutdown"])
 
     def test_power_cycle_never_bounces_the_uplink_or_a_shut_port(self):
         self.cmd.bounce = True
-        self.cmd.command({"cmd": "power-cycle", "port": 2})
+        dispatch(self.cmd, {"cmd": "power-cycle", "port": 2})
         self.backend._rows[0]["enable"] = False
-        self.cmd.command({"cmd": "power-cycle", "port": 1})
-        self.cmd.command({"cmd": "power-cycle", "port": 9})
+        dispatch(self.cmd, {"cmd": "power-cycle", "port": 1})
+        dispatch(self.cmd, {"cmd": "power-cycle", "port": 9})
         self.backend._rows = None   # no port table read yet: the uplink is unknown, so nothing is bounced
-        self.cmd.command({"cmd": "power-cycle", "port": 1})
+        dispatch(self.cmd, {"cmd": "power-cycle", "port": 1})
         self.assertEqual(self.ios.lines, [])
 
     def test_port_recovery_bounces_only_an_err_disabled_port(self):
         self.backend._stp_t = 1e12
         self.ios.errdisabled = {"Te2/0/1": "bpduguard"}
         with self.assertLogs("dragoman.cisco", "INFO") as logs:
-            self.cmd.command({"cmd": "port-recovery", "port": 1})
+            dispatch(self.cmd, {"cmd": "port-recovery", "port": 1})
         sent = [l for l in self.ios.lines if l.startswith(("interface", "shutdown", "no shutdown"))]
         self.assertEqual(sent, ["interface TenGigabitEthernet2/0/1", "shutdown", "no shutdown"])
         self.assertEqual(self.ios.errdisabled, {})
@@ -359,14 +452,14 @@ class CiscoCommandsTest(unittest.TestCase):
         self.assertEqual(self.backend._stp_t, 0)   # the port's state is read again at the next inform
 
     def test_port_recovery_leaves_a_working_port_alone(self):
-        self.cmd.command({"cmd": "port-recovery", "port": 2})
-        self.cmd.command({"cmd": "port-recovery", "port": 9})
+        dispatch(self.cmd, {"cmd": "port-recovery", "port": 2})
+        dispatch(self.cmd, {"cmd": "port-recovery", "port": 9})
         self.assertFalse([l for l in self.ios.lines if "shutdown" in l])
 
     def test_clear_counters_one_port_and_all(self):
-        self.cmd.command({"cmd": "clear-counters", "port": 2})
-        self.cmd.command({"cmd": "clear-all-counters"})
-        self.cmd.command({"cmd": "clear-counters", "port": 7})   # not mapped: nothing sent
+        dispatch(self.cmd, {"cmd": "clear-counters", "port": 2})
+        dispatch(self.cmd, {"cmd": "clear-all-counters"})
+        dispatch(self.cmd, {"cmd": "clear-counters", "port": 7})   # not mapped: nothing sent
         self.assertEqual(self.ios.cleared, ["TenGigabitEthernet2/0/2", "all"])
 
     def test_restart_is_only_logged_by_default(self):
@@ -388,21 +481,20 @@ class CiscoCommandsTest(unittest.TestCase):
         with open(self.backend.applied_file, "w") as fh:
             json.dump({"global": []}, fh)
         self.cmd.allow_reload = True
-        self.cmd.last_cfg = "switch.stp.status=enabled\n"
         self.assertTrue(self.cmd.reboot({"reboot_type": "soft"}))
         self.assertTrue(self.ios.reloaded)
         self.assertEqual(self.ios.lines[-3:], ["reload", "no", "\r"])
         self.assertTrue(os.path.exists(self.backend.applied_file))   # kept: the push compares with the switch
         self.cmd.tick()
-        self.assertEqual(self.backend.applied, [])          # not before the switch had time to boot
+        self.assertEqual(self.backend.reloads, 0)           # not before the switch had time to boot
         self.cmd.reapply_at = time.time() - 1
         self.backend.rc.get.side_effect = OSError("502")
         self.cmd.tick()
-        self.assertEqual(self.backend.applied, [])          # RESTCONF not answering yet: try again later
+        self.assertEqual(self.backend.reloads, 0)           # RESTCONF not answering yet: try again later
         self.backend.rc.get.side_effect = None
         self.cmd.reapply_at = time.time() - 1
         self.cmd.tick()
-        self.assertEqual(self.backend.applied, ["switch.stp.status=enabled\n"])
+        self.assertEqual(self.backend.reloads, 1)
         self.assertIsNone(self.cmd.reapply_at)
 
     def test_console_proxies_to_the_ios_cli(self):

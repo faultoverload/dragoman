@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/wmcparla/dragoman/switch/internal/bridge"
+	"github.com/wmcparla/dragoman/switch/internal/exchange"
 	"github.com/wmcparla/dragoman/switch/internal/openwrt"
 )
 
@@ -152,7 +153,7 @@ func (OpenWrt) Staged() (bool, error) {
 // reloadWait is how long the agent waits for the reload script before it goes on without it.
 const reloadWait = 60 * time.Second
 
-// networkScript runs the network reload or restart in a session of its own, so whatever the reload does to the agent's
+// ReloadNetwork runs the network reload in a session of its own, so whatever the reload does to the agent's
 // process group cannot stop it, and waits for it at most reloadWait. netifd applies the change after the script has
 // returned; the agent's probation (rollback) covers that.
 func (OpenWrt) ReloadNetwork() error {
@@ -186,7 +187,7 @@ func (h OpenWrt) WriteNetwork(text []byte) error {
 	if fi, err := os.Stat(h.NetworkFile); err == nil {
 		mode = fi.Mode().Perm()
 	}
-	return writeFile(h.NetworkFile, text, mode)
+	return exchange.WriteFile(h.NetworkFile, text, mode)
 }
 
 func (OpenWrt) Reboot() error {

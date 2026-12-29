@@ -5,8 +5,8 @@ UniFi switch: it informs, is adopted, reports its ports, and turns the controlle
 own `/etc/config/network`. It is a separate program from the Python agent (`agent/`), written in Go so that one
 static binary fits on the switch, and its source is `switch/`, its own Go module.
 
-Target: a switch on OpenWrt with DSA, first of all the Realtek families RTL838x, RTL839x, RTL930x and RTL931x. **One
-switch has run it**: an RTL9302D with 24 x 2.5G copper ports and two SFP+ cages, on OpenWrt main, adopted by a UDM Pro
+Target: a switch on OpenWrt with DSA, first of all the Realtek families RTL838x, RTL839x, RTL930x and RTL931x. **We know
+of one switch that runs it**: an RTL9302D with 24 x 2.5G copper ports and two SFP+ cages, on OpenWrt main, adopted by a UDM Pro
 (UniFi Network 11.2) since 2026-12-23. "Proven on hardware" and "Not proven", below, say what has and has not been
 checked there. On any other switch it is a starting point: the agent reads the ports and tests the features by itself, and
 what it finds is right on that switch, and has otherwise been checked only on fake switches in the tests and in an OpenWrt
@@ -22,7 +22,7 @@ That switch is a NicGiga S25-2402P. OpenWrt has no image for it yet; its board s
 | Runs | in a container beside the controller | on the switch, started by procd |
 | Talks to the switch | over the network, as each backend's switch allows: SSH and RESTCONF (Catalyst), REST, HTTP, NETCONF, SNMP | locally: `uci`, `/proc`, `/sys` |
 | Inform protocol | its own (`agent/inform.py`, `lifecycle.py`) | unifi-emu's `inform.Session` (MIT, `NOTICE`) |
-| Translators | `agent/openwrt_*.py` | a port of them, `switch/internal/openwrt`, with the same output (both test against `switch/internal/openwrt/testdata/*.batch`), plus port isolation, IGMP snooping and MTU, which the Python ones lack |
+| Translators | each backend's own, for its switch | `switch/internal/openwrt`, for UCI |
 | Adoption | over SSH (it runs an SSH server) or over inform | over inform only |
 | Features | each backend's doc (`docs/cisco.md` has the most) | VLANs, port enable, forced speed, bridge STP, LLDP, port isolation, IGMP snooping, jumbo frames, broadcast storm control, port mirroring, egress rate limits, blocked clients, DHCP snooping, port security, loop protection, BPDU guard, edge ports (patched ustpd), voice VLAN over LLDP-MED, a backup uplink, port names, Reset Stats, Restart, PoE (untested on hardware) |
 
@@ -38,11 +38,12 @@ What it takes depends on what the switch runs. Only the RTL9302D switch has been
 
 | The switch | What it takes |
 |---|---|
-| Runs OpenWrt, Realtek RTL838x, RTL839x, RTL930x or RTL931x (Zyxel GS1900, Netgear GS108T and GS310TP, D-Link DGS-1210, HPE 1920 and many more) | The released binary and a settings file, then a careful test: the list below. **No such switch but one has run it** |
+| Runs OpenWrt, Realtek RTL838x, RTL839x, RTL930x or RTL931x (Zyxel GS1900, Netgear GS108T and GS310TP, D-Link DGS-1210, HPE 1920 and many more) | The released binary and a settings file, then a careful test: the list below. **We know of one such switch that runs it** |
 | Runs OpenWrt on another chip, with a DSA driver | The same, with the release's binary for its processor, and a network config in the form the agent expects |
 | Could run OpenWrt, but has no port | Port OpenWrt to the board first (a way into the bootloader, a device tree, the PHYs and SFP cages). This is most of the work, and it has nothing to do with dragoman |
 | Another Linux with root access (SONiC, some vendor systems) | New code for reading and changing the switch in place of the `uci` parts: `host.go`, the translators and the plan. The inform, adoption and LLDP code can be reused |
-| A closed system (Catalyst IOS XE, most managed switches) | Not possible on the switch. Write a backend for the container instead: `docs/backends.md` |
+| Catalyst IOS XE | An experiment that runs in the switch's own Guest Shell: `docs/guestshell.md`. For one you need, the container: `docs/cisco.md` |
+| Another closed system (most managed switches) | Not possible on the switch. Write a backend for the container instead: `docs/backends.md` |
 
 For a switch that already runs OpenWrt:
 
@@ -63,7 +64,7 @@ For a switch that already runs OpenWrt:
    family has). **That a driver takes a setting does not prove that the chip acts on it**: measure what you rely on, as
    "Proven on hardware" does, and turn off in the settings what does not work.
 6. **PoE.** The agent uses OpenWrt's `realtek-poe` daemon or the kernel's PoE drivers, whichever the switch has
-   ("PoE", below). No switch with PoE has run it.
+   ("PoE", below). We have no report from a switch with PoE yet.
 7. **First run.** Dry run, then apply with the rollback on, as in the README's quick start. Keep another way in, such as the serial console. Test the rollback on purpose before you rely on
    it.
 
@@ -176,7 +177,7 @@ per problem; `dragoman-switch -check` checks it without starting.
 | `dhcp_guarding` | `0` | `1`: a network's DHCP servers by name; an RTL93xx needs a patched driver ("Blocked clients, DHCP snooping and loop protection") |
 | `flow_control` | `0` | `1`: pause frames follow UniFi's flow control ("Flow control") |
 | `l3_routing` | `0` | `1`: networks are routed on the switch ("Routing") |
-| `apply` | `0` | `0`: dry run, log the `uci batch` and change nothing. `1`: apply, with rollback |
+| `apply` | `0` | `0`: dry run, log the `uci batch` and change nothing. `1`: apply, with rollback; no adoption is taken ("Adoption") |
 | `rollback` | `90` | seconds (30-3600) an applied config has to let the agent reach the controller again |
 | `allow_reboot` | `0` | `1` lets the controller's Restart reboot the switch |
 | `lldp_transmit` | `1` | `0` stops the switch sending LLDP frames; neighbours are still heard and reported |
@@ -190,6 +191,11 @@ it still holds the default key: unifi-emu's rule, as `docs/protocol.md`, "Lifecy
 on. Forget in the controller sends `setdefault`: the agent goes back to the default key and pending, and leaves the
 switch's network config as it is.
 
+**Adopt it with `apply '0'`.** While `apply` is `1` and the switch is not adopted, the agent refuses every adoption and logs
+`ADOPTION REFUSED`: the default key is public, so whoever answers in the controller's place could otherwise adopt the switch
+and change it at once. An adopted switch is not affected, and keeps its adoption over a restart or a change of `apply`. After a
+Forget, or if `state.json` is lost: set `apply '0'`, restart the service, adopt, look at the dry run's log, then set `apply '1'`.
+
 The controller adopts over SSH instead when the address a device reports is the one its informs come from
 (`docs/protocol.md`, "Adoption"), and this agent has no SSH server to answer it: the switch's own SSH login refuses
 the controller's factory login, and the controller marks the device as failed to adopt. Not tried with this agent.
@@ -199,7 +205,7 @@ then shows that address for the switch.
 
 ## Config apply
 
-Each `system_cfg` push is rendered by the translators (`docs/openwrt.md` has what is translated to what) into the
+Each `system_cfg` push is rendered by the translators (the sections below have what is translated to what) into the
 full desired state of the agent's sections, all named `unifi_*`, and compared with `uci show network`. The batch
 holds only what differs: the sections to take over, the agent's sections the config no longer has, and each changed
 section deleted and written whole. A section that is not there yet is not deleted first (`uci batch` would stop at
@@ -262,6 +268,41 @@ The `macaddr` of a replaced section is carried into the agent's section, and kep
 bridge and ports keep their MAC. `stp` is not carried: the controller's `switch.stp.status` decides it (STP off when
 the controller has it off).
 
+### VLANs
+
+One bridge `switch` with VLAN filtering holds every port, with one `config bridge-vlan` for each VLAN the controller has enabled.
+
+| system_cfg | UCI |
+|---|---|
+| `switch.vlan.N.id`, `status=enabled` | `bridge-vlan` `unifi_vlan<id>` on device `switch`; kept even when no port is in it |
+| `switch.port.P.pvid`, or the network whose mode for the port is `untagged` | `lanP:u*` in that VLAN |
+| a network whose mode for the port is `tagged` | `lanP:t` |
+| `exclude` | the port is not listed |
+
+A network's `mode` is its default for every port (VLAN 1 `untagged`, others `tagged`), and `switch.vlan.N.port.P.mode`
+overrides it. "Allow All" is therefore every network tagged, and "Block All" every network excluded: a port in no VLAN carries
+nothing. A pvid that names a network the controller has not enabled still gets its VLAN section. A VLAN id outside 1-4094 and a
+port the switch does not have are left out with a note.
+
+### Port state
+
+One `config device` per port (`unifi_lanN`).
+
+- `switch.port.N.status=disabled` is `option enabled '0'`; every other port is `enabled '1'`.
+- A forced speed is netifd's `speed`, `duplex` and `autoneg`. Copper above 1 Gbit/s cannot be forced, so it stays `autoneg '1'`
+  with that one speed advertised. Half duplex above 100 Mbit/s becomes full duplex, and a speed the port does not have stays on
+  auto, each with a note. Everything else is `autoneg '1'`, so a port that was forced comes back to auto.
+
+### Spanning tree
+
+| system_cfg | UCI on the bridge |
+|---|---|
+| `switch.stp.status=enabled`, otherwise (also when the line is absent) | `stp '1'` / `stp '0'` |
+| `switch.stp.version` `rstp` or `stp` | `stp_proto` |
+| `switch.stp.priority` | `priority`, multiples of 4096 up to 61440; anything else is left out with a note |
+
+Spanning tree off in the controller is off on the bridge. A Catalyst keeps its own.
+
 ## What is reported
 
 Read on every inform from `/proc` and `/sys`, without starting a process (one `uci -q show network` per inform), and
@@ -287,7 +328,11 @@ the MAC tables from netlink once a minute:
   own) and, if it has diagnostics, `sfp_temperature`, `sfp_current` (mA), `sfp_txpower` and `sfp_rxpower` (dBm; -40 for no light),
   read once a minute through the ethtool module EEPROM ioctl, what `ethtool -m` reads.
   `sfp_rxfault` and `sfp_txfault` are not reported.
-- uptime, load, memory and CPU from `/proc`, the kernel release, and the processor as `uname -m` names it.
+- uptime, load, memory and CPU use from `/proc`. `kernel_version` and `architecture` are those of the model it poses as
+  (`docs/protocol.md`, "Hardware identity"), not the switch's own.
+- per port also the number of link losses, jumbo frames (an MTU above 1500) and the satisfaction score, and for the switch
+  its spanning tree priority and the management interface's counters. The spanning tree root and the ports' path costs are
+  reported only while the kernel runs spanning tree: with ustpd the kernel does not know them.
 
 PoE, if the switch has it ("PoE"). Not reported, because the switch has none or the agent cannot read them: fans, port names.
 
@@ -403,7 +448,7 @@ client, and broadcast DHCP answers, still pass there.
   frame would let him in (seen on Linux 6.12; every version up to 0.12.0 locks without that). On a port 802.1X controls the
   list says who may authenticate ("802.1X", below). The lock is checked every cycle
   and put back after a network reload, so a port that a reload rebuilds is open for up to about 5 seconds. If an address
-  cannot be set the port is locked without it. A port with an empty list takes nothing in. The uplink is never locked.
+  cannot be set, as one the switch has itself, the port is locked without it. A port with an empty list takes nothing in. The uplink is never locked.
   The bridge holds an address on one port per VLAN: one listed for several ports counts on the first, with a note.
   Refused frames are not counted or reported.
 - BPDU guard (`stp_caps` BPDU_GUARD, 1; `switch.port.N.stp.bpdu_guard=enabled`; `switch/internal/loopguard`): a spanning
@@ -479,6 +524,12 @@ back. 60 s is the shortest used.
 **An address in use on another port:** a host that authenticates by 802.1X moves here; one known by its address alone is refused until the
 other is gone. With port security on the port, only listed addresses may authenticate, and in `auto` it opens to the list
 instead of to everybody. An address port security allows on another port is refused.
+
+**The switch's own addresses are no host's**, whatever the RADIUS server says, and get no fallback VLAN either: a host that had one would get what is
+sent to the switch. They are `mac`, the addresses of the bridge, of its ports and of the VLAN devices on it, and any other that has a permanent entry in
+the bridge's table. The list is read again when a link changes, and at least once a minute; a host that has one of them by then is out. The log
+says so, once in 10 minutes per port. A permanent entry is never replaced or removed. A virtual router's address (VRRP) is a host's like any
+other, also while the switch has a macvlan with it.
 
 Reported per port: `dot1x_mode` (`unknown`, `force_auth`, `force_unauth`, `auto`, `mac_based`) and `dot1x_status`
 (`disabled`, `authorized`, `unauthorized`), the words of `docs/cisco.md`. The secret is in `state.json` with the rest of the config (mode 0600) and in no log line.
@@ -674,7 +725,7 @@ frames to the processor were seen on one ("Proven on hardware").
 
 ## PoE
 
-**No switch with PoE has run this.** It was written from the sources of the two things OpenWrt has for PoE and tried in a
+**We have no report from a switch with PoE yet.** It was written from the sources of the two things OpenWrt has for PoE and tried in a
 virtual machine with a stand-in for the first; try it with a device you can afford to have switched off.
 
 | | realtek-poe | A kernel PSE driver |
@@ -798,7 +849,7 @@ unchanged with every answer is written once. An answer older than a mark that li
 was wrong) is taken again only if its own time is right by the switch's clock, and that has been set from a time server.
 After an inform that fails, the next waits 10 s, doubling to a minute.
 
-The HTTP exchange is written out in `switch/internal/agent/transport.go` rather than taken from Go's `net/http`,
+The HTTP exchange is written out in `switch/internal/exchange/transport.go` rather than taken from Go's `net/http`,
 whose TLS and HTTP/2 code would add about 3 MB to the binary.
 
 ## Building and testing
@@ -808,7 +859,8 @@ From `switch/`, with Go 1.27:
     go vet ./... && go test ./...
     CGO_ENABLED=0 GOOS=linux GOARCH=mips GOMIPS=softfloat go build -trimpath -ldflags="-s -w" -o dragoman-switch ./cmd/dragoman-switch
 
-For another processor change `GOARCH`: `mips` and `mipsle` with `GOMIPS=softfloat`, `arm` with `GOARM=7`, `arm64`. OpenWrt builds
+For another processor change `GOARCH`: `mips` and `mipsle` with `GOMIPS=softfloat`, `arm` with `GOARM=7`
+(`GOARM=7,softfloat` without an FPU), `arm64`. OpenWrt builds
 all four Realtek families as big-endian MIPS (`mips`). The stripped binary is 4.5 to 5.4 MB; in an image's compressed
 root file system it takes about 1.5 MB, copied onto a running switch about the same of the overlay (JFFS2 compresses less
 well: 2 to 2.5 MB). Many boards have 16 MB of flash in all, 7 to 15.5 MB of it for OpenWrt and its settings: `-probe` prints what is free.
@@ -816,7 +868,7 @@ well: 2 to 2.5 MB). Many boards have 16 MB of flash in all, 7 to 15.5 MB of it f
 CI runs the same (`.github/workflows/ci.yml`, job `switch`). The tests need no
 switch: ports and features are found on fake `/sys` trees and a model of the driver, the first switch's inform and
 config are compared with what 0.5.0 gave (`testdata/inform-rtl9302d-*.json`, `testdata/rtl9302d-full.txt`), the agent's tests run it against a fake controller (unifi-emu's packet code on the other side) and a model of
-`uci` (`switch/internal/ucisim`), the translators' tests are `tests/test_openwrt.py` ported case for case.
+`uci` (`switch/internal/ucisim`), and the translators' whole output is compared with `switch/internal/openwrt/testdata/*.batch`.
 
 ## Proven on hardware
 
@@ -950,16 +1002,15 @@ config, against UniFi Network 10.6.109, 2026-12-23. It has no switch chip, so th
 - Link aggregation (OpenWrt main with kernel 6.18.68, controller 10.6.109): made in UniFi on two ports with a Linux bond at the other
   end, both links were bundled; with either cable out at both ends 40 of 40 pings came through, and it was bundled again 2 s
   after. The trap for LACP frames was refused, as there is no chip, and is not needed there.
-- Changing link aggregations (2026-12-24, the same with nine e1000 ports, netifd 2026.12.23), pings every 100 ms for 45 to 50 s. "Before" is
-  0.13.1, which restarted the network for each change:
+- Changing link aggregations (2026-12-24, the same with nine e1000 ports, netifd 2026.12.23), pings every 100 ms for 45 to 50 s:
 
-  | Change in UniFi | Ports that lost their link, before | now | Longest silence through a port outside, before | now | Through the aggregation itself, before | now |
-  |---|---|---|---|---|---|---|
-  | Make one | all 9 | its 2 | 9.8 s | none | 9.8 s | 5.3 s |
-  | Make a second | all 9 | its 2 | 10.0 s | none | first: 10.0 s, second: 10.0 s | first: none, second: 5.3 s |
-  | Add a member | all 9 | that 1 | 10.0 s | none | 10.0 s | none |
-  | Remove a member | all 9 | that 1 | 10.1 s | none | 10.1 s | none |
-  | Remove one of two | all 9 | its 2 | 11.0 s | none | the other: 11.0 s | the other: none |
+  | Change in UniFi | Ports that lost their link | Longest silence through a port outside | Through the aggregation itself |
+  |---|---|---|---|
+  | Make one | its 2 | none | 5.3 s |
+  | Make a second | its 2 | none | first: none, second: 5.3 s |
+  | Add a member | that 1 | none | none |
+  | Remove a member | that 1 | none | none |
+  | Remove one of two | its 2 | none | the other: none |
 
   With one reload instead of two, the control, the kernel said "Device is in use and cannot be enslaved" and the bond had no members.
   - Rolled back with the controller cut off, a new one and a removed one: the config file was the old one byte for byte, no ping through a port outside was lost.
@@ -999,7 +1050,7 @@ Linux 6.12 with a real bridge, OpenWrt's own netifd (58202c3d) and ubus, wpa_sup
   not in got no answer to a stream of pings during two network reloads, one of which rebuilt its port.
 - Attacks, none of which let anybody in. The reserved-address frames, the borrowed address and the RADIUS answers each had a control that did get in: LLDP, EAPOL and LACP frames from an unauthenticated host (with learning on
   they let it in), 4000 malformed EAPOL frames, forged EAPOL-Start, EAP Success from a host, a flood of
-  addresses, another host's address and the switch's own, and RADIUS answers with a wrong secret, without a Message-Authenticator, with a
+  addresses, another host's address and the switch's own (`mac`; the bridge's, a port's and a VLAN device's on 2026-12-28), and RADIUS answers with a wrong secret, without a Message-Authenticator, with a
   wrong one, for another request, and with the code changed.
 
 On the same switch with the four driver patches, OpenWrt main 7f6df9c, 2026-12-24. The agent took its config from a stand-in for the controller, and a host on
@@ -1018,6 +1069,10 @@ a gigabit port sent frames in a VLAN of its own; counted is what left the uplink
 - Spanning tree off on a port: no BPDU in 4 s, where 4 came with it on, also after the link had been down twice. The port forwarded 0.01 s after its link came up,
   against 21 s with spanning tree on and edge off.
 
+On OpenWrt main 5706a14 with the five patches, the same day, by plain `tc` and `ip` commands without the agent: each patch did as above again, 2000 frames a
+case. Between two networks with forwarding off on a third, 174 704 packets were routed, 181 of which reached the processor. Not repeated: the effect of a queue on a
+port that is full, and full speed (the sending host was the limit).
+
 ## Not proven
 
 - QoS profiles that match on 802.1p, on a switch chip. DSCP and ports were measured, on an RTL9302D only.
@@ -1030,9 +1085,8 @@ a gigabit port sent frames in a VLAN of its own; counted is what left the uplink
 - BPDU guard shutting a port of the switch: there it only recognised the BPDUs of the switch above, in a dry run. It shut
   the port on a Linux bridge.
 - **Every switch but that one**: other Realtek families and boards, gigabit ports, 1G cages, other processors.
-- Loop protection against a real loop on the switch. Up to 0.10.0 it could not work: the agent never saw its probe on a
-  port of a bridge. Since then a looped port of a Linux bridge is shut, reported and opened again. On the switch, the trap
-  is in the chip and passes frames to the CPU, but no port was looped.
+- Loop protection against a real loop on the switch. A looped port of a Linux bridge is shut, reported and opened again. On the
+  switch, the trap is in the chip and passes frames to the CPU, but no port was looped.
 - LLDP-MED with a phone.
 - Link aggregation with an LACP partner through a switch chip, and changing one there while it carries traffic. The members had no link.
 - An SFP module with diagnostics: the fields are the standard's (SFF-8472), read from made-up pages.

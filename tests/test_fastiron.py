@@ -11,6 +11,8 @@ from unittest import mock
 import tests.util  # noqa: F401  (puts agent/ on the path)
 import asyncssh
 
+import backend
+import clishell
 import fastiron
 import polled
 from tests.test_portcfg import cfg
@@ -87,6 +89,33 @@ class Parsing(unittest.TestCase):
         self.assertEqual(fastiron.uptime("STACKID 1  system uptime is 108 day(s) 10 hour(s) 51 minute(s) 26 second(s)"),
                          9370286)
 
+    def test_neighbours_of_a_real_icx7250(self):
+        # From the report in #57: neighbours without a name, and a gateway whose port ID is an interface name.
+        got = fastiron.neighbours(text("lldp-08095"), [f"1/1/{i}" for i in range(1, 25)] + ["1/2/1", "1/2/2"])
+        self.assertEqual([(n["local_port_idx"], n["chassis_id"][-2:], n["port_id"]) for n in got], [
+            (12, "01", "02:00:00:00:00:01"), (13, "02", "eth0"), (17, "03", "02:00:00:00:00:03"),
+            (23, "04", "02:00:00:00:00:04"), (24, "05", "02:00:00:00:00:05"), (26, "06", "02:00:00:00:00:06")])
+
+    def test_inline_power_of_a_real_icx7250(self):
+        # From the report in #57. The sum is the switch's own "Total" line.
+        got, budget = fastiron.inline_power(text("poe-08095"))
+        self.assertEqual((list(got), budget), ([f"1/1/{i}" for i in range(1, 25)], 370))
+        self.assertEqual({p: r["watts"] for p, r in got.items() if r["on"]},
+                         {"1/1/1": 2.0, "1/1/3": 2.3, "1/1/5": 2.0, "1/1/23": 9.4, "1/1/24": 3.8})
+        self.assertAlmostEqual(sum(r["watts"] for r in got.values()), 19.5)
+        self.assertEqual(got["1/1/8"], {"enabled": True, "on": False, "watts": 0, "class": ""})   # PD Detection Fault
+
+    def test_inline_power_of_both_manuals(self):
+        old, budget = fastiron.inline_power(text("poe-0830"))
+        self.assertEqual((list(old), budget), (["1/1/1", "1/1/2"], 720))
+        self.assertEqual(old["1/1/1"], {"enabled": True, "on": True, "watts": 6.385, "class": "Class 2"})
+        new, budget = fastiron.inline_power(text("poe-0870"))
+        self.assertEqual(budget, 2160)
+        self.assertEqual({p: (r["on"], r["watts"], r["class"]) for p, r in new.items()}, {
+            "1/1/1": (True, 5.07, ""), "1/1/2": (True, 1.784, ""), "1/1/5": (True, 6.667, "Class 3"),
+            "1/1/17": (False, 0, ""), "1/1/19": (False, 0, "")})
+        self.assertEqual(fastiron.inline_power("Error - no PoE here"), ({}, 0))
+
     def test_uptime(self):
         self.assertEqual(fastiron.uptime(text("version")), 24 * 86400 + 4 * 3600 + 11 * 60 + 1)
         self.assertIsNone(fastiron.uptime(""))
@@ -101,6 +130,42 @@ class Parsing(unittest.TestCase):
     def test_pager_leaves_nothing_behind(self):
         self.assertEqual(fastiron.clean("one\r\n--More--, next page: Space, quit: Control-c\r          \rtwo  \r\n"), "one\ntwo\n")
 
+    def test_a_backspace_takes_the_character_before_it(self):
+        for said, shown in (("phone\b", "phon"), ("  \b", ""), ("\b\bab\b\b\bc", "c"), ("a b\b c", "a  c")):
+            with self.subTest(said):
+                self.assertEqual(fastiron.clean(said), shown)
+
+    def test_the_pagers_words_in_a_name_are_no_pager(self):
+        self.assertEqual(fastiron.clean("port-name --More--\r\nx"), "port-name --More--\nx")
+
+    def test_a_neighbour_without_a_port(self):
+        self.assertEqual(fastiron.neighbours("Local port: 1/1/1\nLocal port: ", ["1/1/1"]), [])
+
+    def test_a_long_table_in_small_pieces_is_not_gone_through_each_time(self):
+        rows, done = [f"0200.0000.{i:04x}  1/1/1  Dynamic  1\r\n" for i in range(3000)], []
+
+        class Process:
+            stdin = stdout = None
+
+            def __init__(self):
+                self.stdin = self.stdout = self
+                self.todo = ["SSH@lab ICX#"]
+
+            def write(self, text):
+                self.todo += [text.strip() + "\r\n", *(rows if "mac" in text else []), "SSH@lab ICX#"]
+
+            async def read(self, _):
+                return self.todo.pop(0)
+
+        async def run():
+            cli = fastiron.Cli(Process())
+            await cli.start()
+            real = clishell.clean
+            with mock.patch.object(clishell, "clean", lambda text, pager: done.append(len(text)) or real(text, pager)):
+                return await cli.run("show mac-address")
+        self.assertEqual(asyncio.run(run()).count("Dynamic"), 3000)
+        self.assertLess(sum(done), 5 * sum(map(len, rows)))
+
 
 class Switch:
     """An SSH server that answers as an ICX does, in a thread with an event loop of its own."""
@@ -110,7 +175,7 @@ class Switch:
         self.algorithms = algorithms or {}
         self.answers = {"show interfaces": "interfaces", "show interfaces brief": "brief", "show version": "version",
                         "show running-config vlan": "vlan", "show mac-address": "mac-0830",
-                        "show lldp neighbors detail": "lldp"}
+                        "show lldp neighbors detail": "lldp", "show inline power": "poe-0870"}
         self.loop, ready = asyncio.new_event_loop(), threading.Event()
 
         async def serve():
@@ -193,7 +258,7 @@ class Reading(unittest.TestCase):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         env = {"FASTIRON_HOST": "127.0.0.1", "FASTIRON_PORT": str(switch.port), "FASTIRON_USER": "reader",
-               "FASTIRON_PW": "secret", **env}
+               "FASTIRON_PW": "secret", "FASTIRON_READ_ONLY": "1", **env}
         with mock.patch.dict(os.environ, env):
             return fastiron.FastIronBackend(d.name)
 
@@ -225,6 +290,44 @@ class Reading(unittest.TestCase):
         s = Switch(refuse=("show interfaces",))
         with self.assertRaisesRegex(ValueError, "show interfaces: Invalid input"):
             self.backend(s).read_state()
+
+    def test_poe_is_read_only_when_asked_for(self):
+        s = Switch()
+        b = self.backend(s)
+        b.tick()
+        self.assertEqual((b.poe_ports(), b.poe_budget(), "show inline power" in s.typed), ({}, 0, False))
+        b = self.backend(Switch(), FASTIRON_POE="1")
+        b.tick()
+        rows = b.table()
+        self.assertAlmostEqual(backend.poe_fields(b, rows), 6.85)
+        self.assertEqual((b.poe_budget(), [r["port_poe"] for r in rows]), (2160, [True, True, False, False, False]))
+        self.assertEqual({k: v for k, v in rows[0].items() if k.startswith("poe")}, {
+            "poe_caps": 3, "poe_mode": "auto", "poe_enable": True, "poe_good": True, "poe_class": "Unknown", "poe_power": "5.07"})
+
+    def test_a_switch_without_poe_is_shown_as_before(self):
+        plain = self.backend(Switch())
+        b = self.backend(Switch(refuse=("show inline power",)), FASTIRON_POE="1")
+        plain.tick()
+        with self.assertLogs("dragoman", "INFO") as said:
+            b.tick()
+            b._read_t = 0
+            b.tick()
+        self.assertEqual(sum("show inline power" in line for line in said.output), 1)
+        for x in (plain, b):
+            backend.poe_fields(x, x.table())
+        self.assertEqual((b.table(), b.poe_budget(), b.offline()), (plain.table(), 0, False))
+
+    def test_the_controllers_poe_controls_reach_nothing(self):
+        s = Switch()
+        b = self.backend(s, FASTIRON_POE="1")
+        b.tick()
+        with self.assertLogs("dragoman", "INFO") as said:
+            b.apply(cfg() + "\nswitch.port.1.poe=shutdown\nswitch.port.2.poe=auto\n")
+            b.power_cycle(1)
+        self.assertIn("port 1: PoE off is not set", "\n".join(said.output))
+        self.assertNotIn("port 2: PoE", "\n".join(said.output))
+        self.assertIn("power-cycle port 1: not done", "\n".join(said.output))
+        self.assertTrue(all(c.startswith("show ") or c == "skip-page-display" for c in s.typed), s.typed)
 
     def test_a_wrong_password_and_another_host_key(self):
         s = Switch()
@@ -264,6 +367,18 @@ class Reading(unittest.TestCase):
         self.assertIn("port 1: guard True, wanted False", said)
         self.assertIn("port 2: native 10, wanted 1", said)
         self.assertNotIn("not compared", said)
+
+    def test_every_inform_carries_new_counters(self):
+        # The controller's rates are the change in the counters between two informs: a repeated reading shows as 0 (#57).
+        sw = Switch()
+        b, seen = self.backend(sw), []
+        for now in range(1000, 1090, 15):    # the shortest wait the controller asked for in the lab
+            answers = {c: text(f) for c, f in sw.answers.items()}
+            answers["show interfaces"] = answers["show interfaces"].replace("765022677409544 bytes", f"{now * 1000} bytes")
+            with mock.patch.object(b, "_get", return_value=answers), mock.patch.object(polled.time, "time", return_value=now):
+                b.tick()
+            seen.append(next(r["rx_bytes"] for r in b.table() if r["port_idx"] == 2))
+        self.assertEqual(seen, [now * 1000 for now in range(1000, 1090, 15)])
 
     def test_nothing_but_reading_is_ever_sent(self):
         s = Switch()
