@@ -1,5 +1,7 @@
 # TP-Link Easy Smart backend
 
+For the TL-SG1024DE v2 see the [optional monitoring driver](tplink-v2.md).
+
 > **Showing works. Changing is a starting point.** It runs on a TL-SG108PE v2, a TL-SG108PE 5.0 and a TL-SG108E V3, each adopted on Network 11.1. Everything it sets
 > and the undo are proven on the v2, on an unused port; on the other two, another VLAN ("Proven, and not"). Start in dry run.
 

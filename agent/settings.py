@@ -446,6 +446,14 @@ SPEC = [
     Setting("PLC_SECOND", None, "homeplug", mac, "Second adapter MAC (logical port 2).", required=True),
 
     # TP-Link Easy Smart backend
+    Setting("TPLINK_DRIVER", "standard", "tplink", choice("standard", "sg1024de-v2"), "Select the legacy TL-SG1024DE v2 driver."),
+    Setting("TPLINK_LOGIN_FILE", None, "tplink", readable_file, "Two lines, user then password. Replaces both login variables.", secret=True),
+    Setting("TPLINK_PEER", None, "tplink", host, "Optional SNMPv3 peer of the legacy switch uplink."),
+    Setting("TPLINK_PEER_INDEX", None, "tplink", integer(1, 2147483647), "Peer interface index."),
+    Setting("TPLINK_PEER_NAME", None, "tplink", None, "Exact peer ifName, checked at each read."),
+    Setting("TPLINK_PEER_ALIAS", None, "tplink", None, "Optional expected peer ifAlias."),
+    Setting("TPLINK_TRAFFIC_ESTIMATE", "0", "tplink", flag, "Estimate access port octets from peer counters on the v2 driver."),
+    Setting("TPLINK_TRAFFIC_WINDOW", "300", "tplink", integer(60, 1800), "Rolling window in seconds."),
     Setting("TPLINK_HOST", None, "tplink", host, "The switch's management address.", required=True),
     Setting("TPLINK_PORT", "80", "tplink", integer(1, 65535), "The port of its web page (HTTP only)."),
     Setting("TPLINK_USER", None, "tplink", None, "Its login, usually `admin`.", required=True),
@@ -904,6 +912,8 @@ def validate(env):
         runs = s.scope in ("all", "image", backend) or (s.scope == "real" and backend != "sim") \
             or (s.scope == "swos_any" and backend in ("swos", "swos_full"))
         if value is None:
+            if s.name in ("TPLINK_USER", "TPLINK_PW") and env.get("TPLINK_LOGIN_FILE"):
+                continue
             if s.required and runs:
                 general = envfile.general_name(backend, s.name)
                 errors.append(f"{s.name}: required with DEVICE_BACKEND={backend}" + (f" ({general} sets it too)" if general else ""))
@@ -981,6 +991,18 @@ def validate(env):
                 errors.append(f"{name}=1: not possible with JUNOS_READ_ONLY=1")
     if backend in ("swos", "swos_full") and env.get("SWOS_APPLY") == "1" and not int(env.get("SWOS_UPLINK") or 0):
         errors.append("SWOS_UPLINK: required with SWOS_APPLY=1 (nothing on SwOS undoes a change that cuts the agent off)")
+    if backend == "tplink":
+        if env.get("TPLINK_LOGIN_FILE") and (env.get("TPLINK_USER") or env.get("TPLINK_PW")):
+            errors.append("TPLINK_LOGIN_FILE: choose a file or login variables")
+        if env.get("TPLINK_DRIVER") == "sg1024de-v2":
+            if env.get("TPLINK_APPLY") == "1":
+                errors.append("TPLINK_DRIVER=sg1024de-v2 only monitors the switch")
+            if int(env["TPLINK_UPLINK"]) > 24:
+                errors.append("TPLINK_UPLINK: expected a port from 1 to 24")
+            if env.get("TPLINK_PEER") and not (env.get("TPLINK_PEER_INDEX") and env.get("TPLINK_PEER_NAME")):
+                errors.append("TPLINK_PEER requires TPLINK_PEER_INDEX and TPLINK_PEER_NAME")
+            if env.get("TPLINK_TRAFFIC_ESTIMATE") == "1" and not env.get("TPLINK_PEER"):
+                errors.append("TPLINK_TRAFFIC_ESTIMATE requires TPLINK_PEER")
     if backend == "tplink" and env.get("TPLINK_READ_ONLY") == "1" and env.get("TPLINK_APPLY") == "1":
         errors.append("TPLINK_APPLY=1: not possible with TPLINK_READ_ONLY=1")
     if backend == "zyxel" and env.get("ZYXEL_APPLY") == "1":

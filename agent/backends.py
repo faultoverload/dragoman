@@ -3,7 +3,7 @@ import importlib
 import os
 
 CLASSES = {"cisco": ("cisco", "CiscoBackend"), "routeros": ("routeros", "RouterOSBackend"), "swos": ("swos", "SwosBackend"),
-           "swos_full": ("swos_full", "SwosFullBackend"), "tplink": ("tplink", "TplinkBackend"), "zyxel": ("zyxel", "ZyxelBackend"),
+           "swos_full": ("swos_full", "SwosFullBackend"), "tplink": ("tplink", "create_backend"), "zyxel": ("zyxel", "ZyxelBackend"),
            "netgear_web": ("netgear_web", "NetgearWebBackend"), "netgear_nsdp": ("netgear_nsdp", "NetgearNsdpBackend"),
            "horaco": ("horaco", "HoracoBackend"), "rtlplayground": ("rtlplayground", "RtlPlaygroundBackend"), "junos": ("junos", "JunosBackend"),
            "fastiron": ("fastiron", "FastIronBackend"), "sg200": ("sg200", "SG200Backend"), "linuxbridge": ("linuxbridge", "LinuxBridgeBackend"),

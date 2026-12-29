@@ -287,6 +287,14 @@ the two differ or when the code reads a variable that is not in it.
 | `PLC_SNAPSHOT` | required | homeplug | Read-only path to a fresh `plctool -m` snapshot. |
 | `PLC_FIRST` | required | homeplug | First adapter MAC (logical port 1). |
 | `PLC_SECOND` | required | homeplug | Second adapter MAC (logical port 2). |
+| `TPLINK_DRIVER` | `standard` | tplink | Select the legacy TL-SG1024DE v2 driver. |
+| `TPLINK_LOGIN_FILE` | unset | tplink | Two lines, user then password. Replaces both login variables. |
+| `TPLINK_PEER` | unset | tplink | Optional SNMPv3 peer of the legacy switch uplink. |
+| `TPLINK_PEER_INDEX` | unset | tplink | Peer interface index. |
+| `TPLINK_PEER_NAME` | unset | tplink | Exact peer ifName, checked at each read. |
+| `TPLINK_PEER_ALIAS` | unset | tplink | Optional expected peer ifAlias. |
+| `TPLINK_TRAFFIC_ESTIMATE` | `0` | tplink | Estimate access port octets from peer counters on the v2 driver. |
+| `TPLINK_TRAFFIC_WINDOW` | `300` | tplink | Rolling window in seconds. |
 | `TPLINK_HOST` | required | tplink | The switch's management address. |
 | `TPLINK_PORT` | `80` | tplink | The port of its web page (HTTP only). |
 | `TPLINK_USER` | required | tplink | Its login, usually `admin`. |

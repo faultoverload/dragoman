@@ -279,6 +279,27 @@ def table(port, stats, count):
     return rows
 
 
+def create_backend(state_dir, mac=None):
+    if os.environ.get("TPLINK_DRIVER", "standard") == "sg1024de-v2":
+        from tplink_v2 import LegacySwitch
+        return LegacySwitch(state_dir, mac)
+    return TplinkBackend(state_dir, mac)
+
+
+def login():
+    path = os.environ.get("TPLINK_LOGIN_FILE")
+    if not path:
+        return os.environ["TPLINK_USER"], os.environ["TPLINK_PW"]
+    try:
+        with open(path, encoding="utf-8") as f:
+            values = f.read().splitlines()
+    except (OSError, UnicodeError):
+        raise ValueError("cannot read TPLINK_LOGIN_FILE") from None
+    if len(values) != 2 or not all(values):
+        raise ValueError("TPLINK_LOGIN_FILE requires exactly two nonempty lines")
+    return values
+
+
 class TplinkBackend(PolledBackend):
     label, docs = "tplink", "docs/tplink.md"
     read_every = READ_EVERY
@@ -293,7 +314,7 @@ class TplinkBackend(PolledBackend):
         self.protect = portcfg.port_numbers(os.environ.get("TPLINK_PROTECT", ""))
         self.limits["max_vlan_count"] = 32
         self.web = (ReadOnlyWeb if self.read_only else Web)(
-            self.host, int(os.environ.get("TPLINK_PORT", "80")), os.environ["TPLINK_USER"], os.environ["TPLINK_PW"])
+            self.host, int(os.environ.get("TPLINK_PORT", "80")), *login())
         self._raw, self._unsaved = None, False
 
     # --- read ---------------------------------------------------------------------------------------------------
