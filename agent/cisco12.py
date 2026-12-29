@@ -259,6 +259,9 @@ class Cisco12Backend(PolledBackend):
         # The operator's "do it anyway" for the one refusal that a person can know and the agent cannot: a port
         # that has a neighbour behind it may be shut when the operator says so.
         self.override = os.environ.get("CISCO12_OVERRIDE", "0") == "1"
+        # The only ports a push may change; unset: any port the guard does not protect.
+        self.write_ports = (frozenset(expand_ports(os.environ["CISCO12_WRITE_PORTS"]))
+                            if os.environ.get("CISCO12_WRITE_PORTS") else None)
         # The err-disable reasons the operator wants a recovery timer for, and the interval.
         self.errdisable = set(filter(None, os.environ.get("CISCO12_ERRDISABLE", "").split(",")))
         self.errdisable_interval = os.environ.get("CISCO12_ERRDISABLE_INTERVAL", None)
@@ -412,6 +415,27 @@ class Cisco12Backend(PolledBackend):
             out.append("CISCO12_APPLY is not set: the backend is in dry-run mode")
         if not self.stp_mode:
             out.append("no spanning-tree mode")
+        return out + self._write_ports_refusals(want, live)
+
+    def _write_ports_refusals(self, want, live):
+        """The differences that are outside the ports the operator allows (CISCO12_WRITE_PORTS), in words.
+
+        A config that differs on any other port is refused whole, not trimmed to the allowed ports: the controller's
+        config for the whole switch is not the config of one port. A difference that is no port's (the spanning tree,
+        a VLAN of the switch) is refused as well.
+        """
+        if self.write_ports is None:
+            return []
+        listed = ", ".join(sorted(p.replace("GigabitEthernet", "Gi").replace("FastEthernet", "Fa")
+                                  .replace("Ten", "Te") for p in self.write_ports))
+        out = []
+        for where, words, _harmless in self.differences(want, live):
+            if where == "switch":
+                out.append(f"switch: {words}; CISCO12_WRITE_PORTS ({listed}) lets only those ports change")
+                continue
+            name = self.ports[where - 1] if isinstance(where, int) and 1 <= where <= len(self.ports) else None
+            if name not in self.write_ports:
+                out.append(f"port {where} ({name}): {words}; only {listed} may change (CISCO12_WRITE_PORTS)")
         return out
 
     def _blocks(self, want):
@@ -499,7 +523,7 @@ class Cisco12Backend(PolledBackend):
         blocks, notes = self._blocks(want)
         for n in notes:
             log.info("cisco12: %s", n)
-        refused = self._guard_refusals(blocks)
+        refused = self._guard_refusals(blocks) + self._write_ports_refusals(want, live)
         if refused:
             for r in refused:
                 log.info("cisco12: REFUSED, the management path would change: %s", r)

@@ -357,6 +357,7 @@ the two differ or when the code reads a variable that is not in it.
 | `CISCO12_PW` | required | cisco12 | Its password. Keep it in an env file. |
 | `CISCO12_PORTS` | `auto` | cisco12 | `auto` (every port in `show interfaces status`) or ports, UniFi port 1 first, e.g. `Gi1/0/1-24`. The agent logs the map it uses. |
 | `CISCO12_UPLINK` | unset | cisco12 | UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). |
+| `CISCO12_WRITE_PORTS` | unset | cisco12 | The only ports a push may change, e.g. `Gi1/0/5`. A config that would change any other port, or anything of the switch itself, is refused whole. Unset: any port that the guard does not protect. Set it to one spare port for the first change. |
 | `CISCO12_STP_MODE` | `rapid-pvst` | cisco12 | The spanning-tree mode the switch runs. IOS 12.2 knows `pvst`, `rapid-pvst` and `mst`; UniFi's RSTP is none of them, and `rapid-pvst` is the closest. |
 | `CISCO12_APPLY` | `0` | cisco12 | `1` applies the translated config; `0` only logs the commands it would send. The default is `0`: a switch that is managed in band must not be changed by accident. |
 | `CISCO12_SAVE` | `0` | cisco12 | `1` runs `write memory` after a push the switch took without an error; `0` changes the running config only, and the change is lost when the switch reboots. |

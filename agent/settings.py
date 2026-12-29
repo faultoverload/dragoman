@@ -643,6 +643,10 @@ SPEC = [
             "The agent logs the map it uses."),
     Setting("CISCO12_UPLINK", None, "cisco12", integer(0),
             "UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs).", empty_ok=True),
+    Setting("CISCO12_WRITE_PORTS", None, "cisco12", cisco_port_list,
+            "The only ports a push may change, e.g. `Gi1/0/5`. A config that would change any other port, or anything of "
+            "the switch itself, is refused whole. Unset: any port that the guard does not protect. Set it to one spare "
+            "port for the first change.", empty_ok=True),
     Setting("CISCO12_STP_MODE", "rapid-pvst", "cisco12", choice(*("pvst", "rapid-pvst", "mst")),
             "The spanning-tree mode the switch runs. IOS 12.2 knows `pvst`, `rapid-pvst` and `mst`; UniFi's RSTP "
             "is none of them, and `rapid-pvst` is the closest."),
@@ -807,6 +811,9 @@ def validate(env):
             errors.append("RTLP_UPLINK: required with RTLP_APPLY=1 (nothing on the switch undoes a change that cuts the agent off)")
         if env.get("RTLP_READ_ONLY") == "1":
             errors.append("RTLP_APPLY=1: not possible with RTLP_READ_ONLY=1")
+    if backend == "cisco12" and env.get("CISCO12_APPLY") == "1" and not env.get("CISCO12_WRITE_PORTS"):
+        warnings.append("CISCO12_WRITE_PORTS unset: a config may change any port the guard does not protect; name the one "
+                        "spare port for the first change")
     if backend == "engenius" and urllib.parse.urlsplit(env["EPC_URL"]).scheme == "http":
         if env.get("EPC_TLS_PIN") == "1":
             errors.append("EPC_TLS_PIN=1: not possible with an http:// EPC_URL, which has no certificate to pin")

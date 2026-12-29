@@ -256,6 +256,13 @@ A protected port's block is never sent: the render keeps it out of the push. The
 (`protected_wishes`), so it can still refuse a push that would change it — the operator gets a reason, not a
 silent "nothing changed".
 
+**Only the ports you name.** `CISCO12_WRITE_PORTS` (e.g. `Gi1/0/5`) is the other way round from the guard: the
+**only** ports a push may change. A config that differs from the switch on any other port, or on anything of the
+switch itself (the spanning tree, a VLAN), is refused **whole**, not trimmed to the allowed ports: the controller's
+config for the whole switch is not the config of one port. The dry run says it too (`would be REFUSED`). Unset it
+means any port the guard does not protect; the settings check warns when `CISCO12_APPLY=1` and it is unset. Set it
+to the one spare port for stage 1.
+
 ### The rollback
 
 IOS 12.2 has no `commit confirmed` and no `configure replace` that can be undone (`archive config` needs a
@@ -466,6 +473,7 @@ read path sends `show` commands only.
 Take a port that nothing is on (a spare, not the port the AP is on and not a trunk).
 
     CISCO12_APPLY=1
+    CISCO12_WRITE_PORTS=Gi1/0/5     # the spare port, and no other
 
 Let the agent push **one** thing on that port: a description, or a change of its access VLAN. **Verify**: the port
 in the controller shows the change, the switch's own `show interfaces status` and `show running-config` show it
@@ -549,6 +557,13 @@ filesystem path and this switch has none, and `configure replace` runs at once w
 running config with a file the agent has not checked and cannot write on a switch with no filesystem.
 
 ## The scratch controller
+
+**Run on 2026-12-28 against the real 3750G**, read-only: UniFi Network 10.6.111 with the 12/24 backup restored, in
+a network that has no route to the house (`internal: true`), the agent reaching the switch through an SSH tunnel.
+The switch was adopted as a USW-Pro-24 with its 24 ports and the SG300 as the LLDP neighbour of gi1/0/23. The
+first config was held until the controller was seeded from the switch (the networks of VLAN 10 and 40 had to exist
+in the controller first); after it the plan was "nothing to change". The switch's running config was the same
+before and after (only the NTP clock-period counter moved). No change was sent.
 
 The one test that needs a real UniFi Network controller is
 `tests/test_cisco12_controller.py::TheScratchController::test_the_agent_adopts_and_keeps_the_device`. It is

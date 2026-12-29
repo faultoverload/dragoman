@@ -401,6 +401,46 @@ class ThePushRoundTrip(unittest.TestCase):
         live = b.read_config()
         self.assertEqual(live.ports[2].name, "desktop-1")
 
+    def test_write_ports_that_name_the_changed_port_let_the_push_go(self):
+        s = Switch()
+        b = self.backend(s, CISCO12_APPLY="1", CISCO12_WRITE_PORTS="Gi1/0/2")
+        b.adopted()
+        cfg = self.controller_config(b)
+        self.assertTrue(b.apply(cfg))
+        self.assertTrue(b.apply(cfg + "switch.port.2.name=desktop-1\n"))
+        self.assertEqual(b.read_config().ports[2].name, "desktop-1")
+
+    def test_write_ports_that_do_not_name_the_changed_port_send_nothing(self):
+        s = Switch()
+        b = self.backend(s, CISCO12_APPLY="1", CISCO12_WRITE_PORTS="Gi1/0/5")
+        b.adopted()
+        cfg = self.controller_config(b)
+        self.assertTrue(b.apply(cfg))
+        self.assertFalse(b.apply(cfg + "switch.port.2.name=desktop-1\n"))
+        self.assertEqual(s.config_lines, [])
+        self.assertNotEqual(b.read_config().ports[2].name, "desktop-1")
+
+    def test_a_plan_with_one_allowed_and_one_other_port_is_refused_whole(self):
+        s = Switch()
+        b = self.backend(s, CISCO12_APPLY="1", CISCO12_WRITE_PORTS="Gi1/0/2")
+        b.adopted()
+        cfg = self.controller_config(b)
+        self.assertTrue(b.apply(cfg))
+        self.assertFalse(b.apply(cfg + "switch.port.2.name=desktop-1\nswitch.port.3.name=desktop-2\n"))
+        self.assertEqual(s.config_lines, [])
+        self.assertNotEqual(b.read_config().ports[2].name, "desktop-1")
+
+    def test_the_dry_run_says_what_the_write_ports_would_refuse(self):
+        s = Switch()
+        b = self.backend(s, CISCO12_WRITE_PORTS="Gi1/0/5")
+        b.adopted()
+        cfg = self.controller_config(b)
+        b.apply(cfg)
+        b._cfg = cfg + "switch.port.2.name=desktop-1\n"
+        want = portcfg.parse(b._cfg, len(b.ports))[0]
+        no = b.refused(want, b.read_config())
+        self.assertTrue(any("CISCO12_WRITE_PORTS" in r and "port 2" in r for r in no), no)
+
     def test_the_port_that_was_disabled_is_disabled_on_the_switch(self):
         s = Switch()
         b = self.backend(s, CISCO12_APPLY="1")
