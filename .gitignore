@@ -1,5 +1,13 @@
+/.env
 __pycache__/
 *.pyc
 .venv/
 switch/dragoman-switch
 switch/dist/
+
+# Settings, state and dumps of a real switch
+*.swb
+*.har
+/secrets/
+/state/
+/*.env

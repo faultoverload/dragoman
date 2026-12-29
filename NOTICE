@@ -50,6 +50,15 @@ ACL binding (every port, inbound) with an allow-all end; and the rule set for an
 switch's other routed networks denied, the transit left open). Used in agent/cisco_l3.py, agent/cisco_acl.py and
 agent/capabilities.py; every key captured again from a Network 10.6 controller before use (docs/protocol.md).
 
+openUF (https://github.com/finneu/openUF)
+-----------------------------------------
+Copyright (C) 2024 Jonas Sevcik (MIT License), Copyright (C) 2026 Yesrab Ali; GNU General Public License, version 3 or later, as
+dragoman is (LICENSE).
+
+Taken for access points (docs/accesspoint.md): the client score of openuf/satisfaction.lua, which openUF ported from UniFi's
+access point firmware, rewritten in Python without its TCP terms in agent/accesspoint.py (Experience); and from
+openuf/inform.lua (no code) field names of the access point's inform.
+
 unifi-emu (https://github.com/oddparts/unifi-emu)
 -------------------------------------------------
 Copyright (c) 2026 James Braid, MIT License (text below).
@@ -72,13 +81,29 @@ code) the names of the commands a switch is never sent (set-etherlight-mode, sen
 send-recovery, show-lcm-tracker, hide-lcm-tracker, rps-port-recovery). PoE modes and per-port locate were checked
 against a Network 10.6 controller before use.
 
+Taken for access points (docs/accesspoint.md; no code): the field names of radio_table, radio_table_stats, vap_table and
+sta_table, and that a vap needs the id of one of the controller's WLANs; used in agent/accesspoint.py and checked against a
+Network 10.6 controller.
+
 Used as a library by the on-switch agent (switch/, docs/switch.md), and compiled into its binary dragoman-switch:
 the Go module oddparts.dev/unifi-emu v0.7.0. Its inform package runs the protocol (inform.Session: adoption, keys,
 the cfgversion held until MarkApplied, commands, the pretended upgrade; packet encoding), and catalog/capbits gives
 the capability bit values. The agent decodes the controller's answers with its own code (AES-GCM only, with size
 limits) rather than inform.Decode.
 
-The MIT License text, for both:
+homeassistant-mikrotik_swos (https://github.com/zollak/homeassistant-mikrotik_swos)
+----------------------------------------------------------------------------------
+Copyright (c) 2026 Zoltan Lakatos, MIT License (text below).
+
+mikrotik_switch_api (https://github.com/ollie-galbraith/mikrotik_switch_api)
+----------------------------------------------------------------------------
+Copyright (c) 2023 ollie-galbraith, MIT License (text below).
+
+Taken from both (no code): the names, units and codes of full SwOS's settings and counters, and that the counters are at
+stats.b or !stats.b by version; used in agent/swos_full.py. The names were checked against the pages of a CRS328-24P-4S+
+on SwOS 2.20 (docs/swos_full.md).
+
+The MIT License text, for all four:
 
     MIT License
 
@@ -140,4 +165,48 @@ Copyright 2015 Jason Edelman, Network to Code, LLC. Licensed under the Apache Li
 
 The fixtures in tests/fixtures/fastiron/ are excerpts of its recorded Brocade and Ruckus FastIron command output, shortened
 and changed: made-up addresses and names, and lines put together from several recordings. agent/fastiron.py was written from
-the same recordings; none of its templates are used.
+the same recordings; none of its templates are used. The fixtures in tests/fixtures/edgeswitch/ follow the layout of its
+recorded Ubiquiti EdgeSwitch and Broadcom ICOS output, with made-up values. Those in switch/internal/iosxe/testdata/ follow its
+recorded Cisco IOS output, with made-up values. Those in tests/fixtures/sg350/ named -300 and version-24.txt are its recorded
+Cisco 300 series output, with made-up addresses and neighbours; agent/sg350.py was written with them at hand.
+
+community.network (https://github.com/ansible-collections/community.network)
+----------------------------------------------------------------------------
+Copyright Ansible project and contributors. Licensed under the GNU General Public License, version 3 or later, as dragoman is
+(LICENSE).
+
+The fixtures in tests/fixtures/edgeswitch/ follow the layout of its recorded EdgeSwitch output, and some of their lines are
+the same; ports, names, VLANs and addresses are made up. agent/edgeswitch.py was written from the same recordings; none of
+its code is used.
+
+Ruckus FastIron documentation (https://docs.ruckuswireless.com)
+----------------------------------------------------------------
+Copyright Ruckus / CommScope; published without an open licence.
+
+tests/fixtures/fastiron/poe-0830.txt and poe-0870.txt quote a few lines of the sample output of `show inline power` in the
+FastIron Administration Guide 08.0.30 ("Displaying PoE operational status") and the FastIron Command Reference 08.0.70
+("show inline power"), as the format agent/fastiron.py has to read.
+
+Cisco 550X Series CLI Reference Guide, firmware 2.1 (https://www.cisco.com)
+-------------------------------------------------------------------------
+Copyright Cisco Systems, Inc.; published without an open licence.
+
+tests/fixtures/sg350/reference-21.txt quotes a few lines of its sample output for each `show` command that agent/sg350.py has to
+read, with made-up addresses.
+
+Realtek switch driver (rtl8367c, as published in OpenWrt trees and in
+https://github.com/shiroichiheisen/Realtek-Unmanaged-Switch-Arduino-Library)
+----------------------------------------------------------------------------
+Copyright Realtek Semiconductor Corp.
+
+Taken for esp32/ (no code): the register numbers, the layout of the counters and tables and the meaning of the chip ID, rewritten in
+esp32/main/rtl8370.c and checked on one switch.
+
+RTL8XXX-Switch (https://github.com/tomazas/RTL8XXX-Switch)
+----------------------------------------------------------
+Taken for docs/esp32.md (no code): that the chip answers on the wires of its settings memory at 0xB8, the byte order there, and the format of the memory's contents.
+Its copy of another TL-SG108's memory was compared with ours and is not included.
+
+rtlplayground-research (https://github.com/andrebrait/rtlplayground-research)
+----------------------------------------------------------------------------
+Taken for esp32/carrier/ (no code): how the network port inside the RTL8370N is started and how its 8051 moves packets to and from it, as found out there on a TL-SG108PE. Checked on one TL-SG108.

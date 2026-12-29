@@ -8,7 +8,8 @@
            it is disabled, the bridge VLAN table, and the bridge's VLAN filtering and priority
   safety   RouterOS has no transaction, and every change is saved at once. So a scheduler entry is armed on the switch
            first: unless the agent reads its config back over a new connection and removes the entry, the switch puts
-           the old settings back by itself (ROUTEROS_ROLLBACK seconds)
+           the old settings back by itself (ROUTEROS_ROLLBACK seconds). A config that would change a port in
+           ROUTEROS_PROTECT is not sent at all
 
   read-only  with ROUTEROS_READ_ONLY=1 none of the writes: ReadOnly lets no request through that could change the switch,
            the controller is offered no feature, and its config is taken without being looked at
@@ -316,6 +317,36 @@ def operations(want, live, raw, ports):
     return ops
 
 
+def places(table, carrier, port):
+    """The VLANs `carrier`, with the bridge port settings `port`, is (tagged, untagged) in with the VLAN table of vlan_table().
+    RouterOS adds a port to its pvid's VLAN by itself, unless the port takes only tagged frames."""
+    tagged, plain = ({v for v, m in kind.items() if carrier in m} for kind in table)
+    if port.get("frame-types") != ONLY_TAGGED:
+        plain.add(int(port.get("pvid") or 1))
+    return tagged, plain - tagged
+
+
+def refusals(want, live, raw, ports, protect):
+    """Why `want` must not be sent, in words; empty when it may be. The rollback does not help where the agent still
+    reaches the switch while what is behind a port no longer does: such a port is named in ROUTEROS_PROTECT."""
+    out = portcfg.protected(want, live, protect, "ROUTEROS_PROTECT")
+    if protect and not out:   # what the comparison with `want` cannot show
+        now, then = vlan_table(raw), vlans_after(raw, operations(want, live, raw, ports))
+        old, new = groups(live, ports), groups(want, ports)
+        for i in sorted(protect):
+            bond = raw.bond_of(ports[i - 1])
+            carrier = bond or ports[i - 1]
+            if places(now, carrier, raw.ports[carrier]) != places(then, carrier, raw.ports[carrier]):
+                out.append(f"port {i} is in ROUTEROS_PROTECT and its place in the VLAN table would change: it is tagged in its pvid's VLAN, "
+                           "or untagged there while it takes only tagged frames, which the controller cannot express")
+            if bond and set(old[bond]) != set(new[bond]):
+                out.append(f"port {i} is in ROUTEROS_PROTECT and the ports of its aggregation would change")
+    if protect and not yes(raw.bridge.get("vlan-filtering")):
+        out.append(f"VLAN filtering would be turned on, which changes what ports {sorted(protect)} (ROUTEROS_PROTECT) carry: "
+                   "turn it on yourself first")
+    return out
+
+
 def vlans_after(raw, ops):
     """The static VLAN table once every one of `ops` is done, as (tagged, untagged) of Raw.members(). The comparison with
     `want` covers the mapped ports only; this one covers every other port in the table too."""
@@ -432,6 +463,12 @@ def device_mac(mac, known):
     return below if below in known else mac
 
 
+def own_chassis(ethernet):
+    """The chassis ID RouterOS sends in its own LLDP frames, from /interface/ethernet: the lowest of its ports' factory MACs.
+    A MAC set by hand, on a port or on the bridge, does not change it (docs/routeros.md, "Neighbours")."""
+    return min((e["orig-mac-address"].lower() for e in ethernet if e.get("orig-mac-address")), default=None)
+
+
 def neighbours(entries, ports, hosts=()):
     """The inform's lldp_table from /ip/neighbor/lldp, or from the LLDP neighbours in /ip/neighbor, which come without
     their chassis ID. `hosts` is the bridge's MAC table."""
@@ -460,11 +497,12 @@ class RouterOSBackend(PolledBackend):
     def __init__(self, state_dir, mac=None):
         self.read_only = os.environ.get("ROUTEROS_READ_ONLY", "0") == "1"
         self.read_every = int(os.environ.get("ROUTEROS_READ_EVERY", "0"))
-        super().__init__(state_dir, mac, os.environ["ROUTEROS_HOST"], portcfg.expand_ports(os.environ["ROUTEROS_PORTS"]),
+        super().__init__(state_dir, mac, os.environ["ROUTEROS_HOST"], portcfg.expand_ports(os.environ["ROUTEROS_PORTS"], bare=True),
                          int(os.environ.get("ROUTEROS_UPLINK", "0") or 0), os.environ.get("ROUTEROS_APPLY", "0") == "1" and not self.read_only,
                          os.environ.get("ROUTEROS_REPIN", "0") == "1", "ROUTEROS_REPIN")
         self.bridge = os.environ.get("ROUTEROS_BRIDGE", "bridge")
         self.rollback = int(os.environ.get("ROUTEROS_ROLLBACK", "60"))
+        self.protect = portcfg.port_numbers(os.environ.get("ROUTEROS_PROTECT", ""))
         self.rest = Rest(self.host, int(os.environ.get("ROUTEROS_PORT", "443")), os.environ["ROUTEROS_USER"],
                          os.environ["ROUTEROS_PW"], self.pins)
         if self.read_only:
@@ -503,8 +541,9 @@ class RouterOSBackend(PolledBackend):
         ether = ",".join(ids[n] for n in self.ports if n in linked)
         links = rest("POST", "/interface/ethernet/monitor",
                      {".id": ether, "once": "", ".proplist": "name,rate,full-duplex"}) if ether else []
-        loops = {e["name"]: e.get("loop-protect-status")
-                 for e in rest("GET", "/interface/ethernet?.proplist=name,loop-protect-status")}
+        ethernet = rest("GET", "/interface/ethernet?.proplist=name,loop-protect-status,orig-mac-address")
+        loops = {e["name"]: e.get("loop-protect-status") for e in ethernet}
+        self.chassis = own_chassis(ethernet) or self.chassis
         for i in interfaces:
             i["loop-protect-status"] = loops.get(i["name"])
         # A bond made by hand is only shown when nothing is written: the write side knows the agent's own alone.
@@ -607,8 +646,14 @@ class RouterOSBackend(PolledBackend):
     def unsettled(self):
         return bool(self._armed())
 
+    def refused(self, want, live):
+        return refusals(want, live, self._raw, self.ports, self.protect)
+
     def push(self, want, live):
-        raw = self._raw
+        raw, no = self._raw, self.refused(want, live)
+        if no:
+            log.info("translator: NOT SENT to %s: %s", self.host, "; ".join(no))
+            return False
         ops = operations(want, live, raw, self.ports)
         script = restore(raw, self.ports, groups(want, self.ports))
         try:
@@ -695,8 +740,11 @@ class RouterOSBackend(PolledBackend):
         name = self._port_id("port-recovery", port)
         if name is None:
             return
-        bond = next((b["name"] for b in self.rest("GET", "/interface/bonding")
-                     if b["name"].startswith(LAG) and name in names(b.get("slaves"))), None)
+        bond, members = next(((b["name"], names(b.get("slaves"))) for b in self.rest("GET", "/interface/bonding")
+                              if b["name"].startswith(LAG) and name in names(b.get("slaves"))), (None, {name}))
+        if any(self.ports[i - 1] in members for i in self.protect):   # a bond is disabled and enabled as a whole
+            log.info("port-recovery port %d: not done (it, or a port of its aggregation, is in ROUTEROS_PROTECT)", port)
+            return
         paths = [f"/interface/bridge/port/{p['.id']}" for p in self.rest("GET", "/interface/bridge/port")
                  if p.get("interface") == (bond or name)]
         paths += [f"/interface/{e['.id']}" for e in self.rest("GET", "/interface/ethernet")
@@ -756,6 +804,9 @@ class RouterOSBackend(PolledBackend):
         return next(e[".id"] for e in self.rest("GET", "/interface/ethernet/poe") if e["name"] == self.ports[port - 1])
 
     def set_poe_mode(self, port, mode):
+        if port in self.protect:
+            log.info("PoE port %d: left as it is (in ROUTEROS_PROTECT)", port)
+            return True
         if mode == "off" and port == self.uplink:
             log.info("PoE port %d: stays on, as it is the uplink (ROUTEROS_UPLINK)", port)
             return True
@@ -766,8 +817,8 @@ class RouterOSBackend(PolledBackend):
         return True
 
     def power_cycle(self, port):
-        if port not in self._poe or port == self.uplink or not self.apply_enabled:
-            log.info("power-cycle port %d: not done (dry run, no PoE there, or the uplink)", port)
+        if port not in self._poe or port == self.uplink or port in self.protect or not self.apply_enabled:
+            log.info("power-cycle port %d: not done (dry run, no PoE there, the uplink, or in ROUTEROS_PROTECT)", port)
             return
         self.rest("POST", "/interface/ethernet/poe/power-cycle", {".id": self._poe_entry(port), "duration": "5s"})
         log.info("power-cycle port %d: power off for 5 s", port)
@@ -775,7 +826,7 @@ class RouterOSBackend(PolledBackend):
     def apply(self, system_cfg):
         result = super().apply(system_cfg)
         if result is True and self.poe and self.apply_enabled and not self.first.held:
-            kv = dict(line.split("=", 1) for line in system_cfg.splitlines() if "=" in line)
+            kv = dict(line.split("=", 1) for line in system_cfg.split("\n") if "=" in line)
             try:
                 return self.apply_poe(kv)
             except polled.ERRORS as exc:

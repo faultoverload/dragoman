@@ -2,12 +2,30 @@
 
 A backend is the part of the agent that knows one kind of switch: it reads the switch for the inform and turns the
 controller's `system_cfg` into the switch's own configuration. The agent around it (inform, adoption, lifecycle,
-capability claims, the heartbeat) is the same for every switch. Nine exist: the simulated switch (`Ports` in
-`agent/dragoman.py`, `DEVICE_BACKEND=sim`), the Catalyst (`agent/cisco.py`, `DEVICE_BACKEND=cisco`, `docs/cisco.md`),
-MikroTik (`agent/routeros.py`, `routeros`, `docs/routeros.md`; on SwOS Lite `agent/swos.py`, `swos`, `docs/swos.md`),
-TP-Link Easy Smart (`agent/tplink.py`, `tplink`, `docs/tplink.md`), the read-only Horaco (`agent/horaco.py`, `horaco`, `docs/horaco.md`), Juniper (`agent/junos.py`, `junos`, `docs/junos.md`),
-the read-only Brocade and Ruckus ICX (`agent/fastiron.py`, `fastiron`, `docs/fastiron.md`) and read-only SNMP (`agent/snmp.py`, `snmp`, `docs/snmp.md`). This page is the checklist for
-another.
+capability claims, the heartbeat) is the same for every switch. This page is the checklist for a new one. For an access point see
+also `docs/accesspoint.md`.
+
+These exist; each guide says what it has run on.
+
+| `DEVICE_BACKEND` | Switch | Module in `agent/` | Guide |
+|---|---|---|---|
+| `sim` | a simulated one | `dragoman.py` (`Ports`) | `docs/testing.md` |
+| `cisco` | Catalyst | `cisco.py`, `cisco_*.py` | `docs/cisco.md` |
+| `routeros` | MikroTik RouterOS 7 | `routeros.py` | `docs/routeros.md` |
+| `swos` | MikroTik SwOS Lite | `swos.py` | `docs/swos.md` |
+| `swos_full` | MikroTik full SwOS | `swos_full.py`, `swos_full_plan.py` | `docs/swos_full.md` |
+| `tplink` | TP-Link Easy Smart | `tplink.py` | `docs/tplink.md` |
+| `zyxel` | Zyxel GS1200 | `zyxel.py` | `docs/zyxel.md` |
+| `horaco` | Horaco and the same under other brands | `horaco.py`, `horaco_more.py` | `docs/horaco.md` |
+| `rtlplayground` | RTL8372 and RTL8373 on RTLPlayground | `rtlplayground.py`, `rtlplayground_client.py` | `docs/rtlplayground.md` |
+| `junos` | Juniper EX and QFX | `junos.py` | `docs/junos.md` |
+| `fastiron` | Brocade and Ruckus ICX | `fastiron.py`, `fastiron_plan.py` | `docs/fastiron.md` |
+| `edgeswitch` | Ubiquiti EdgeSwitch | `edgeswitch.py`, `edgeswitch_plan.py` | `docs/edgeswitch.md` |
+| `sg200` | Cisco SG200-08P and SG200-08, read-only | `sg200.py`, `sg200_web.py` | `docs/sg200.md` |
+| `sg350` | Cisco 350 and 550 series | `sg350.py`, `sg350_plan.py` | `docs/sg350.md` |
+| `netgear_nsdp` | Netgear ProSAFE Plus (GS108PEv2, GS116Ev2, JGS516PE; JGS516PE untested) | `netgear_nsdp.py` | `docs/netgear-nsdp.md` |
+| `snmp` | others, read-only; a Netgear GS348T can be changed | `snmp.py`, `gs348t.py` | `docs/snmp.md`, `docs/gs348t.md` |
+| `engenius` | EnGenius Private Cloud (EPC) APs, read-only | `engenius.py` | `docs/engenius.md` |
 
 ## The interface
 
@@ -48,8 +66,15 @@ controller, repairs drift and handles a switch that stops answering. The backend
 | `push(want, live)` | `True` once the switch runs `want`, read back over a new connection; it must undo a change that cuts the agent off |
 
 `unsettled()` says that the switch may still undo an earlier change by itself: nothing is compared or reported until then.
-`refused(want, live)` gives the reasons why `push()` would not send a config, which a dry run then logs.
+`refused(want, live)` gives the reasons why `push()` would not send a config, which a dry run then logs; `rehearse(want, live)` may log
+what it would send, also while the first config is held.
 Read port names through `portcfg.clean_name()`, or one with a sign the controller's name loses never matches.
+
+`clishell.CliBackend` (`agent/clishell.py`) adds a login over SSH for a switch with a command line: the prompt, paging, `enable`,
+and a list of the only commands that may be sent. ICX, EdgeSwitch and SG350 use it. A switch may be silent for a minute (three while it
+saves), and a whole read, or all that one command of a change says, may take ten. `agent/cliwrite.py` adds the changing side for a switch
+that runs a command at once and forgets it at a restart until it is saved: a second list of commands, the journal, reading back,
+taking back and saving. Such a backend adds a planner: the states of its ports, and the commands from one to another.
 
 A backend that cannot change its switch sets `read_only`: every config is then only compared and logged. `fit(want,
 notes)` is for where the switch cannot do everything `portcfg.Port` can say: it returns what the switch gets instead.

@@ -82,7 +82,7 @@ class Model(unittest.TestCase):
         env = {k: v for k, v in os.environ.items()
                if k not in ("DEVICE_MODEL", "DEVICE_MODEL_DISPLAY", "DEVICE_SYSID")}
         with mock.patch.dict(os.environ, env, clear=True):
-            code, display, sysid = dragoman.identity(b.backend)
+            code, display, sysid = dragoman.model_identity(b.backend)
         self.assertEqual((code, display, sysid), ("USLP8P", "USW-Pro-8-PoE", 60762))
 
     def test_the_operators_settings_are_the_operators_own(self):
@@ -90,7 +90,7 @@ class Model(unittest.TestCase):
         switch = Sg300()
         b = Backend(self, switch)
         with mock.patch.dict(os.environ, {"DEVICE_MODEL": "US8P150", "DEVICE_MODEL_DISPLAY": "US-8-150W"}):
-            code, display, _ = dragoman.identity(b.backend)
+            code, display, _ = dragoman.model_identity(b.backend)
         self.assertEqual((code, display), ("US8P150", "US-8-150W"))
 
 
@@ -149,7 +149,9 @@ class Inform(unittest.TestCase):
 
     def test_the_capabilities_are_only_what_the_switch_does(self):
         caps = self.backend.capabilities()
-        names = capabilities.names("feature_caps", caps["switch_caps"]["feature_caps"])
+        claimed = caps["switch_caps"]["feature_caps"]
+        names = sorted(n for n, (field, bit) in capabilities.FEATURES.items()
+                       if field == "feature_caps" and claimed & bit == bit)
         # The backend claims device-ssh, stp, vlan-access, vlan-tagging and igmp-snooping. It claims no
         # port isolation, storm control, LACP, jumbo frames, DHCP snooping or 802.1X: the write path
         # translates none of those to this switch yet (docs/sg300.md).

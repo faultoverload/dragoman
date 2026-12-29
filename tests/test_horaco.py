@@ -1,10 +1,12 @@
-"""The read-only Horaco backend (agent/horaco.py, docs/horaco.md). The fixtures are pages of the vendors' own firmware (V1.9.1,
+"""Reading with the Horaco backend (agent/horaco.py, docs/horaco.md); writing is in test_horaco_write.py. The fixtures are pages of the vendors' own firmware (V1.9.1,
 V200.1.16 and, for hybrid ports, V200.2.5) run in the rtl51 emulator, without their scripts and styles and with made-up
 addresses. The switch is a small web server that serves them and asks for a login as each generation does."""
+import contextlib
 import http.server
 import os
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import urllib.parse
@@ -76,6 +78,42 @@ class Parsing(unittest.TestCase):
         self.assertEqual(len(horaco.macs_of(page("v200-macs"))[2]), 9)
         self.assertEqual(horaco.more_macs(text("v200-macs"), 1), {"pageidx": 2, "cmd": "goto"})
         self.assertIsNone(horaco.more_macs(text("v200-macs"), 5))
+
+    def test_a_hostile_page(self):
+        # Reported by @NurstarK from an AI scan of the source: a range filled the memory, a page of "/<" held the agent for hours.
+        for call in (lambda: horaco.members("1-99999999999"), lambda: horaco.members("65"),
+                     lambda: horaco.more._numbers("1-99999999999", {}), lambda: horaco.port_type(1, ["1", "Trunk", "", "1", "1-4095"])):
+            with self.assertRaisesRegex(ValueError, "over"):
+                call()
+        self.assertEqual(len(horaco.port_type(1, ["1", "Trunk", "", "1", "1-4094"])[2]), 4094)
+        for piece in ("/<", "/ ", "/<a>", "<input ", "<input id=next ", "/<a", "/1<b>"):
+            with self.subTest(piece):
+                body = piece * (horaco.PAGE_MAX // len(piece))
+                start = time.process_time()
+                horaco.more_macs(body, 1)
+                self.assertLess(time.process_time() - start, 5)
+
+    def test_a_hostile_table(self):
+        """A cell in many pieces, and tables that are all rows, cells or odd tags."""
+        for piece in ("a<b>", "a&b", "<tr>", "<td>", "<tr><td>", "a", "<", "<a", "</", "<!", "<!--", "&", "&#", "<a b='", "<input checked "):
+            with self.subTest(piece):
+                body = "<table><tr><td>" + piece * (horaco.PAGE_MAX // len(piece))
+                start = time.process_time()
+                horaco.Page(body)
+                self.assertLess(time.process_time() - start, 5)
+
+    def test_a_hostile_answer_to_a_form(self):
+        calls = {"alertmsg=": horaco.said, "id='tipinfo'": horaco.said, "id='tipinfo'>": horaco.said}
+        for piece in ("<input ", '<input name="x" ', "<select ", '<select name="x" ', '<select name="x">', '<select name="x"><option value="1"',
+                      '<option value="1" ', 'name="x" '):
+            calls[piece] = lambda body: horaco.more._field(body, "x")
+        for piece, call in calls.items():
+            with self.subTest(piece):
+                body = '<select name="x">' + piece * (horaco.PAGE_MAX // len(piece))
+                start = time.process_time()
+                with contextlib.suppress(ValueError):
+                    call(body)
+                self.assertLess(time.process_time() - start, 5)
 
     def test_config_v1(self):
         got = config("v1", 9, {"Trunk1": {4, 5}})
@@ -210,10 +248,10 @@ class Backend(unittest.TestCase):
             b._macs()
         self.assertIn("more than 2 pages", logs.output[0])
 
-    def test_nothing_is_ever_written(self):
+    def test_read_only_writes_nothing(self):
         for name in ("v1", "v200"):
             with self.subTest(name):
-                switch, b = self.make(name)
+                switch, b = self.make(name, HORACO_READ_ONLY="1")
                 b.tick()
                 switch.posts.clear()
                 with self.assertLogs("dragoman", "INFO") as logs:

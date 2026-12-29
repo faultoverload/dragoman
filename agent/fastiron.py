@@ -1,150 +1,66 @@
-"""Read-only backend for a Brocade or Ruckus ICX switch (FastIron) over its SSH command line (docs/fastiron.md).
+"""Backend for a Brocade or Ruckus ICX switch (FastIron) over its SSH command line (docs/fastiron.md).
 
-It shows the switch in the controller (ports, traffic, clients, spanning-tree state, LLDP neighbours) and compares its
-VLANs, port names and disabled ports with the controller's config. It never changes the switch: Cli.run() sends nothing
-but `show` commands, `enable` and `skip-page-display`.
+  read    ports, traffic, clients, spanning-tree state, LLDP neighbours, PoE, with nothing but `show` commands (Cli)
+  write   only with FASTIRON_APPLY=1 and on FastIron 08.0.95: VLANs, IGMP snooping, and of a port its name, on or off, PoE,
+          spanning tree, loop protection and isolation (Writer; fastiron_plan.py makes the commands, cliwrite.py sends them, reads them back and saves or takes them back)
 
-The parsers are pure functions of the command output, written from recorded output of FastIron 08.0.30 to 08.0.90.
+The parsers are pure functions of the command output, written from recorded output of FastIron 08.0.30 to 08.0.95.
 """
 
-import asyncio
 import logging
 import os
 import re
+import time
 
-import asyncssh
-
+import backend
+import clishell
+import fastiron_plan as plan
 import polled
 import portcfg
-from polled import PolledBackend
+from clishell import CliError, expand
+from cliwrite import CliWriteBackend
 
 log = logging.getLogger("dragoman.fastiron")
 
-SSH_TIMEOUT, TIMEOUT = 30, 60       # seconds; an ICX6450 takes several for the key exchange alone
-READ_EVERY = 30
-MAX_OUTPUT = 8 * 1024 * 1024        # characters of one command
-# FastIron 08.0.30, the last release for the ICX6xxx, offers only these. Behind the current ones, so a newer release
-# never uses them.
-LEGACY = {"kex_algs": "+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1",
-          "encryption_algs": "+aes256-cbc,aes192-cbc,aes128-cbc,3des-cbc",
-          "server_host_key_algs": "+ssh-rsa,ssh-dss"}
-ALLOWED = re.compile(r"show [a-z0-9\-/ ]+|enable|skip-page-display")
-PROMPT = re.compile(r"(?:^|\n)([^\n]{1,120}?)([>#])[ \t]*$")
-PAGER = re.compile(r"--More--[^\n\r]*")
-CONTROL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x07\x0b\x0c\x0e-\x1f]")
-REFUSED = re.compile(r"^\s*(Invalid input|Error\b|Not authorized|Incomplete command|Ambiguous input|Unrecognized)", re.I | re.M)
 PORT = r"\d+(?:/\d+){0,2}"
 STATES = {"FORWARDING": "forwarding", "FORWARD": "forwarding", "LEARNING": "learning", "LISTENING": "discarding", "BLOCKING": "discarding"}
 UNITS = {"mbit": 1, "gbit": 1000}
 STATE = ("show interfaces", "show interfaces brief", "show mac-address", "show lldp neighbors detail", "show version")
+NAME_MAX = 64
+INTERFACES = "show running-config interface"
+CYCLE = 5                   # seconds without PoE in a Power Cycle
+POE = "show inline power"            # only with FASTIRON_POE: UniFi shows no PoE without offering to change it
 
 
-class CliError(ValueError):
-    """The switch refused a command or answered something that is not its output."""
+class Cli(clishell.Cli):
+    allowed = re.compile(r"show [a-z0-9\-/ ]+|enable|skip-page-display")
+    prompt = re.compile(r"(?:^|\n)([^\n]{1,120}?)([>#])[ \t]*$")
+    pager = re.compile(clishell.LINE_START + r"--More--[^\n\r]*")
+    refused = re.compile(r"^\s*(Invalid input|Error\b|Not authorized|Incomplete command|Ambiguous input|Unrecognized)", re.I | re.M)
+    no_pager, enable_setting, docs = "skip-page-display", "FASTIRON_ENABLE_PW", "docs/fastiron.md"
 
 
-# --- the session ----------------------------------------------------------------------------------------------------
-
-def clean(text):
-    """Output as a terminal would show it: pager lines wiped, no control characters or padding at line ends."""
-    out = []
-    for line in CONTROL.sub("", PAGER.sub("\r", text)).replace("\r\n", "\n").split("\n"):
-        while "\b" in line:
-            line = re.sub(r"[^\b]\b|^\b", "", line)
-        out.append(line.rpartition("\r")[2].rstrip() if line.strip("\r ") else "")
-    return "\n".join(out)
-
-
-class Cli:
-    """One login on an asyncssh process (anything with stdin.write and an async stdout.read)."""
-
-    def __init__(self, proc, enable_password="", timeout=TIMEOUT):
-        self.proc, self.enable_password, self.timeout = proc, enable_password, timeout
-        self.buf, self.host = "", None
-
-    async def _until(self, found):
-        """Read until found(clean text) is true; its value and the text."""
-        paged = 0
-        while True:
-            text = clean(self.buf)
-            if (hit := found(text)):
-                self.buf = ""
-                return hit, text
-            pages = len(PAGER.findall(self.buf))
-            if pages > paged:            # skip-page-display was not taken
-                paged = pages
-                self.proc.stdin.write(" ")
-            try:
-                chunk = await asyncio.wait_for(self.proc.stdout.read(65536), self.timeout)
-            except asyncio.TimeoutError:
-                raise ConnectionError("the switch stopped answering") from None
-            if not chunk:
-                raise ConnectionError("the switch closed the session")
-            self.buf += chunk
-            if len(self.buf) > MAX_OUTPUT:
-                raise CliError("endless output")
+class Writer(Cli):
+    """The session that changes the switch. Its prompt also names the mode: "SSH@host(config-vlan-10)#"."""
+    allowed = re.compile(r"skip-page-display|configure terminal|end|exit|enable|disable|(?:no )?vlan \d+|vlan \d+ by port"
+                         r"|interface ethernet [\d/]+|(?:no )?(?:un)?tagged ethernet [\d/]+|no port-name"
+                         r"|port-name (?:[^\x00-\x20\"\\?!|]{1,%d}|\"[^\x00-\x1f\"\\?!|]{1,%d}\")|write memory"
+                         r"|(?:no )?(?:spanning-tree(?: 802-1w admin-edge-port)?|stp-bpdu-guard|loop-detection|protected-port|inline power)"
+                         r"|spanning-tree 802-1w|spanning-tree (?:802-1w )?priority \d+|(?:no )?multicast (?:active|passive)"
+                         r"|inline power(?: (?:priority|power-limit|power-by-class) \d+)+|clear statistics(?: ethernet [\d/]+)?"
+                         % (NAME_MAX, NAME_MAX))
+    enters = re.compile(r"configure terminal|interface .*|vlan \d+(?: by port)?")
 
     def _prompt(self, text):
-        m = PROMPT.search(text)
-        return m if m and (self.host is None or m[1].strip() == self.host) else None
+        m = self.prompt.search(text)
+        return m if m and (self.host is None or m[1].strip() == self.host or m[1].startswith(self.host + "(config")) else None
 
-    async def start(self):
-        m, _ = await self._until(self._prompt)
-        self.host = m[1].strip()
-        if m[2] == ">":                  # user level: the running config needs the privileged one
-            await self._enable()
-        try:
-            await self.run("skip-page-display")
-        except CliError:
-            log.debug("fastiron: skip-page-display refused; paging through the output")
 
-    async def _enable(self):
-        self._send("enable")
-        while True:
-            hit, text = await self._until(lambda t: self._prompt(t) or re.search(r"(user ?name|password):[ \t]*$", t, re.I))
-            if hit.re is PROMPT:
-                if hit[2] == "#":
-                    return
-                raise CliError("enable refused (FASTIRON_ENABLE_PW)")
-            if hit[1].lower() != "password" or not self.enable_password:
-                raise CliError("the login is not privileged, and `enable` asks for a "
-                               f"{hit[1].lower()} (FASTIRON_ENABLE_PW, docs/fastiron.md)")
-            self.proc.stdin.write(self.enable_password + "\n")
-
-    def _send(self, command):
-        if not ALLOWED.fullmatch(command):
-            raise CliError(f"not sent, as this backend only reads: {command[:60]!r}")
-        self.proc.stdin.write(command + "\n")
-
-    async def run(self, command):
-        """The command's output, without its echo and the prompt after it. Raises CliError when it is refused."""
-        self._send(command)
-
-        def done(text):
-            at = text.find(command)
-            return self._prompt(text[at + len(command):]) if at >= 0 else None
-        m, text = await self._until(done)
-        out = text[text.find(command) + len(command):]
-        out = out[:PROMPT.search(out).start()].strip("\n")
-        if REFUSED.search(out[:400]):
-            raise CliError(f"{command}: {out.strip().splitlines()[0][:100]}")
-        return out
+def clean(text):
+    return clishell.clean(text, Cli.pager)
 
 
 # --- meaning --------------------------------------------------------------------------------------------------------
-
-def expand(spec):
-    """Ports of a list like "1/1/1-48,1/2/1-4" or "1-24", UniFi port 1 first. Raises ValueError."""
-    out = []
-    for part in spec.split(","):
-        m = re.fullmatch(r"((?:\d{1,2}/){0,2})(\d{1,3})(?:-(\d{1,3}))?", part.strip())
-        if not m or not int(m[2]) <= int(m[3] or m[2]):
-            raise ValueError(f"{part.strip()!r} is not a port or a rising range such as 1/1/1-48")
-        out += [f"{m[1]}{n}" for n in range(int(m[2]), int(m[3] or m[2]) + 1)]
-    if len(set(out)) != len(out):
-        raise ValueError("a port is named twice")
-    return out
-
 
 def mac(dotted):
     h = dotted.replace(".", "").lower()
@@ -161,8 +77,8 @@ def interfaces(text):
     out = {}
     # Every heading ends the block before it, a LAG's or the management port's too. A stacked unit's 10G ports are written
     # "  10GigabitEthernet 1/2/2 is up".
-    blocks = re.split(r"^ {0,2}(\S[^\n]*?) is (\w+)[^\n]*, line protocol is (\w+)[^\n]*$", text, flags=re.M)
-    for heading, admin, line, body in zip(*[iter(blocks[1:])] * 4):
+    blocks = re.split(r"^ {0,2}(\S[^\n]*?) is ([\w-]+)([^\n]*), line protocol is (\w+)[^\n]*$", text, flags=re.M)
+    for heading, admin, why, line, body in zip(*[iter(blocks[1:])] * 5):
         m = re.fullmatch(rf"(\S*Ethernet) ?({PORT})", heading)
         if not m:
             continue
@@ -184,6 +100,7 @@ def interfaces(text):
             "full": not re.search(r"actual hdx", body), "fast": bool(re.match(r"[1-9]\d+G", kind)),
             "name": name[1].strip() if name else "", "state": state[1].upper() if state else "",
             "guard": "BPDU guard is Enabled" in body, "stp": "STP configured to OFF" not in body,
+            "error": why.strip(" ()") or "unknown" if admin == "ERR-DISABLED" else "",
             "stacking": "Stacking Port" in body, "counters": {k: v for k, v in c.items() if v is not None}}
     if not out:
         raise CliError("show interfaces: no ports in the answer")
@@ -225,7 +142,7 @@ def neighbours(text, ports):
     """The inform's lldp_table from `show lldp neighbors detail`: the neighbours that name themselves by a MAC."""
     out, port = [], None
     for part in re.split(r"^Local port: *", text, flags=re.M)[1:]:
-        port = part.split(None, 1)[0]
+        port = next(iter(part.split(None, 1)), "")
         if port not in ports:
             continue
         for n in re.split(r"^  Neighbor: ", part, flags=re.M)[1:]:
@@ -239,6 +156,18 @@ def neighbours(text, ports):
                         "local_port_name": f"Port {idx}", "port_descr": "",
                         "port_id": mac(pid) if re.fullmatch(r"(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}", pid) else pid})
     return out
+
+
+def inline_power(text):
+    """({port: its row}, the budget in watts) from `show inline power`; ({}, 0) when it holds no ports."""
+    out = {}
+    for line in text.splitlines():
+        m = re.match(rf"\s*({PORT})\s+(On|Off)\s+(\S+)\s+(\d+)\s+\d+\s+(.*)", line)
+        if m:
+            kind = re.search(r"\bClass \d", m[5])
+            out[m[1]] = {"enabled": m[2] == "On", "on": m[3] == "On", "watts": int(m[4]) / 1000, "class": kind[0] if kind else ""}
+    # Of a stack, the capacity of every unit that is listed.
+    return out, sum(int(n) for n in re.findall(r"Power Capacity:\s+Total is (\d+) mWatts", text)) // 1000 if out else 0
 
 
 def uptime(text):
@@ -279,6 +208,59 @@ def vlans(text):
     return ports, lags
 
 
+def default_vlan(text):
+    """The VLAN whose untagged ports `show running-config vlan` does not list, or None."""
+    m = re.search(r"^vlan (\d+) name DEFAULT-VLAN\b", text, re.M)
+    return int(m[1]) if m else None
+
+
+def addressed(text):
+    """The VLANs in which the switch has an address of its own: a routed interface, or the management VLAN."""
+    return {int(b.split(None, 1)[0]) for b in re.split(r"^vlan ", text, flags=re.M)[1:]
+            if re.search(r"^\s+(router-interface|management-vlan)\b", b, re.M)}
+
+
+def version(text):
+    m = re.search(r"SW: Version (\d+\.\d+\.\d+\w*)", text)
+    return m[1] if m else ""
+
+
+def details(text):
+    """{port: its lines} from `show running-config interface`."""
+    out, lines = {}, None
+    for line in text.splitlines():
+        if m := re.match(rf"interface ethernet ({PORT})\s*$", line):
+            lines = out[m[1]] = []
+        elif not line.startswith(" "):
+            lines = None
+        elif lines is not None:
+            lines.append(re.sub(r"\s+", " ", line.strip()))
+    return out
+
+
+def states(text, found, default, mine):
+    """{port or VLAN: its plan state}, from `show running-config vlan`, interfaces() and details()."""
+    tagged, plain, out = vlans(text)[0], {}, {}
+    vid = None
+    for line in text.splitlines():
+        if m := re.match(r"vlan (\d+)\b", line):
+            vid = f"vlan {m[1]}"
+            out[vid] = plan.Vlan()
+        elif vid and (m := re.match(r"\s+(no )?untagged (.*)", line)):      # "no": taken out of the default VLAN by hand
+            plain.update(dict.fromkeys(_members(m[2])[0], None if m[1] else int(vid[5:])))
+        elif vid and (m := re.match(r"\s+(spanning-tree(?: 802-1w)?)(?: priority (\d+))?\s*$", line)):
+            out[vid] = out[vid]._replace(stp=m[1], priority=int(m[2]) if m[2] else out[vid].priority)
+        elif vid and (m := re.match(r"\s+multicast (active|passive)\s*$", line)):
+            out[vid] = out[vid]._replace(multicast=m[1])
+    for p, i in found.items():
+        lines = mine.get(p, [])
+        flags = {field: command in lines for field, command in plan.FLAGS if field != "stp"}
+        poe = next((x for x in lines if re.fullmatch(r"(no )?inline power\b.*", x)), "")
+        out[p] = plan.State(plain.get(p, default), frozenset(v for v, members in tagged.items() if p in members), i["enabled"],
+                            i["name"], stp="no spanning-tree" not in lines, poe=poe, **flags)
+    return out
+
+
 def config(ports, found, short, tagged, tagged_lags):
     """The switch's settings as a portcfg.Config."""
     out = {}
@@ -306,57 +288,45 @@ def rows(ports, found, table):
         role = None if state is None else "alternate" if state == "discarding" else "designated"
         out.append(polled.row(idx, i["name"] or name, i["up"], i["speed"], i["fast"], i["full"], i["enabled"],
                               table.get(name, []), i["counters"], **polled.stp_fields(role, state, 0, False, i["up"])))
+        # UniFi's own reasons: 1 loop protection, 2 BPDU guard (docs/protocol.md); its Re-enable is port_recovery().
+        if reason := 2 if "bpdu" in i["error"].lower() else 1 if "loop" in i["error"].lower() else None:
+            out[-1].update(error_disabled=True, error_disabled_reason=reason)
     return out
 
 
-class FastIronBackend(PolledBackend):
+class FastIronBackend(CliWriteBackend):
     label, docs = "fastiron", "docs/fastiron.md"
-    read_only, read_every = True, READ_EVERY
-    features = frozenset({"device-ssh"})
+    cli = Cli
+    prefix, writer, plan, save_command = "FASTIRON", Writer, plan, "write memory"
+    features = CliWriteBackend.features | {"stp", "stp-bpdu-guard", "stp-auto-edge", "loop-protection", "isolation", "igmp-snooping"}
+    optional = frozenset({"igmp-snooping"})
 
     def __init__(self, state_dir, mac=None):
         spec = os.environ.get("FASTIRON_PORTS", "auto")
         super().__init__(state_dir, mac, os.environ["FASTIRON_HOST"], [] if spec == "auto" else expand(spec),
-                         int(os.environ.get("FASTIRON_UPLINK", "0") or 0), False,
-                         os.environ.get("FASTIRON_REPIN", "0") == "1", "FASTIRON_REPIN")
-        self.port = int(os.environ.get("FASTIRON_PORT", "22"))
-        self.user, self.password = os.environ["FASTIRON_USER"], os.environ["FASTIRON_PW"]
-        self.enable_password = os.environ.get("FASTIRON_ENABLE_PW", "")
-        self._missing = set()
+                         os.environ.get("FASTIRON_UPLINK"), os.environ.get("FASTIRON_REPIN"), "FASTIRON_REPIN",
+                         (int(os.environ.get("FASTIRON_PORT", "22")), os.environ["FASTIRON_USER"],
+                          os.environ["FASTIRON_PW"], os.environ.get("FASTIRON_ENABLE_PW", "")),
+                         read_only=os.environ.get("FASTIRON_READ_ONLY", "0"), apply=os.environ.get("FASTIRON_APPLY", "0"),
+                         protect=os.environ.get("FASTIRON_PROTECT", ""), save=os.environ.get("FASTIRON_SAVE", "1"))
+        self._default, self._addressed, self._version = None, set(), ""      # as read_config() found them
+        self.poe, self._poe, self._budget = os.environ.get("FASTIRON_POE", "0") == "1", {}, 0
+        if not self.read_only:
+            self.hold_if_new({"device-ssh"})        # up to 0.17.1 it only read
 
-    async def _ask(self, commands, needed):
-        out = {}
-        async with self.pins.ssh(self.host, self.port, username=self.user, password=self.password, client_keys=[],
-                                 agent_path=None, connect_timeout=SSH_TIMEOUT, login_timeout=SSH_TIMEOUT, **LEGACY) as conn:
-            async with conn.create_process(term_type="vt100", term_size=(200, 0), errors="replace") as proc:
-                cli = Cli(proc, self.enable_password)
-                await cli.start()
-                for c in commands:
-                    try:
-                        out[c] = await cli.run(c)
-                    except CliError as exc:
-                        if c in needed:
-                            raise
-                        out[c] = ""
-                        if c not in self._missing:   # LLDP not running, say
-                            self._missing.add(c)
-                            log.info("fastiron: %s: %s; left out", self.host, exc)
-        return out
-
-    def _get(self, commands, needed):
-        try:
-            return asyncio.run(self._ask(commands, needed))
-        except asyncssh.Error as exc:
-            raise ConnectionError(str(exc) or type(exc).__name__) from None
+    @property
+    def offers(self):
+        return self.features | ({"poe"} if self.poe else set())
 
     def _map(self, found):
         """The port map of "auto", made once and logged so it can be checked: every port but the stacking ones."""
         if not self.ports:
             self.ports = [p for p, i in found.items() if not i["stacking"]]
             log.info("fastiron: UniFi ports 1 to %d are %s", len(self.ports), ", ".join(self.ports))
+        self._check_map()
 
     def read_state(self):
-        a = self._get(STATE, STATE[:2])
+        a = self._get(STATE + (POE,) * self.poe, STATE[:2])
         found, short = interfaces(a[STATE[0]]), brief(a[STATE[1]])
         self._map(found)
         trunks = {}
@@ -364,20 +334,143 @@ class FastIronBackend(PolledBackend):
             trunk = short.get(p, (None, None))[1]
             if trunk and (trunk not in trunks or not found[trunks[trunk]]["up"] and p in found and found[p]["up"]):
                 trunks[trunk] = p
+        self._power(a.get(POE, ""))
         up = uptime(a["show version"])
         return rows(self.ports, found, macs(a["show mac-address"], trunks)), {} if up is None else {"uptime": up}, \
             neighbours(a["show lldp neighbors detail"], self.ports), {}
 
+    # --- PoE (FASTIRON_POE) ----------------------------------------------------------------------------------------
+    def _power(self, text):
+        found, self._budget = inline_power(text)
+        self._poe = {i: found[p] for i, p in enumerate(self.ports, start=1) if p in found}
+        if self.poe and not self._poe and POE not in self._missing:   # not refused either
+            self._missing.add(POE)
+            log.info("fastiron: %s: %s names none of the ports; no PoE shown", self.host, POE)
+
+    def poe_ports(self):
+        return dict.fromkeys(self._poe, backend.POE_8023AF | backend.POE_8023AT)
+
+    def poe_budget(self):
+        return self._budget if self._poe else 0
+
+    def poe_status(self):
+        """Without voltage and current, which the switch does not say here."""
+        return {i: {"poe_mode": "auto" if p["enabled"] else "off", "poe_enable": p["on"], "poe_good": p["on"],
+                    "poe_class": p["class"] or "Unknown", "poe_power": f"{p['watts']:.2f}"} for i, p in self._poe.items()}
+
+    # --- commands ---------------------------------------------------------------------------------------------------
+    def _may(self, what, port):
+        """The name of the port a command may act on, or None with a line in the log."""
+        why = "a dry run" if not self.apply_enabled else "no such port" if not 1 <= port <= len(self.ports) else \
+            "the uplink" if port == self.uplink else "in FASTIRON_PROTECT" if port in self.protect else \
+            "the first config is held" if self.first.held else f"not tried on FastIron {self._version or 'of an unknown version'}" if not plan.supported(self._version) else \
+            "an earlier change is not finished" if "goal" in self._note else ""
+        if why:
+            log.info("%s port %d: not done (%s)", what, port, why)
+            return None
+        return self.ports[port - 1]
+
+    def _on_port(self, name, *commands):
+        self._send(["configure terminal", f"interface ethernet {name}", *commands, "end"])
+
+    def power_cycle(self, port):
+        name = self._may("power-cycle", port)
+        if name is None or port not in self._poe or name not in self._now or self._now[name].poe == plan.POE_OFF:
+            log.info("power-cycle port %d: not done%s", port, "" if name is None else ": no PoE there, or it is off")
+            return
+        # Written down first: a port must not stay without power because the agent or the connection stopped here.
+        self._write_note(power={name: self._now[name].poe or plan.POE_ON})
+        self._on_port(name, plan.POE_OFF)
+        time.sleep(CYCLE)
+        self._power_back()
+        log.info("power-cycle port %d: power off for %d s", port, CYCLE)
+
+    def _power_back(self):
+        for name, line in self._note["power"].items():
+            self._on_port(name, line)
+        self._write_note(power=None)
+
+    def unsettled(self):
+        if "power" in self._note:
+            self._power_back()
+            log.info("translator: %s: PoE is back on after a power cycle that was cut off", self.host)
+        return super().unsettled()
+
+    def port_recovery(self, port):
+        """The controller's Re-enable: the switch wants a port it closed disabled before it is enabled."""
+        if name := self._may("port-recovery", port):
+            self._on_port(name, "disable", "enable")
+            log.info("port-recovery port %d: enabled again", port)
+
+    def clear_counters(self, port):
+        if not self.apply_enabled:
+            log.info("clear-counters: not done (a dry run)")
+        elif port is None or 1 <= port <= len(self.ports):
+            self._send(["clear statistics" + (f" ethernet {self.ports[port - 1]}" if port else "")])
+            log.info("clear-counters: %s", f"port {port}" if port else "every port")
+
     def read_config(self):
         wanted = ("show interfaces", "show interfaces brief", "show running-config vlan")
-        a = self._get(wanted, wanted)
-        found = interfaces(a[wanted[0]])
+        if not self.read_only:
+            wanted += (INTERFACES,)
+        a = self._get(wanted + ("show version",), wanted)
+        found, vlan = interfaces(a[wanted[0]]), a[wanted[2]]
         self._map(found)
-        return config(self.ports, found, brief(a[wanted[1]]), *vlans(a[wanted[2]]))
-
-    def push(self, want, live):
-        raise NotImplementedError("read-only")   # never called: apply_enabled is False
+        live = config(self.ports, found, brief(a[wanted[1]]), *vlans(vlan))
+        if self.read_only:
+            return live
+        self._default, self._addressed, self._version = default_vlan(vlan), addressed(vlan), version(a["show version"])
+        self._now = states(vlan, found, self._default, details(a[INTERFACES]))
+        self._up = {i for i, p in enumerate(self.ports, start=1) if p in found and found[p]["up"]}
+        ports = {}
+        for i, p in live.ports.items():
+            if s := self._now.get(self.ports[i - 1]):
+                p = p._replace(native=s.native, tagged=s.tagged - {s.native}, edge="enabled" if s.edge else "auto", guard=s.guard,
+                               stp=s.stp, loop=s.loop, isolated=s.isolated, poe=s.poe != plan.POE_OFF if i in self._poe else None)
+            ports[i] = p
+        trees = {k: s for k, s in self._now.items() if isinstance(s, plan.Vlan) and s.stp}
+        first = trees.get(f"vlan {self._default}") or next(iter(trees.values()), None)
+        return live._replace(ports=ports, priority=first.priority if first else None, snoop=frozenset(
+            (int(k[5:]), s.multicast == "active") for k, s in self._now.items() if isinstance(s, plan.Vlan) and s.multicast))
 
     def fit(self, want, notes):
-        """How a port is set up as an edge, and the bridge priority, are not read, so not compared."""
-        return want._replace(ports={i: p._replace(edge="auto") for i, p in want.ports.items()}, priority=None)
+        """What an ICX cannot do, or the agent does not read, replaced by what the switch has."""
+        asked = dict(line.partition("=")[::2] for line in (self._cfg or "").split("\n"))
+        modes = backend.poe_modes(asked, [i for i in self._poe if f"switch.port.{i}.poe" in asked])
+        if self.read_only:
+            notes += [f"port {i}: PoE {mode} is not set, as this backend only reads" for i, mode in modes.items()
+                      if (mode == "off") == self._poe[i]["enabled"]]
+            return want._replace(ports={i: p._replace(edge="auto") for i, p in want.ports.items()}, priority=None)
+        fitted, bare = {}, []
+        for i, p in want.ports.items():
+            if s := self._now.get(self.ports[i - 1]):
+                name = re.sub(r"[!|]", "", p.name or "")[:NAME_MAX].strip()
+                p = p._replace(name=name if name and (i, name) not in self._cut_names else portcfg.clean_name(s.name),
+                               edge="enabled" if p.edge == "enabled" else "auto",
+                               poe=None if i not in self._poe else modes[i] != "off" if i in modes else s.poe != plan.POE_OFF)
+                if self._default in p.tagged:
+                    bare.append(i)
+                    p = p._replace(tagged=p.tagged - {self._default})
+            fitted[i] = p
+        if bare:
+            notes.append(f"ports {bare}: VLAN {self._default} is not tagged there, as an ICX cannot tag its default VLAN")
+        if not want.stp:
+            notes.append("spanning tree off is not translated: the switch keeps it as it is in each VLAN")
+        return want._replace(ports=fitted, stp=True, priority=want.priority if any(
+            isinstance(s, plan.Vlan) and s.stp for s in self._now.values()) else None)
+
+    def cannot(self, want, live):
+        return plan.refusals(self.ports, want, live, self._now, self.uplink, self._up, self._default, self._addressed,
+                             self._version)
+
+    def not_saved(self, said):
+        return not re.search(r"\bdone\b", said, re.I)
+
+    def _steps(self, now, to, make=(), drop=()):
+        return plan.steps(now, to, make, drop, self._default)
+
+    def _plan(self, want, live):
+        return plan.goal(self.ports, want, live, self._now, self._default), want.vlans - live.vlans
+
+    def _back(self, before, now):
+        return before

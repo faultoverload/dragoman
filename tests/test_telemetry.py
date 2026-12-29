@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 
 from tests.util import fixture
@@ -127,6 +128,19 @@ class BackendTest(unittest.TestCase):
         self.assertFalse(cage["sfp_found"] or empty["sfp_found"])
         self.assertNotIn("sfp_found", gi)
 
+    def test_a_gigabit_cage_is_no_copper_port(self):
+        d = load("telemetry_interfaces.json")
+        found = d["Cisco-IOS-XE-interfaces-oper:interface"]
+        found.append({**next(i for i in found if i["name"] == "GigabitEthernet1/0/11"), "name": "GigabitEthernet1/1/2"})
+        rc = rc_for()
+        rc.replies[tel.IF_PATH] = d
+        b = self.backend(rc)
+        b.ports = ["GigabitEthernet1/0/11", "GigabitEthernet1/1/1", "GigabitEthernet1/1/2"]
+        copper, empty, cage = b.table()
+        self.assertEqual((copper["media"], copper["speed_caps"]), ("GE", cisco.GE_CAPS))
+        self.assertEqual((empty["media"], empty["sfp_found"], empty["up"]), ("SFP", False, False))
+        self.assertEqual((cage["media"], cage["speed_caps"], cage["speed"]), ("SFP", cisco.SFP_1G_CAPS, 1000))
+
     def test_a_switch_out_of_reach_too_long_goes_offline(self):
         # The reviewed failure: the agent kept reporting the last port table for ever, so the controller showed a
         # dead switch as connected and Docker called the container healthy.
@@ -147,6 +161,23 @@ class BackendTest(unittest.TestCase):
         b.table()
         self.assertFalse(b.offline())
         self.assertIsNone(b.problem())
+
+    def test_a_switch_without_restconf_is_told_from_one_that_stopped_answering(self):
+        """Classic IOS answers 404 from the start (issue #146): the log names the snmp backend, once, and no TLS pin."""
+        gone = mock.Mock(get=mock.Mock(side_effect=urllib.error.HTTPError("https://x", 404, "Not Found", None, None)))
+        for answered in (False, True):
+            b = self.backend(rc_for())
+            if answered:
+                b.table()
+            b.rc = b.tel.rc = gone
+            with self.subTest(answered=answered), self.assertLogs("dragoman", "INFO") as logs:
+                b.table()
+                b.table()
+                b._stale_since -= cisco.STALE_MAX
+                b.table()
+            text = "\n".join(logs.output)
+            self.assertEqual(text.count("DEVICE_BACKEND=snmp"), 0 if answered else 1)
+            self.assertEqual("CISCO_REPIN" in text, answered)
 
     def test_an_unplugged_uplink_cuts_the_switch_off(self):
         # Seen live: the 24T's uplink was unplugged, but the agent still reached it out of band and kept informing,

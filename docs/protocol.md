@@ -43,6 +43,12 @@ What the controller uses from them, as far as tested:
 - Clients are placed on the deepest switch whose port MAC table holds their MAC.
 - Topology links come from `lldp_table`: an entry whose `chassis_id` is a known device's MAC places this device
   under that one, on `port_id`.
+- An LLDP neighbour is also recognised by a device's `service_mac` (a UniFi switch sends its LLDP frames from that address, its
+  MAC plus one). In the lab (10.6.109 and 11.1.65) a switch whose neighbour knew it by a MAC other than `mac` was drawn twice, as
+  itself and as an unknown switch, without the neighbour's port. With that MAC as `service_mac` it was drawn once, on the right port.
+  `ethernet_table` and a second `if_table` entry did not do that. A UniFi switch behind it is then drawn under it too; the ports can take a minute to appear.
+- An access point goes under the switch whose port MAC table holds its MAC. One that was in no table was drawn on its own, also when
+  its LLDP named the switch's `mac` or `service_mac` (11.1.65).
 - Missing three informs (about 45 s) shows the device as disconnected; it is Connected again on the next inform.
 
 ### MAC table times
@@ -66,7 +72,38 @@ Some real switch firmware sends `rx_bytes-r`, `tx_bytes-r` and `bytes-r` (bytes 
 (the USW-XG-16 and ECS Aggregation captures from 10.6.106; not the 10.6.109 or 11.0.99 ones). The agent sends them,
 worked out from the counters between two informs (`agent/rates.py`; 0.0 on the first and after a counter reset).
 The lab controller ignores them: it showed its own figures when the device sent a fixed 12345, and it works them
-out for a device that sends none. No captured switch sends `rx_rate` / `tx_rate`, so the agent does not.
+out for a device that sends none. Its figures are the change in `rx_bytes` and `tx_bytes` between two informs, so an
+inform that repeats a reading shows 0 on every port and the next one too much: with a steady 100 kB/s, informs every
+15 to 19 s and a reading every 30 s it showed 0 and about 200 kB/s in turn. Leaving the counters out of the repeat, or
+sending the old reading's `time` with it, did not help; a reading for every inform did. No captured switch sends
+`rx_rate` / `tx_rate`, so the agent does not.
+
+## Hardware identity
+
+Both agents report the same (`agent/identity.py`; the on-switch agent's copy is written by `tools/identity-json.py`).
+`bootrom_version`, `board_rev`, `manufacturer_id`, `required_version`, `architecture` and `kernel_version` follow
+`DEVICE_MODEL` (`agent/identity.py`, 67 model codes). What each comes from:
+
+- **Bootloader, kernel, CPU:** Ubiquiti's switch firmware (7.6.11, one family 7.3.109), December 2026. One image serves a family of models,
+  and the U-Boot in it names itself (`U-Boot usw-USHR3_v1.0.14.66-g3d8dea0d`). A real USW-XG-16 reports exactly the
+  string in its image. A real USW-Pro-24 on 4.0.64 reported an older build of the same name
+  (`usw-USHR3_v1.0.11.60-ga2f339b1`), so the build a unit reports depends on the firmware it has run. No 8.x image was
+  public to read.
+- **Board revision, manufacturer, required version:** one real unit each, from informs and `stat/device` answers
+  (public captures, and a USW-Pro-24-PoE of our own), for 12 models. They differ between units of one model: USW Flex
+  Minis report board 12 and 13 and makers 2, 61 and 86. For the other models the board revision and manufacturer are
+  **guesses**: those of the closest relative that was read (`_GUESSED` in `agent/identity.py`), e.g. a USW-Lite-8-PoE
+  reports a USW-Aggregation's 14 and 86. The required version is not guessed but left out. A reading from a real switch
+  is welcome: `mca-dump | grep -E "board_rev|manufacturer_id"`.
+- **A model not in the list** reports the bootloader `unknown`, as a real ECS Aggregation does, and none of the others. A
+  USW-Pro-XG-24-PoE reports `unknown` too (its firmware does not show the name), with a guessed board and manufacturer.
+
+What every captured switch sends whatever its model is sent too: `anon_id` and `hash_id` (made from the MAC), `boot.id`,
+`guest_token`, `service_mac` (the MAC plus one), `uptime_str`, `timestamp` (local time), `gateway_ip`, `gateway_mac` and `ipv6`
+(read from the kernel; the container leaves them out with `DEVICE_IP`), and a few constants. `connect_request_port`
+names a port, but nothing listens on it. Not sent, because no captured switch does: `x_authkey`, `_default_key`,
+`ethernet_table`, `required_versions` and a top-level `mac_table`. Readings and capability claims stay the switch's own: a
+counter, a temperature or a limit that is not known is left out.
 
 ## Adoption
 
@@ -149,12 +186,15 @@ simulated switch, adopted over inform):
   answer sealed with the public default key (anyone on the path between the agent and the controller can make one)
   is ignored as unreadable, whatever it asks (`setdefault`, a config, a reboot). So is one whose flags do not say
   encrypted with AES-GCM: the flags are the sender's word, and an answer that calls itself unencrypted needs no key
-  at all. An answer to the default key that arrives after an adoption over SSH is ignored too.
+  at all. An answer to the default key is ignored too once the device is adopted over SSH, also when the agent was
+  already working on it.
 - **No answer twice.** Every answer but a noop carries the controller's clock, `server_time_in_utc` in milliseconds
   (all 240 the lab agents logged on 10.6.109 and 11.2.51). On an adopted key the agent takes only one newer than the
-  last, so a recorded config or `setdefault` cannot be played back. The mark is kept in `state.json`, never more than
-  five minutes ahead of the agent's own clock, and starts again with each adoption. A controller whose clock is set
-  back is ignored (logged) until it passes the mark.
+  last, so a recorded config or `setdefault` cannot be played back. The mark is kept in `state.json` and starts again
+  with each adoption. A controller whose clock is set back is ignored (logged) until it passes the mark. One that was
+  more than five minutes ahead is heard again at once when its clock is right by the agent's own, but only if the host
+  sets that from a time server (`timedatectl` says "System clock synchronized: yes"): otherwise the agent cannot
+  tell it from a recording.
 - **An answer has 30 seconds**, however slowly it arrives, and one that is not HTTP is logged like a failed inform.
 - **Forget.** Forgetting an adopted device in the controller, four trials: in three the next inform got `setdefault`
   once, and a device told to ignore it got HTTP 400 with an empty body on every later inform; in the first (the
@@ -431,6 +471,8 @@ implements `tick()`, `table()` and `apply(system_cfg)`, and overrides what its h
 | `tick()` | housekeeping between informs (drift checks, retries) |
 | `table()` | the port table: link, speed, counters, MAC table, STP state per port (PoE fields are added by the agent) |
 | `system()`, `lldp()`, `environment()` | uptime, CPU and memory; LLDP neighbours; temperature, fan and other top-level fields |
+| `inform(body)` | the finished inform, for a device that is no switch (`accesspoint.AccessPoint`) to put its own tables in |
+| `keep(system_cfg)` | what to save of the config, to apply at the next start; all of it unless overridden |
 | `apply(system_cfg)` | configure the switch; True, False (refused lines) or None (broke off); the cfgversion is reported only after True. A PoE backend applies the `poe` lines with `apply_poe()` |
 | `adopted()`, `adopt_guard(login, url)`, `reboot(reply)`, `shell` | a new adoption; refusing one; the controller's Restart (None: nothing to restart, the agent restarts its uptime); the SSH console |
 | `features`, `limits`, `capabilities()` | the claims: the inform's capability fields are computed from these alone |
@@ -440,11 +482,132 @@ implements `tick()`, `table()` and `apply(system_cfg)`, and overrides what its h
 | `poe_ports()`, `poe_budget()`, `poe_status()`, `set_poe_mode(port, mode)` | which ports have PoE and their `poe_caps`, the budget in watts, per-port readings (mode, power on, class, W, V, mA), and setting a mode (`auto`, `off`, `pasv24`, `passthrough`) |
 
 A port not in `poe_ports()` reports `port_poe: false` and `poe_caps: 0`, so the controller offers no PoE controls
-and no power cycle for it; `total_max_power` is `poe_budget()` (0 without PoE). Only the RouterOS backend has PoE on a switch, with `ROUTEROS_POE` set (`docs/routeros.md`).
-The simulated one has PoE on its copper ports (`DEVICE_POE_PORTS`, `DEVICE_POE_CAPS`, `DEVICE_POE_BUDGET`): made-up
+and no power cycle for it; `total_max_power` is `poe_budget()` (0 without PoE). Which backends have PoE on a switch is
+in the README's feature table. The simulated one has PoE on its copper ports (`DEVICE_POE_PORTS`, `DEVICE_POE_CAPS`, `DEVICE_POE_BUDGET`): made-up
 powered devices on half its connected ports, a steady draw each, power given to the lowest port numbers first
 while the budget lasts, and a port whose device has no power (PoE off, a power cycle, over budget) reports its
 link down.
+
+## Stacking (an experiment with the simulated switch)
+
+`DEVICE_STACK_UNITS=2` to `4` makes the simulated switch report a stack of that many units. No other backend does, and
+with the default, 1, the inform is that of an ordinary switch. The format comes from a static reading of UniFi switch
+firmware 7.4.119, which shows what a switch can send or accept, not what a controller does with it. "Observed" below
+means that reading found it; "assumed" means the agent chose it; "controller test" means the stack test showed it
+(`docs/testing.md`, "Stack test").
+
+Seen in that test, on UniFi Network 10.6.109, with a simulated switch of two units and no hardware: the controller
+adopted it, made one switch stack of it with both units as members, sent `stack.2.switch.port.P.*` for a changed port
+of unit 2, and took `unit_id` in a port override. It did so only when unit 1's `stack_table` MAC was the device's own
+`mac`. With another MAC it adopted the device but made no stack, and the setting for unit 2 port 3 arrived as plain
+`switch.port.3.*`, without a prefix, and so landed on unit 1: do not rely on per-unit settings until the controller
+shows a stack.
+
+One inform covers the whole stack:
+
+| Field | What the agent sends | Basis |
+|---|---|---|
+| `switch_caps.feature_caps` bit 134217728 | set | bit observed |
+| `switch_caps.stack_caps` | 139042888 | value observed and copied; what its bits mean is **not understood** |
+| `switch_caps.max_stack_unit` | 4 | value observed |
+| where in the inform those two sit | `switch_caps` | assumed |
+| `switch_caps.max_aggregate_sessions` | half a unit's ports times the units, at most 32 | observed |
+| `stack_unit` | 1, the `unit_id` of the unit that informs | name observed; meaning and value assumed |
+| `stack_table` | one row per unit | observed |
+| `stack_table[].unit_id` | 1 upwards | name observed; numbering assumed |
+| `stack_table[].role` | `controller` (unit 1), `backup` (unit 2), `member` | values observed; which unit gets which assumed |
+| `stack_table[].mac` | unit 1: the device's `mac`; units 2 up: made up, locally administered | name observed; unit 1's value controller test (it must equal `mac`), the others assumed |
+| `stack_table[].serial`, `.version`, `.total_max_power`, `.poe_power_used` | the unit's own (unit 1's `serial` is the device's); `poe_power_used` left out when 0 | observed as per-unit values |
+| `stack_neighbor_table` | empty | name observed; its rows are not known, so none are sent |
+| top-level `total_max_power`, `poe_power_used` | the sum over the units | assumed |
+| `port_table[].unit_id` | on every row | observed |
+| `port_table[].port_idx` | from 1 on each unit | assumed (inferred from the firmware) |
+| `port_table[].is_uplink` | unit 1's last port only | assumed |
+| `port_table[].aggregated_by` | the master's `port_idx`, without its unit | assumed |
+
+The firmware also has a per-unit `psu_table` and marks stack ports `is_stack_link`. The agent sends neither: the rows of
+the first are not known, and no port of the simulated switch is a stack link.
+
+What it takes from the controller:
+
+| Input | What the agent does | Basis |
+|---|---|---|
+| `system_cfg` `stack.N.<key>` | unit N's `<key>`; its port and stacking settings are logged, PoE and aggregation applied | prefix observed; `stack.2.switch.port.P.*` controller test |
+| `system_cfg` keys without `stack.` | unit 1's, overridden by `stack.1.` | assumed |
+| `cmd` with `unit_id` | the port of that unit; a unit or port the stack lacks is ignored | `unit_id` observed for `power-cycle`; assumed for other port commands |
+| `cmd` without `unit_id` | the simulated switch takes it as unit 1's | assumed |
+| restart, locate | the whole stack, whatever `unit_id` says | observed default `all`; a single unit is not imitated |
+
+### What a stack of 48-port units is sent (controller test)
+
+Seen on UniFi Network 10.6.109 with two simulated units claiming to be a USW Enterprise Campus 48S PoE (`USWF006`),
+52 ports each (48 copper, 4 SFP+), and no hardware (`docs/testing.md`, "Stack settings"). One run; "not tested" means
+just that.
+
+- **Forming the stack.** The controller formed it with 52 ports a unit, although the model has 54 and an out-of-band
+  port. From adoption until the stack had settled one config arrived. It already held `stack.status=enabled`, and no
+  `switch.` line without a `stack.N.` prefix.
+- **Aggregation across units** is the switch stack's own setting, not a port override:
+
+      PUT /v2/api/site/default/stacking/<stack id>
+      {"_id": "<stack id>", "lag_groups": [{"lag_idx": 1, "unit_lags": [
+          {"unit_index": 1, "ports": [5]}, {"unit_index": 2, "ports": [5]}]}]}
+
+  The controller keeps `lag_groups` on the stack object, and each unit is sent the same `lag` number:
+
+      stack.1.switch.port.5.opmode=aggregate
+      stack.1.switch.port.5.lag=1
+      stack.2.switch.port.5.opmode=aggregate
+      stack.2.switch.port.5.lag=1
+
+  `"lag_groups": []` removes it (`opmode=switch`, no `lag` line).
+- **Aggregation within one unit** takes either call. A `lag_groups` entry with one `unit_lags` item (unit 2, ports 13
+  and 14) and a port override (`{"unit_id": 2, "port_idx": 7, "op_mode": "aggregate", "aggregate_members": [7, 8]}`,
+  stored with `lag_idx` 1) both give `stack.2.switch.port.P.opmode=aggregate` and `.lag=1` on each member.
+- **The `lag` number does not identify a group.** The controller numbered two override groups on different units 1
+  and 2. It took a `lag_groups` entry's `lag_idx` as sent, and did not compare it with the override groups. With an
+  override group (ports 7 and 8 of unit 2, `lag_idx` 1) and a `lag_groups` entry across the units with `lag_idx` 1,
+  made in either order, both were accepted and the units were sent one number for the two groups:
+
+      stack.1.switch.port.5.lag=1
+      stack.2.switch.port.5.lag=1
+      stack.2.switch.port.7.lag=1
+      stack.2.switch.port.8.lag=1
+
+  With `lag_idx` 2 on the entry, ports 5 got `lag=2`. Two `lag_groups` entries with `lag_idx` 1 and 2 kept those
+  numbers, whether both spanned the units or each lay within one. Two entries with the same `lag_idx` were not tried.
+- **Telling two groups with one number apart.** Nothing in `system_cfg` does: ports 5, 7 and 8 of unit 2 carry the
+  same aggregation lines. The controller's API does: `port_overrides` holds the override group (`unit_id`, `port_idx`,
+  `aggregate_members`, `lag_idx`) and the switch stack's `lag_groups` the units and ports of the other. The device
+  record's `link_aggregation_groups` lists entries by `unit_id` and `lag_idx`, with `type` `lag` for an override group
+  and `stacking` for a `lag_groups` entry, but while both kinds were set it listed the override group only. The
+  simulated switch, which groups by number alone, reported port 5 of unit 1 as the first of a group of 4.
+- **Settings of a group** reach the units as VLAN lines (`pvid` and `switch.vlan.<index>.port.P.mode`) on every member
+  port. Native and tagged networks in the override that makes a group (ports 7 and 8 of unit 2) gave them to both
+  ports. For a `lag_groups` entry (port 5 of each unit) they are a port override: on unit 1's port 5 it gave the lines
+  to port 5 of both units; on unit 2's port 5 alone it gave none to either; on both it did the same as on unit 1's.
+  Groups with more than one port on a unit of an entry across units, or with other port numbers on unit 1, were not
+  tried.
+- **A port without a `poe=` line.** In those two groups the second port of unit 2 (8 and 14) lost its `poe=auto`
+  line, and so did a mirror's destination port. The ports of the group across units kept theirs.
+- **Mirroring** is a port override with `op_mode` `mirror` and `mirror_port_idx`:
+
+      stack.2.switch.port.10.opmode=mirror
+      stack.2.switch.port.10.mirror_port=9
+
+  The source has no unit. A unit 2 destination with a unit 1 port as the intended source, plus a made-up
+  `mirror_unit_id`, was accepted, but the field was not stored and the line was a bare `mirror_port=15` under
+  `stack.2.`. No way to mirror across units was found.
+- **VLAN indexes** were the same on both units (1 → VLAN 1, 2 → 30, 3 → 40, 4 → 50) with different networks allowed on
+  their ports: each unit lists every network, and only `stack.N.switch.vlan.<index>.port.P.mode` differs. That they
+  always match is not proven, so match VLANs by id.
+- **Port overrides** are told apart by `unit_id` and `port_idx`: port 3 of unit 1 and port 3 of unit 2 are both kept.
+  An entry without `unit_id` was accepted and stored without one, but changed no `system_cfg` line on either unit,
+  whether or not the units' own entries for that port existed. The model has an out-of-band port that the simulated
+  switch does not claim, so the first write was refused (`api.err.OobPortNotSupported`) until sent with
+  `"oob_port_config": []`.
+- **Power-cycle.** `POST /api/s/default/cmd/devmgr` with `{"cmd": "power-cycle", "mac": ..., "port_idx": 7,
+  "unit_id": 2}` reaches the device as `{"_type": "cmd", "cmd": "power-cycle", "port": 7, "unit_id": 2, ...}`.
 
 ## Device SSH
 
@@ -464,6 +627,10 @@ The agent does the same (`agent/devauth.py`): once a `system_cfg` with a `users.
 enabled accounts with a real crypt hash and a login shell are accepted (the hash is verified with passlib), and
 `sshd.auth.passwd=disabled` refuses passwords. `setdefault` brings the factory login back. A `system_cfg` with no
 `users.` lines leaves the factory login in place.
+
+A session opened with the site's login ends when that login does: after a `setdefault`, or once a `system_cfg` has another
+password hash for its user, no such user, or `sshd.auth.passwd=disabled`. At most 8 sessions from one address and 32 in
+all stay open; one more closes the oldest.
 
 Commands are parsed for `set-adopt` / `set-inform` and answered with exit 0; their URL is taken only if it passes
 the checks under "Lifecycle" (the key is taken either way, if it is 32 hex digits). An adopted device takes them

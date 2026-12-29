@@ -1,11 +1,10 @@
 # Brocade and Ruckus ICX backend (FastIron)
 
-> **Read-only, and a starting point: one real switch has run it**, an ICX7250-24P on FastIron 08.0.95 (#57). There is no
-> virtual ICX to test on, so its parsers were written from recorded output of other switches (FastIron 08.0.30 to
-> 08.0.90). It never changes the switch. If you have another ICX, a report of what it shows is what it needs next.
+> **Showing works on a real switch, an ICX7250-24P on FastIron 08.0.95 (#57), the only one we have a report of. Changing is a starting point: we have
+> no report of it on a real switch yet**, and ran it only against a simulated one. It changes nothing until you set `FASTIRON_APPLY=1`, and then only on 08.0.95. Read "Trying it safely" before
+> you do. If you have another ICX, a report of what it shows is what it needs next.
 
-`DEVICE_BACKEND=fastiron` logs in to a Brocade or Ruckus ICX over SSH, reads it with `show` commands, and shows it in
-the UniFi controller. It is meant for the ICX6430, 6450 and 6610 on 08.0.30, which have no API, as much as for the
+`DEVICE_BACKEND=fastiron` puts a Brocade or Ruckus ICX behind the UniFi controller, over SSH. It is meant for the ICX6430, 6450 and 6610 on 08.0.30, which have no API, as much as for the
 ICX7000 series. A switch without SSH set up can be shown over SNMP instead (`docs/snmp.md`).
 
 ## Setting up the switch
@@ -36,19 +35,27 @@ management on a network you trust.
     FASTIRON_HOST=192.0.2.10
     FASTIRON_USER=dragoman
     FASTIRON_UPLINK=25
+    FASTIRON_PORTS=1/1/1-24,1/2/1-2
+    FASTIRON_APPLY=0
 
 `FASTIRON_PW` and `FASTIRON_ENABLE_PW` go in the secrets file (`examples/icx.env`). The agent logs its port map:
 
     fastiron: UniFi ports 1 to 28 are 1/1/1, 1/1/2, ... 1/2/4
 
-It holds every port but the stacking ones. If that is not what you want, name them: `FASTIRON_PORTS=1/1/1-24,1/2/1-4`. The
-other settings are in `docs/deploy.md`.
+Without `FASTIRON_PORTS` it holds every port but the stacking ones. **Map no more ports than the model has.** UniFi takes no settings
+for a port its model does not have, so the first push would wait for them for ever. The other settings are in `docs/deploy.md`.
+
+| Setting | What the agent does |
+|---|---|
+| `FASTIRON_READ_ONLY=1` | shows the switch. The controller is offered no VLANs; its config is compared and the differences are logged |
+| neither (the default) | a dry run: the controller is offered VLANs, and the log has every command the agent would send |
+| `FASTIRON_APPLY=1` | changes the switch, if it runs FastIron 08.0.95 |
 
 Set `FASTIRON_UPLINK` to the UniFi number of the port that leads to your router. Without it the agent takes the port with the
 most clients, which may be one with an access point: the controller then draws the switch behind that.
 
 The controller draws the ports of the model in `DEVICE_MODEL`. A USW Pro 24 has two SFP+ cages, so of an ICX7250-24P's
-eight it draws two; all eight are in its list of SFP ports.
+eight it draws two.
 
 ## What it shows
 
@@ -59,25 +66,114 @@ eight it draws two; all eight are in its list of SFP ports.
 | clients per port and VLAN | `show mac-address` |
 | neighbours in the topology | `show lldp neighbors detail` (needs `lldp run` on the switch) |
 | uptime | `show version` |
+| PoE, with `FASTIRON_POE=1` | `show inline power` |
 
 The clients of a link aggregation are shown on its first port with a link. A command the switch refuses leaves its part
-empty and is logged once. PoE, temperature, CPU, memory, the spanning-tree root port and aggregations as such are not read. It
-reads the switch every 30 seconds, over a new login each time.
+empty and is logged once. Temperature, CPU, memory, the spanning-tree root port and aggregations as such are not read. It
+reads the switch before every inform, about every 15 to 35 seconds as the controller asks, over a new login each time: the
+controller works the traffic rates out from the counters of two informs, and shows 0 when they have not moved.
 
-## The controller's settings
+## PoE
 
-Nothing the controller sends reaches the switch: the code sends no command but `show ...`, `enable` and
-`skip-page-display`. The agent compares the controller's config with the switch's port names and disabled ports, and logs the
-differences. VLANs (`show running-config vlan`), BPDU guard and spanning tree are compared only if the config mentions them: this
-backend does not claim them, and Network 10.6.109 then sends nothing about them. With `CONTROLLER_URL` set it writes the switch's
-own settings into the controller (`docs/seed.md`), so that the controller shows the ports as they are. The controller
-still offers settings such as VLANs, and shows them as applied: remember that they are not.
+`FASTIRON_POE=1` shows which ports have PoE, the watts each draws and the switch's budget. UniFi then also offers PoE Off and Power
+Cycle, and cannot leave them out. With `FASTIRON_APPLY=1` they work ("What it sets"). Without it **they do nothing**, though the controller
+accepts them: a device you power-cycle there keeps running, and the agent logs each one it did not do. That is why it is off by default.
 
-## Why it does not write yet
+Every PoE port is shown as PoE+ (802.3at), also one that can do more. Voltage and current are not in the switch's answer and are left
+out; the class is reported, but Network 10.6.109 did not show it anywhere we looked. A switch without PoE, or one that
+refuses the command, is shown as without the setting.
 
-FastIron has no `commit confirmed`. A change that cuts the agent off would have to be undone by something on the
-switch, such as a scheduled `reload` without `write memory`, and that needs somebody with the switch to work out and
-to test.
+## Where the agent may run
+
+> **After a lockout, only turning the switch off and on brings it back.** By itself the agent protects **only the uplink**: its
+> link, its untagged VLAN and the VLANs the switch has an address in. Every other port is the controller's to change.
+
+So the machine that runs the agent, the UniFi controller, and everything between them and the switch must reach the switch through
+the uplink (`FASTIRON_UPLINK`), in a VLAN that stays on it. If one of them has to be on another port, name that port in
+`FASTIRON_PROTECT`, e.g. `FASTIRON_PROTECT=3,5-7`. A config that would change anything on it (VLANs, name, off or on) is then refused
+whole, with the reason in the log. A new network in UniFi is a change too: it is tagged on every port that allows all VLANs.
+
+## Trying it safely
+
+1. Run it with `FASTIRON_READ_ONLY=1` and compare what it shows with the switch.
+2. Take a backup of the switch's configuration (`show running-config`), save it on the switch (`write memory`), and make sure that
+   you can get to the switch to turn it off and on: that brings back what was saved last.
+3. Take `FASTIRON_READ_ONLY` out: a dry run. The log must say `nothing to change`, or `the controller's config matches`. If it says
+   `HOLDING`, set the ports it names in UniFi as they are on the switch, or set `CONTROLLER_URL` and the agent does it
+   (`docs/seed.md`). VLANs that are only on the switch have to be made as networks in UniFi first.
+4. In UniFi, change the VLAN of **a port that does not matter, with nothing plugged in**. Read the `would send` lines in the log.
+5. Set `FASTIRON_PROTECT` to every port but that one, the uplink included, then `FASTIRON_APPLY=1` and `FASTIRON_SAVE=0`. Every change
+   is then gone after the switch is turned off and on.
+6. After the change compare `show running-config vlan` with UniFi. When you trust it, take `FASTIRON_SAVE` and the other ports out.
+
+## What it sets
+
+| UniFi | On the switch |
+|---|---|
+| native VLAN | `untagged ethernet` in the VLAN, after `no untagged ethernet` in the old one. The default VLAN needs no command |
+| tagged VLANs | `tagged ethernet`, `no tagged ethernet` |
+| no native VLAN, only tagged ones | `no untagged ethernet` in the default VLAN |
+| a new network | `vlan <id> by port`, without a name, with the spanning tree of the default VLAN |
+| IGMP snooping of a network | `multicast active` in the VLAN if UniFi has the querier on, `multicast passive` if not. `DEVICE_FEATURES_OFF=igmp-snooping` leaves the switch's own setting alone |
+| bridge priority | `spanning-tree 802-1w priority` in every VLAN that has spanning tree on |
+| port name | `port-name`, up to 64 characters, without `!` and `|`. A port with UniFi's default name keeps the switch's |
+| port disabled | `disable`, `enable` |
+| spanning tree off on a port | `no spanning-tree` |
+| edge port, BPDU guard | `spanning-tree 802-1w admin-edge-port`, `stp-bpdu-guard`. "Auto" and "disabled" are both the switch's default |
+| loop protection | `loop-detection` |
+| port isolation | `protected-port` |
+| PoE, with `FASTIRON_POE=1` | `inline power`, `no inline power`. A priority or limit on the port stays until it is switched off, and is then gone |
+| Power Cycle | `no inline power` for 5 seconds, then the port's own `inline power` line again |
+| Re-enable, for a port that BPDU guard or loop protection closed | `disable`, `enable` |
+| Reset Stats | `clear statistics` |
+
+**Spanning tree is never switched on or off in a VLAN.** An ICX runs one for each VLAN and UniFi knows one for the switch, so each VLAN keeps
+what it has. The agent compares the bridge priority of the default VLAN, or of the first with spanning tree, and sets all of them.
+
+**The default VLAN is not tagged on a port.** UniFi asks for it on a port with another native VLAN that allows all VLANs. An ICX cannot tag its
+default VLAN, so the agent leaves it out and says so in the log. `default-vlan-id` on the switch makes another VLAN the default one.
+
+Not translated, and not offered to the controller: link aggregation, forced speeds, storm control, jumbo frames, Restart. VLANs that
+UniFi does not have stay on the switch. The controller still shows some of these settings, and shows them as applied.
+
+A config is refused whole, with the reason in the log, when
+
+- the switch does not run FastIron 08.0.95. Before 08.0.80 a port with tagged and untagged VLANs is set up in another way (`dual-mode`);
+  09 and 10 were not looked at;
+- the agent does not know the uplink for sure: `FASTIRON_UPLINK` is not set, or that port has no link;
+- it would switch the uplink or its PoE off, change its untagged VLAN, take a VLAN from it in which the switch has an address, take it out of spanning
+  tree, or put BPDU guard, loop protection or isolation on it; or it would change a port in `FASTIRON_PROTECT`;
+  When no VLAN on the switch has an address (`router-interface`, `management-vlan`), the agent cannot tell which one it is managed in and
+  takes none from the uplink. So **after you delete a network in UniFi, nothing more is applied** until you take that VLAN off the uplink on
+  the switch yourself: `vlan <id>`, `no tagged ethernet <port>`;
+- a mapped port is in a link aggregation or is a stacking port (map the others with `FASTIRON_PORTS`), or UniFi puts one in an
+  aggregation;
+- a port would have no VLAN at all;
+- the same config failed on the switch before.
+
+## After an upgrade
+
+A version that offers UniFi more than the one before it (up to 0.17.1 this backend only showed the switch; `FASTIRON_POE` counts too) asks
+the controller for a new config, and holds it like the first one after an adoption: nothing is sent until it matches the switch. So
+UniFi's defaults cannot replace settings that were made on the switch. The log names the ports that differ.
+
+## Applying
+
+- Before the first command the settings are read again. If they are not the ones that were compared, nothing is sent.
+- VLANs are made first, and a port that is disabled goes off first. **A port that changes its untagged VLAN is in the default VLAN for a
+  moment**, as an ICX refuses a second untagged VLAN.
+- After the last command everything is read back over a new login. Only when it is right is it saved (`write memory`), unless
+  `FASTIRON_SAVE=0`. Saving stores everything the switch runs, including changes made by hand and not saved.
+- When it is not right, or the switch refused a command, the ports are put back as they were, the VLANs just made are deleted, and
+  nothing is saved. The same config is not sent again until it is changed in UniFi.
+- When the switch cannot be reached, nothing is saved and the log says that turning it off and on brings its saved settings back. The
+  agent remembers the change, also when it is restarted, and finishes or undoes it before anything else. VLANs that the old settings
+  need and that were lost with the restart of the switch, as they were not saved, are made again.
+- Every minute the settings are compared again. What was changed by hand is set back to UniFi's, at most every 10 minutes.
+
+In a dry run, and with `FASTIRON_READ_ONLY=1`, the code sends no command but `show ...`, `enable` and `skip-page-display`. The
+read-only mode offers the controller no VLANs and compares its config with the switch: BPDU guard and spanning tree too, if the config
+mentions them.
 
 ## Proven, and not
 
@@ -88,7 +184,17 @@ ports, they agree on link, state and speed. The SSH login, with 08.0.30's algori
 ran against a small SSH server (`tests/test_fastiron.py`).
 
 On a real ICX7250-24P (08.0.95q, dragoman's first ICX, reported in #57 by @Barrel0Memes97) with a self-hosted UniFi OS Server: the
-login, adoption, the port map, links and speeds, clients and traffic totals.
+login, adoption, the port map, links and speeds, clients, traffic totals and, since 0.17.0, traffic rates. The parsers read its
+`show inline power` and `show lldp neighbors detail` right.
 
-Not proven: any other model, neighbours and traffic rates on a real switch, and FastIron 09 and 10. In that report every rate the
-controller showed was 0, which is not explained yet.
+PoE was read from the output of that switch and from two samples in Ruckus's manuals (08.0.30 and 08.0.70); we have no report of
+`FASTIRON_POE=1` on a real one yet. No sample shows one denied power, or a stack of several units.
+
+Changing has only run against a simulated ICX7250-24P (`tests/fastiron_sim.py`): every kind of port changed to every other, refused
+commands, lost connections, a restart of the switch and of the agent. The commands are from Ruckus's guides for 08.0.80 and 08.0.90, and
+those for VLANs are also in a Terraform provider used on real ICX7250 and ICX7150 switches on 08.0.95 (pgehres/terraform-provider-fastiron-icx;
+none of its code is here). The simulated switch was also adopted by a self-hosted controller (Network 10.6.109), which set and
+took back every port setting in the table, a Power Cycle and Reset Stats. IGMP snooping, the bridge priority and Re-enable were tried without a
+controller. The same went well for a switch adopted read-only on an earlier configuration and then switched to `FASTIRON_APPLY=1`.
+
+Not proven: changing a real switch, any other model, and FastIron 09 and 10.

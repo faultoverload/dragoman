@@ -5,10 +5,14 @@ import re
 import unittest
 
 import tests.util
+import horaco_more
 import settings
 
-COLUMNS = {"Catalyst": "cisco", "RouterOS": "routeros", "SwOS Lite": "swos", "TP-Link": "tplink",
-           "Juniper": "junos", "SG300": "sg300"}
+COLUMNS = {"Catalyst": "cisco", "RouterOS": "routeros", "SwOS Lite": "swos", "SwOS": "swos_full", "TP-Link": "tplink", "Zyxel": "zyxel", "Horaco": "horaco", "Juniper": "junos",
+           "EdgeSwitch": "edgeswitch", "ICX": "fastiron", "RTLPlayground": "rtlplayground", "SG350": "sg350",
+           "Netgear NSDP": "netgear_nsdp", "SG300": "sg300"}
+# What a backend claims on some of its switches only: "some" in the README.
+SOME = {"horaco": horaco_more.FEATURES}
 # README row: the capabilities.FEATURES names behind it. Rows without one (port names, mirroring) are not in here.
 ROWS = {
     "VLANs, tagged and untagged": {"vlan-access", "vlan-tagging"},
@@ -65,9 +69,12 @@ class Readme(unittest.TestCase):
         backends = [b for b in backends if self.accepted(check, b)]
         self.assertGreaterEqual(len(backends), 8)
         rows = table(section(self.readme, "Does it work with my switch?"))[1]
-        guides = {re.search(r"\(docs/(\w+)\.md", row[-1]).group(1): row[1] for row in rows}
+        guides = {re.search(r"\(docs/([\w-]+)\.md", row[-1]).group(1).replace("-", "_"): row[2] for row in rows}
         self.assertEqual(set(guides), set(backends) | {"switch"})
-        changes = {b for b in backends if guides[b].startswith("Show and change")}
+        for row in rows:
+            self.assertIn(row[1], ("**Working**", "Starting point"), row[0])
+        # "Option" and "No" are for backends that only show a switch unless a setting of its own is on.
+        changes = {b for b in backends if guides[b] in ("**Working**", "Starting point")}
         self.assertEqual(changes, {b for b in backends if "vlan-access" in features(b)})
         self.assertEqual(changes, set(COLUMNS.values()))
 
@@ -87,7 +94,8 @@ class Readme(unittest.TestCase):
         for name, needs in ROWS.items():
             for column, backend in COLUMNS.items():
                 with self.subTest(row=name, column=column):
-                    self.assertEqual(rows[name][head.index(column)], "✅" if needs <= features(backend) else "–")
+                    mark = "–" if not needs <= features(backend) else "some" if needs & SOME.get(backend, set()) else "✅"
+                    self.assertEqual(rows[name][head.index(column)], mark)
 
     def test_links_lead_somewhere(self):
         for target, anchor in re.findall(r"\]\((?!https?:)([^)#]*)(?:#([^)]*))?\)", self.readme):

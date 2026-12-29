@@ -11,6 +11,7 @@ from unittest import mock
 
 import tests.util  # noqa: F401  (puts agent/ on the path)
 import lifecycle
+import polled
 import portcfg
 import settings
 import swos
@@ -76,13 +77,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, swos.encode(s.pages[page]).encode())
         s.posts.append(page)
         if page not in s.drop:
-            new = swos.decode(body)
-            s.pages[page] = new if isinstance(new, list) else {**s.pages[page], **new}
-            f, v = s.pages["fwd.b"], {e["i01"]: e["i02"] for e in s.pages["vlan.b"]}
-            # Which ports are cut off right now: strict, and not in their own default VLAN.
-            s.seen.append([i + 1 for i in range(10) if f["i15"][i] == 2 and not v.get(f["i18"][i], 0) >> i & 1])
+            self.keep(page, body)
             s.after(page)
         self.answer(200)
+
+    def keep(self, page, body):
+        s, new = self.server, swos.decode(body)
+        s.pages[page] = new if isinstance(new, list) else {**s.pages[page], **new}
+        f, v = s.pages["fwd.b"], {e["i01"]: e["i02"] for e in s.pages["vlan.b"]}
+        # Which ports are cut off right now: strict, and not in their own default VLAN.
+        s.seen.append([i + 1 for i in range(10) if f["i15"][i] == 2 and not v.get(f["i18"][i], 0) >> i & 1])
 
     do_POST = do_GET
 
@@ -112,7 +116,7 @@ class SwosTest(unittest.TestCase):
                "SWOS_PW": "secret", "SWOS_UPLINK": "1", "SWOS_PROTECT": protect,
                "SWOS_APPLY": apply, "FIRST_PUSH": first}
         for p in (mock.patch.dict(os.environ, env), mock.patch.object(swos, "CONFIRM", 0.3),
-                  mock.patch.object(swos.time, "sleep", lambda s: None)):
+                  mock.patch.object(polled.time, "sleep", lambda s: None)):
             p.start()
             self.addCleanup(p.stop)
         self.b = swos.SwosBackend(tmp.name)
@@ -239,6 +243,14 @@ class SwosTest(unittest.TestCase):
                 self.start()
                 self.assertIs(self.apply({**same(), 1: port}), False)
                 self.assertEqual(self.switch.posts, [])
+
+    def test_an_uplink_without_a_link_is_the_wrong_port(self):
+        self.start()
+        self.b.uplink = 3
+        with self.assertLogs("dragoman.swos", "INFO") as logs:
+            self.assertIs(self.apply({**same(), 2: access(4)}), False)
+        self.assertIn("port 3 (SWOS_UPLINK) has no link", "\n".join(logs.output))
+        self.assertEqual(self.switch.posts, [])
 
     def test_a_protected_port_is_never_changed(self):
         for change in ({3: access(4)}, {3: {**access(2), "status": "disabled"}}, {3: {**access(2), "name": "Desk"}},

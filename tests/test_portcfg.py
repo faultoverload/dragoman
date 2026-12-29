@@ -34,6 +34,12 @@ class ParseTest(unittest.TestCase):
                                            edge="enabled", guard=True))
         self.assertEqual((c.vlans, c.priority), (frozenset({1, 20, 25, 30, 40, 50, 70, 80}), 32768))
 
+    def test_only_a_newline_ends_a_line(self):
+        for char in "\x0b\x0c\x1c\x85\u2028\r":
+            with self.subTest(repr(char)):
+                c, _ = portcfg.parse(cfg({1: {"name": f"desk{char}switch.port.2.status=disabled"}}), 2)
+                self.assertTrue(c.ports[2].enabled)
+
     def test_block_all_and_disabled(self):
         c, _ = portcfg.parse(cfg({1: {"@1": "exclude", "@2": "exclude", "@3": "exclude"}, 2: {"status": "disabled"}}), 2)
         self.assertEqual((c.ports[1].native, c.ports[1].tagged), (None, frozenset()))
@@ -46,7 +52,18 @@ class ParseTest(unittest.TestCase):
         c, notes = portcfg.parse(cfg({1: {"pvid": "²", "speed": "100", "autoneg": "disabled"}},
                                      nets=[(1, "untagged"), (5000, "tagged")], priority=100), 1)
         self.assertEqual((c.ports[1].native, c.vlans, c.priority), (1, frozenset({1}), None))
+        self.assertEqual(len(notes), 2)
+        portcfg.limit(c, set(), notes)
+        self.assertEqual(notes[2:], ["port 1: forced speed 100 is not translated; the port keeps the switch's setting"])
+
+    def test_speed_mirror_and_storm_control(self):
+        c, notes = portcfg.parse(cfg({1: {"autoneg": "disabled", "speed": "1000", "duplex": "disabled", "opmode": "mirror", "mirror_port": "2"},
+                                      2: {"egress_rate_limit_kbps": "640"}}), 2)
+        self.assertEqual((c.ports[1].speed, c.ports[1].mirror, c.ports[2].egress, notes), ((1000, False), 2, 640, []))
+        self.assertEqual({p[-3:] for p in portcfg.limit(c, set(), notes).ports.values()}, {portcfg.Port()[-3:]})
         self.assertEqual(len(notes), 3)
+        state = portcfg.seed_state(c.ports[2]._replace(storm=frozenset({"broadcast level 2.5"})), {"egress-rate-limit"})
+        self.assertEqual((state["storm"], state["egress_kbps"]), ({"type": "level", "bcast": 2.5}, 640))
 
     def test_aggregation(self):
         lag = {"opmode": "aggregate", "lag": "2"}
@@ -67,9 +84,17 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(portcfg.expand_ports("ether1-3,sfp-sfpplus1-2"),
                          ["ether1", "ether2", "ether3", "sfp-sfpplus1", "sfp-sfpplus2"])
         self.assertEqual(portcfg.expand_ports("ge-0/0/0-1, xe-0/1/0"), ["ge-0/0/0", "ge-0/0/1", "xe-0/1/0"])
-        for bad in ("", "ether", "ether3-1", "ether1,ether1", "ether1 ether2", 'ether1";x1', "ether1-9999"):
+        for bad in ("", "ether", "ether3-1", "ether1,ether1", "ether1 ether2", 'ether1";x1', "ether1-9999", "1uplink"):
             with self.assertRaises(ValueError, msg=bad):
                 portcfg.expand_ports(bad)
+
+    def test_expand_ports_with_bare_names(self):
+        """RouterOS lets a port be renamed: a name without a number is one interface."""
+        self.assertEqual(portcfg.expand_ports("ether5,uplink,mac-mini,sfp-sfpplus1-2", bare=True),
+                         ["ether5", "uplink", "mac-mini", "sfp-sfpplus1", "sfp-sfpplus2"])
+        for bad in ("", "ether1-", "uplink-", "uplink,uplink", "up link", 'uplink";x', "1uplink", "ether3-1"):
+            with self.assertRaises(ValueError, msg=bad):
+                portcfg.expand_ports(bad, bare=True)
 
 
 class DiffTest(unittest.TestCase):
@@ -166,6 +191,19 @@ class PolledTest(unittest.TestCase):
             self.assertIs(b.apply(cfg()), True)
             self.assertIs(b.apply(cfg({1: {"name": "AP"}})), True)
             self.assertEqual(len(b.pushed), 1)
+
+    def test_a_dry_run_is_not_shown_as_provisioning(self):
+        """What differs is logged, the config counts as taken, and it is held again as soon as changes are on (issue #159)."""
+        with mock.patch.dict(os.environ, {"FIRST_PUSH": "hold"}):
+            b = Fake(self.tmp.name, self.same, apply=False)
+            b.adopted()
+            with self.assertLogs("dragoman", "INFO") as logs:
+                self.assertIs(b.apply(cfg({1: {"name": "AP"}})), True)
+            self.assertIn("HOLDING", "\n".join(logs.output))
+            self.assertTrue(b.first.held)
+            b = Fake(self.tmp.name, self.same)
+            self.assertEqual(b.apply(cfg({1: {"name": "AP"}})), lifecycle.HELD)
+            self.assertEqual(b.pushed, [])
 
     def test_a_config_without_vlans_is_held_where_the_switch_can_be_changed(self):
         with mock.patch.dict(os.environ, {"FIRST_PUSH": "hold"}):

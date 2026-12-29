@@ -171,6 +171,57 @@ class SessionTest(unittest.TestCase):
         with self.assertRaises(session.SessionError):
             run_push(FakeIOS(hang_on="lldp run"), ["lldp run"])
 
+    def test_a_long_answer_is_drawn_once(self):
+        # A long table comes in thousands of pieces; drawing all of it for each one took minutes.
+        row = "Gi1/0/11   0200.0000.0001 mab     UNKNOWN Unauth        0A0A0A0A00000FA1234ABCDE"
+        drawn, real = [], session.render
+        fake = FakeIOS(running="\n".join([row] * 500), chunk=90)
+
+        async def go():
+            s = session.Session(fake, timeout=5)
+            await s.start()
+            return await s.run("show running-config")
+        with mock.patch.object(session, "render", lambda text: drawn.append(len(text)) or real(text)):
+            out = asyncio.run(go()).output
+        self.assertEqual(out, fake.running)
+        self.assertLess(sum(drawn), 10 * len(out))
+
+    def test_an_answer_without_an_end_is_given_up(self):
+        with mock.patch.object(session, "MAX_OUTPUT", 1000), self.assertRaisesRegex(session.SessionError, "endless output"):
+            run_push(FakeIOS(errors={"lldp run": "x" * 2000}), ["lldp run"])
+
+    def test_a_switch_that_dribbles_does_not_hold_the_agent(self):
+        class Slow(FakeIOS):
+            async def read(self, n):
+                await asyncio.sleep(0.05)
+                return "x" if self.typed else await super().read(n)
+
+        async def go(patience):
+            s = session.Session(Slow(chunk=4096), timeout=0.2)
+            await s.start()
+            with mock.patch.object(session, "PATIENCE", patience):
+                await asyncio.wait_for(s.run("show running-config"), 5)
+        with self.assertRaisesRegex(session.SessionError, "did not finish its answer in time"):
+            asyncio.run(go(2))
+
+    def test_a_long_answer_may_take_longer_than_a_silence(self):
+        class Slow(FakeIOS):
+            async def read(self, n):
+                await asyncio.sleep(0.05)
+                return await super().read(n)
+
+        async def go():
+            s = session.Session(Slow(running="line\n" * 20, chunk=10), timeout=0.2)
+            await s.start()
+            return await s.run("show running-config")
+        self.assertEqual(asyncio.run(go()).output.count("line"), 20)
+
+    def test_each_kind_of_answer_has_its_limit(self):
+        async def limit(silence):
+            return session.Session._end(silence) - asyncio.get_running_loop().time()
+        for silence, whole in ((15, 60), (60, 240), (120, 240)):
+            self.assertAlmostEqual(asyncio.run(limit(silence)), whole, delta=1)
+
     def test_benign_warning_can_be_excluded(self):
         fake = FakeIOS(errors={"spanning-tree portfast": "%Warning: portfast should only be enabled on ports"})
         pred = lambda l: session.is_error(l) and "portfast should only" not in l
@@ -368,6 +419,16 @@ class RepairsTest(unittest.TestCase):
         self.assertEqual(r.filter(desired, found), ({}, {}))      # then quiet
         self.assertEqual(r.filter({"Gi1/0/1": ["y"]}, found)[0], found)   # new desired lines: try again
 
+    def test_a_refused_line_belongs_to_its_own_block(self):
+        # Every global block counts as failed then, but the type 6 key IOS took is not one it refused.
+        desired = {"global": ["qos queue-softmax-multiplier 1200"], "@dot1x": ["radius server unifi-1", " key 0 s"]}
+        found = {"global": [drift.Diff("qos", "value")], "@dot1x": [drift.Diff("missing: key s", "missing", line="key s")]}
+        r = drift.Repairs()
+        r.pushed(desired, found, {"top"}, ["qos queue-softmax-multiplier 1200"])
+        self.assertEqual(r.refused(desired, found), set())
+        r.pushed(desired, found, {"top"}, ["radius server unifi-1"])
+        self.assertEqual(r.refused(desired, found), {"@dot1x"})
+
 
 class BackendTest(unittest.TestCase):
     def setUp(self):
@@ -445,6 +506,19 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(sum(c.startswith("interface") for c in fake.typed), 12)
         self.assertFalse(b._reapply)
 
+    def test_a_dry_run_configures_nothing(self):
+        fake = FakeIOS()
+        with mock.patch.dict(os.environ, {"CISCO_APPLY": "0"}):
+            b = self.backend(fake)
+        logging.disable(logging.NOTSET)
+        with self.assertLogs("dragoman", "INFO") as logs:
+            self.assertTrue(b.apply(lab_cfg()))
+        self.assertIn("(dry run)", "\n".join(logs.output))   # there was something to send
+        self.assertIn("show running-config", fake.typed)
+        self.assertNotIn("configure terminal", fake.typed)
+        self.assertEqual(fake.sent, [])
+        self.assertFalse(os.path.exists(b.applied_file))
+
     def test_a_dry_run_keeps_listing_what_it_would_send_after_a_drift_check(self):
         # A dry run's drift check pushes nothing: the repair memory must not make a later apply say "nothing to
         # change" while the switch still differs.
@@ -472,6 +546,74 @@ class BackendTest(unittest.TestCase):
         b.system()
         self.assertTrue(os.path.exists(b.applied_file))
         self.assertFalse(b._reapply)
+
+    def restarted(self):
+        """A backend whose switch the agent has reloaded with lab_cfg() on it, and which answers again."""
+        b = self.backend(FakeIOS())
+        b.apply(lab_cfg())
+        fake = FakeIOS()   # up again without any of it
+        b._connect = self.backend(fake)._connect
+        b.rc.get = lambda path: {}
+        b.cmd.reapply_at = time.time() - 1
+        return b, fake
+
+    def test_the_config_is_pushed_after_the_agents_own_reload(self):
+        b, fake = self.restarted()
+        b.tick()
+        self.assertEqual(sum(c.startswith("interface") for c in fake.typed), 12)
+        self.assertIsNone(b.cmd.reapply_at)
+
+    def test_a_config_from_before_a_forget_or_adoption_is_not_pushed_after_the_reload(self):
+        for policy in ("apply", "hold"):
+            for event in ("forgotten", "adopted"):
+                with self.subTest(event, policy=policy), mock.patch.dict(os.environ, {"FIRST_PUSH": policy}):
+                    b, fake = self.restarted()
+                    getattr(b, event)()
+                    held = b.first.held
+                    b.tick()
+                    self.assertEqual(fake.typed, [])
+                    self.assertEqual(b.first.held, held)
+
+    def test_a_push_after_the_reload_that_breaks_off_is_tried_again(self):
+        b, fake = self.restarted()
+        with mock.patch.object(b, "apply", return_value=None):
+            b.tick()
+        self.assertEqual(fake.typed, [])
+        b.tick()
+        self.assertEqual(sum(c.startswith("interface") for c in fake.typed), 12)
+
+    LLDP = {"Cisco-IOS-XE-lldp-oper:lldp-entries": {"lldp-intf-details": [{"if-name": PORTS_12[0], "lldp-neighbor-details": [
+        {"chassis-id": "0200.0000.0009", "chassis-id-type": "chassis-mac", "port-id": "1"}]}]}}
+    BOOTED = {"Cisco-IOS-XE-device-hardware-oper:device-system-data":
+              {"current-time": "2026-12-21T03:00:00+00:00", "boot-time": "2026-12-21T02:56:00+00:00"}}
+
+    def test_a_failed_read_is_logged_once_and_hides_nothing_else(self):
+        b, broken = self.backend(FakeIOS()), set()
+
+        def get(path):
+            if any(word in path for word in broken):
+                raise OSError("timed out")
+            return self.LLDP if "lldp" in path else self.BOOTED if "device-system-data" in path else {}
+        b.rc.get = get
+        b.system()
+        self.assertEqual((b.lldp()[0]["chassis_id"], b.system()["uptime"]), ("02:00:00:00:00:09", 240))
+        logging.disable(logging.NOTSET)
+        for broken, words, times in (({"lldp", "system-data", "cpu", "memory"}, "not read (OSError: timed out)", 4), ((), "read again", 4)):
+            with self.assertLogs("dragoman", "INFO") as logs:
+                for _ in range(3):
+                    b._sys_t = 0
+                    b.system()
+            self.assertEqual(sum(words in line for line in logs.output), times, logs.output)
+            self.assertEqual(len(b.lldp()), 1)            # the last neighbours stay
+        self.assertEqual(b.system()["uptime"], 240)
+
+    def test_a_boot_counts_when_its_time_cannot_be_kept(self):
+        b = self.backend(FakeIOS())
+        b.boot.observe(7200, time.time() - 600)
+        b.rc.get = lambda path: self.BOOTED if "device-system-data" in path else {}
+        with mock.patch("cisco_drift.os.replace", side_effect=OSError("disk full")):
+            b.system()
+        self.assertTrue(b._reapply)
 
     def test_push_after_an_unseen_boot_does_not_hide_it(self):
         # Switch and agent came back together; the startup apply pushed one change before the first uptime read.
@@ -514,6 +656,53 @@ class BackendTest(unittest.TestCase):
         b._connect = self.backend(fake)._connect
         b.verify()
         self.assertIn("interface TenGigabitEthernet1/0/5", fake.typed)
+
+    def test_a_switch_that_opens_no_shell_does_not_hold_the_agent(self):
+        class Conn:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def create_process(self, **kw):
+                await asyncio.sleep(5)
+        b = self.backend(None)
+        b._connect, b.ssh_timeout = Conn, 0.1
+        began = time.monotonic()
+        self.assertIsNone(b.apply(lab_cfg()))
+        self.assertLess(time.monotonic() - began, 4)
+
+    def refusing(self, *refused):
+        """A backend whose switch refuses the lines `refused`, after a config, a drift check and the config again, now with
+        another name on port 1; and the two results."""
+        cfg = lab_cfg() + "\nswitch.dot1x.status=enabled\nswitch.port.3.dot1x.mode=auto\nswitch.vlan.2.port.3.mode=exclude"
+        fake = FakeIOS(errors={l: "% Invalid input detected at '^' marker." for l in refused}, width=511)
+        with mock.patch.dict(os.environ, {"CISCO_UPLINK": "12"}):
+            b = self.backend(fake)
+        live = {p: [] for p in PORTS_12}
+        b._show = lambda cmds: asyncio.sleep(0, [running_config(live), VLANS, ""])
+        first = b.apply(cfg)
+        # What the switch took, as its running config then shows it.
+        desired = cisco.render(cisco.parse_cfg(cfg), PORTS_12, uplink=12)[0]
+        for p in PORTS_12:
+            live[p] = [l for l in desired[p] if l not in refused and not l.startswith("no ")]
+        b.verify()
+        fake.typed.clear()
+        return b, fake, first, b.apply(cfg + "\nswitch.port.1.name=door")
+
+    def test_a_port_ios_refuses_to_close_is_never_reported_as_closed(self):
+        b, fake, first, again = self.refusing("authentication port-control auto", "authentication host-mode multi-host")
+        self.assertEqual((first, again), (False, False))
+        self.assertIn("interface TenGigabitEthernet1/0/1", fake.typed)       # the rest is still sent
+        self.assertNotIn("interface TenGigabitEthernet1/0/3", fake.typed)    # what IOS refuses is not
+        self.assertNotIn("authentication port-control auto", self.record(b)["TenGigabitEthernet1/0/3"])
+        self.assertEqual(b._dot1x_fields(3, "TenGigabitEthernet1/0/3", b._applied()),
+                         {"dot1x_mode": "force_auth", "dot1x_status": "authorized"})
+
+    def test_a_refused_line_that_guards_nothing_does_not_hold_the_config_back(self):
+        _, _, first, again = self.refusing("spanning-tree portfast")
+        self.assertEqual((first, again), (False, True))
 
     def test_verify_dry_run_sends_nothing(self):
         with mock.patch.dict(os.environ, {"CISCO_APPLY": "0"}):
