@@ -616,15 +616,27 @@ class TheWritePath(unittest.TestCase):
         self.assertIn("reload in 5", s.typed)
         self.assertNotIn("reload cancel", s.typed)
 
-    def test_no_reload_is_armed_or_cancelled_without_the_timer(self):
+    def test_applying_with_the_timer_off_is_a_settings_error(self):
+        import settings
+        env = {"DEVICE_BACKEND": "cisco12", "CISCO12_HOST": "10.0.1.2", "CISCO12_USER": "u", "CISCO12_PW": "p",
+               "DEVICE_MAC": "74:83:c2:00:00:01"}
+        errors, _ = settings.validate({**env, "CISCO12_APPLY": "1", "CISCO12_RELOAD_IN": "0"})
+        self.assertTrue(any("CISCO12_RELOAD_IN" in e for e in errors), errors)
+        for more in ({"CISCO12_APPLY": "1"}, {"CISCO12_RELOAD_IN": "0"}):
+            errors, _ = settings.validate({**env, **more})
+            self.assertFalse(any("CISCO12_RELOAD_IN" in e for e in errors), errors)
+
+    def test_a_push_is_refused_when_the_timer_is_off(self):
+        # Every change is undone by the switch itself unless the agent confirms it: with CISCO12_RELOAD_IN=0
+        # nothing undoes a change that cuts the agent off, so nothing is sent, not even the config session.
         s = Switch()
         b = self.backend(s, CISCO12_APPLY="1", CISCO12_RELOAD_IN="0")
         b.read_config()
         b._cfg = SYSTEM_CFG
+        typed_before = list(s.typed)
         got = b.push(self.want(), b._live)
-        self.assertIs(got, True)
-        # CISCO12_RELOAD_IN is 0: no timer, so nothing to arm and nothing to cancel.
-        self.assertFalse([t for t in s.typed if t.startswith("reload")])
+        self.assertIs(got, False)
+        self.assertEqual(typed_before, s.typed)
 
     # --- what the review of 2026-12-25 found -----------------------------------------------------------
     def test_the_deadman_timer_is_on_by_default(self):

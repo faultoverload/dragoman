@@ -520,6 +520,12 @@ class Cisco12Backend(PolledBackend):
                 log.info("cisco12: would send: %s", line)
             log.info("cisco12: dry run, nothing sent to %s (CISCO12_APPLY is not set)", self.host)
             return True
+        if not self.reload_in:
+            # Every change is undone by the switch itself (`reload in`, into the saved config) unless the agent
+            # confirms it. With the timer off nothing undoes a change that cuts the agent off: nothing is sent.
+            log.info("cisco12: REFUSED on %s: the dead-man timer is off (CISCO12_RELOAD_IN=0), so nothing is sent; "
+                     "set CISCO12_RELOAD_IN to a number of minutes", self.host)
+            return False
         blocks, notes = self._blocks(want)
         for n in notes:
             log.info("cisco12: %s", n)

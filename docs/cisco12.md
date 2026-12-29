@@ -534,7 +534,8 @@ talk to. That is the one failure the operator has to be in the room for. What to
    push that cut the agent off disappears on its own. Nothing has to be done, but **do not power-cycle the switch
    before the timer has fired**: a power cycle loses the running config the same way, without the timer's countdown
    to tell the operator when it is safe.
-2. **If the timer is not armed** (`CISCO12_RELOAD_IN=0`, set on purpose), the switch is still running the pushed config
+2. **If the timer is not armed** (the agent refuses to push with `CISCO12_RELOAD_IN=0`, so this is a timer that was cancelled or a
+   reload that did not happen), the switch is still running the pushed config
    and the house may be on it. Go to the **console** — the cable on the front of the switch, not SSH. From the
    console the switch is reachable whatever the VLANs and the trunks say.
 3. **At the console, undo the push.** The switch's own rollback is the `no` form of what was written

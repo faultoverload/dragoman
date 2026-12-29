@@ -657,8 +657,9 @@ SPEC = [
             "`1` runs `write memory` after a push the switch took without an error; `0` changes the running "
             "config only, and the change is lost when the switch reboots."),
     Setting("CISCO12_RELOAD_IN", "10", "cisco12", integer(0),
-            "Minutes after which the switch reloads itself if the agent cannot reach it after a push. `0` turns "
-            "it off; the agent's own `reload in` is undone once it has read the switch back."),
+            "Minutes after which the switch reloads itself if the agent cannot reach it after a push. Required with "
+            "`CISCO12_APPLY=1`: with `0` nothing is pushed. The agent's own `reload in` is undone once it has read "
+            "the switch back."),
     Setting("CISCO12_OVERRIDE", "0", "cisco12", flag,
             "`1` lets the agent push over a change that was made to the switch by hand, and shut a port that "
             "has a neighbour behind it. `0` refuses both. The default is `0`: the switch carries the house, "
@@ -811,6 +812,9 @@ def validate(env):
             errors.append("RTLP_UPLINK: required with RTLP_APPLY=1 (nothing on the switch undoes a change that cuts the agent off)")
         if env.get("RTLP_READ_ONLY") == "1":
             errors.append("RTLP_APPLY=1: not possible with RTLP_READ_ONLY=1")
+    if backend == "cisco12" and env.get("CISCO12_APPLY") == "1" and not int(env.get("CISCO12_RELOAD_IN", "10") or 0):
+        errors.append("CISCO12_RELOAD_IN: required with CISCO12_APPLY=1 (nothing on the switch undoes a change that "
+                      "cuts the agent off); a number of minutes, 10 by default")
     if backend == "cisco12" and env.get("CISCO12_APPLY") == "1" and not env.get("CISCO12_WRITE_PORTS"):
         warnings.append("CISCO12_WRITE_PORTS unset: a config may change any port the guard does not protect; name the one "
                         "spare port for the first change")
