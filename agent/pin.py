@@ -28,6 +28,12 @@ import time
 import urllib.request
 
 import asyncssh
+import asyncssh.connection as _asyncssh_connection
+
+# The SG300 (and possibly the 3750G) answers a channel open with a maximum packet size of 128 bytes. asyncssh refuses
+# anything under 1 KiB ("Invalid maximum packet size"), which OpenSSH accepts. Found on the real switch on 2026-12-28.
+if getattr(_asyncssh_connection, "_MIN_ACCEPTED_MAX_PKTSIZE", 0) > 128:
+    _asyncssh_connection._MIN_ACCEPTED_MAX_PKTSIZE = 128
 
 log = logging.getLogger("dragoman.pin")
 LOUD_EVERY = 300   # seconds between repeats of the same mismatch error (each read would log it otherwise)

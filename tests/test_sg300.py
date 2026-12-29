@@ -541,3 +541,29 @@ class Garbled(unittest.TestCase):
         with self.assertRaises(ConnectionError):
             b.read_state()
 
+
+class NamedVlansTest(unittest.TestCase):
+    """The VLANs the controller's config names are the ids in `switch.vlan.<index>.id=<id>`, not the indexes."""
+
+    def named(self, cfg):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(
+                os.environ, {"SG300_HOST": "127.0.0.1", "SG300_USER": "u", "SG300_PW": "p"}):
+            b = sg300.Sg300Backend(d)
+        b._cfg = cfg
+        return b._named_vlans()
+
+    def test_the_id_is_taken_and_not_the_index(self):
+        # Found on a real SG300-10PP: indexes 2, 3 and 4 held VLANs 20, 30 and 40, and the plan was to delete the
+        # VLANs 20, 30 and 40 and to create 2, 3 and 4. The emulator's recordings had index and id alike.
+        cfg = "".join(f"switch.vlan.{i}.id={v}\nswitch.vlan.{i}.status=enabled\n"
+                      for i, v in ((1, 1), (2, 20), (3, 30), (4, 40)))
+        self.assertEqual(self.named(cfg), {1, 20, 30, 40})
+
+    def test_a_disabled_entry_and_an_id_out_of_range_are_left_out(self):
+        cfg = ("switch.vlan.1.id=1\nswitch.vlan.2.id=20\nswitch.vlan.2.status=disabled\n"
+               "switch.vlan.3.id=5000\nswitch.vlan.4.id=40\n")
+        self.assertEqual(self.named(cfg), {1, 40})
+
+    def test_a_config_with_no_vlans_names_none(self):
+        self.assertIsNone(self.named("switch.port.1.name=x\n"))
+

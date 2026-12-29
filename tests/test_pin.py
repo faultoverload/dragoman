@@ -195,3 +195,11 @@ class TLSPinTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SmallPacketTest(unittest.TestCase):
+    def test_a_switch_that_opens_a_channel_with_128_byte_packets_is_accepted(self):
+        # Found on a real SG300 (and read on a 3750G): it answers the channel open with a maximum packet size of 128
+        # bytes, which asyncssh refuses ("Invalid maximum packet size") below 1 KiB and OpenSSH accepts.
+        import asyncssh.connection
+        self.assertLessEqual(asyncssh.connection._MIN_ACCEPTED_MAX_PKTSIZE, 128)

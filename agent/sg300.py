@@ -597,9 +597,16 @@ class Sg300Backend(PolledBackend):
 
     def _named_vlans(self):
         """The VLANs the controller's config names, or None when it names no VLAN at all."""
+        # `switch.vlan.<N>.id=<VLAN>`: N is the controller's own index of the entry, the value is the VLAN id. This
+        # used to add N (found on the real switch, 2026-12-28: VLANs 20/30/40 read as 2/3/4 and the plan proposed
+        # deleting 20, 30 and 40 and creating 2, 3 and 4; the guard refused it).
+        cfg = self._cfg or ""
         numbers = set()
-        for m in re.finditer(r"^\s*switch\.vlan\.(\d+)\.id\s*=", self._cfg or "", re.M):
-            numbers.add(int(m[1]))
+        for m in re.finditer(r"^\s*switch\.vlan\.(\d+)\.id\s*=\s*(\d+)\s*$", cfg, re.M):
+            if re.search(rf"^\s*switch\.vlan\.{m[1]}\.status\s*=\s*disabled\s*$", cfg, re.M):
+                continue
+            if 1 <= int(m[2]) <= 4094:
+                numbers.add(int(m[2]))
         return numbers or None
 
     def _membership_ports(self):

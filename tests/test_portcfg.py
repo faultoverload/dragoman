@@ -118,6 +118,13 @@ class DiffTest(unittest.TestCase):
     def test_all_vlans_with_no_list_is_not_harmless(self):
         self.assertFalse(self.one(Port(), Port(tagged=ALL))[0][2])
 
+    def test_every_vlan_wanted_on_a_port_the_switch_limits_is_found_and_not_harmless(self):
+        # Found on a real 3750G: a controller that wants every VLAN on a trunk the switch limits to a list raised a
+        # TypeError (a set minus the string that names "all"), and the whole check failed. Upstream has fixed it.
+        found = self.one(Port(tagged=ALL), Port(tagged=frozenset({20, 30, 40})), {1, 20, 30, 40}, frozenset({1, 20, 30, 40}))
+        self.assertEqual([(i, h) for i, _, h in found], [(1, False)])
+        self.assertEqual(found[0][1], f"tagged VLANs 20,30,40, wanted {ALL}")
+
     def test_a_port_off_on_both_sides_carries_nothing(self):
         found = self.one(Port(enabled=False, tagged=frozenset({20})), Port(enabled=False, native=None, name="x"), {1, 20})
         self.assertEqual({h for *_, h in found}, {True})
