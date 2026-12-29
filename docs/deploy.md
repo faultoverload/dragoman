@@ -293,6 +293,7 @@ the two differ or when the code reads a variable that is not in it.
 | `TPLINK_PEER_INDEX` | unset | tplink | Peer interface index. |
 | `TPLINK_PEER_NAME` | unset | tplink | Exact peer ifName, checked at each read. |
 | `TPLINK_PEER_ALIAS` | unset | tplink | Optional expected peer ifAlias. |
+| `TPLINK_LOCAL_SAMPLES` | `0` | tplink | Write latest.json and rotating history.jsonl on the v2 driver. |
 | `TPLINK_TRAFFIC_ESTIMATE` | `0` | tplink | Estimate access port octets from peer counters on the v2 driver. |
 | `TPLINK_TRAFFIC_WINDOW` | `300` | tplink | Rolling window in seconds. |
 | `TPLINK_HOST` | required | tplink | The switch's management address. |

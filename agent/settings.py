@@ -452,6 +452,7 @@ SPEC = [
     Setting("TPLINK_PEER_INDEX", None, "tplink", integer(1, 2147483647), "Peer interface index."),
     Setting("TPLINK_PEER_NAME", None, "tplink", None, "Exact peer ifName, checked at each read."),
     Setting("TPLINK_PEER_ALIAS", None, "tplink", None, "Optional expected peer ifAlias."),
+    Setting("TPLINK_LOCAL_SAMPLES", "0", "tplink", flag, "Write latest.json and rotating history.jsonl on the v2 driver."),
     Setting("TPLINK_TRAFFIC_ESTIMATE", "0", "tplink", flag, "Estimate access port octets from peer counters on the v2 driver."),
     Setting("TPLINK_TRAFFIC_WINDOW", "300", "tplink", integer(60, 1800), "Rolling window in seconds."),
     Setting("TPLINK_HOST", None, "tplink", host, "The switch's management address.", required=True),

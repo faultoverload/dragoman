@@ -119,3 +119,43 @@ class LegacyTest(unittest.TestCase):
             path.write_text("first\n")
             with self.assertRaises(ValueError):
                 tplink.login()
+
+    def test_local_samples_are_opt_in(self):
+        switch = self.backend()
+        with patch.dict(os.environ, {}, clear=True):
+            switch.telemetry(self.rows)
+            self.assertFalse(list(switch.root.iterdir()))
+            os.environ["TPLINK_LOCAL_SAMPLES"] = "1"
+            switch.telemetry(self.rows)
+            self.assertEqual({p.name for p in switch.root.iterdir()}, {"latest.json", "history.jsonl"})
+
+    def test_peer_gap_repeats_totals(self):
+        switch = self.backend()
+        first = {"time": 1, "rx_bytes": 100, "tx_bytes": 200}
+        last = {"time": 90, "rx_bytes": 3000, "tx_bytes": 5000}
+        with (
+            patch.dict(os.environ, {"TPLINK_PEER": "peer.example", "TPLINK_TRAFFIC_ESTIMATE": "1"}, clear=True),
+            patch.object(traffic, "peer", side_effect=[OSError(), first, OSError(), last]),
+            self.assertLogs(v.log),
+        ):
+            for expected in [None, 100, 100, 3000]:
+                rows, _ = v.read_ports(pages().__getitem__)
+                switch.telemetry(rows)
+                self.assertEqual(rows[2].get("rx_bytes"), expected)
+                if expected is not None:
+                    self.assertEqual(rows[2]["tx_bytes"], 5000 if expected == 3000 else 200)
+                self.assertEqual(rows[0].get("rx_bytes", 0), 0)
+            self.assertEqual([p.name for p in switch.root.iterdir()], ["estimates.json"])
+
+    def test_bad_estimates_recover(self):
+        path = self.root / "estimates.json"
+        sample = {"time": 1, "rx_bytes": 100, "tx_bytes": 200}
+        for data in (b"{", b"[]", b"null", b"\xff", b'{"uplink":3,"totals":[1]}'):
+            path.write_bytes(data)
+            with self.assertLogs(traffic.log) as caught:
+                traffic.update(self.rows, None, path, v.save, 3)
+                traffic.update(self.rows, None, path, v.save, 3)
+                traffic.update(self.rows, sample, path, v.save, 3)
+            self.assertEqual(len(caught.output), 1)
+            self.assertTrue(traffic.valid_state(json.loads(path.read_text())))
+            self.assertEqual(self.rows[0]["rx_bytes"], 0)

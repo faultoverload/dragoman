@@ -16,7 +16,9 @@ point `TPLINK_LOGIN_FILE` at a private, read-only file containing the username a
 separate lines. Use only one login method. Never add that file to a build context.
 
 The agent polls every 30 seconds. UniFi gets link, speed, duplex, packet and error counters.
-There is no per-port client discovery. Local samples include packet rates and error deltas. History rotates once at about 4 MB. Treat the entire
+There is no per-port client discovery. Local sample files are off by default.
+Set `TPLINK_LOCAL_SAMPLES=1` for `latest.json` and `history.jsonl`, including packet rates
+and error deltas. History rotates once at about 4 MB. Treat the entire
 `STATE_DIR/sg1024de-v2` directory as sensitive, including backups and history.
 
 ## Optional traffic counters
@@ -46,7 +48,10 @@ The rolling window defaults to 300 seconds
 (`TPLINK_TRAFFIC_WINDOW`, 60 to 1800). Each direction uses the corresponding ratio of
 uplink byte and packet deltas. For example, access RX uses uplink TX. The agent bounds
 increments by link speed, persists totals, and skips gaps, resets and speed transitions.
-Missing peer samples suspend accumulation. The uplink never gets estimated counters.
+A failed peer read repeats the last measured uplink totals in memory while the link
+is up. It suspends estimation until two fresh samples arrive. Estimation stores totals in
+`estimates.json` independently of local sampling. A damaged state file resets estimates
+to zero with a warning. The uplink never gets estimated counters.
 
 UniFi displays estimates in the same fields as measured bytes. Traffic between access ports,
 multicast replication and differences in packet size can skew both totals and rates.
@@ -56,7 +61,7 @@ Leave estimation off for accounting or where estimated values could be misleadin
 
 The driver polls the byte counters every 30 seconds. Informs can arrive more often.
 Controllers that compute their own rates between informs may show zero on a repeated sample
-and a spike on the next fresh sample. Compare totals over several polls. The local
+and a spike on the next fresh sample. Compare totals over several polls. When enabled,
 `latest.json` reports peer Mbps over the actual sampling interval when available.
 
 The split tables were checked on a TL-SG1024DE v2 running 1.0.1 Build 20151221.

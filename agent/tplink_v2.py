@@ -96,6 +96,7 @@ class LegacySwitch(polled.PolledBackend):
         super().__init__(state_dir, mac, host, [f"port{i}" for i in PORTS], uplink, False, False, "")
         self.root = Path(state_dir) / "sg1024de-v2"
         self.root.mkdir(mode=0o700, exist_ok=True)
+        self.last_uplink = None
         self.web = self.web_class(host, int(os.environ.get("TPLINK_PORT", "80")), *tplink.login())
 
     def read_state(self):
@@ -120,13 +121,19 @@ class LegacySwitch(polled.PolledBackend):
         if os.environ.get("TPLINK_PEER") and up["up"]:
             try:
                 snmp = traffic.peer(up["speed"])
-                up.update(rx_bytes=snmp["rx_bytes"], tx_bytes=snmp["tx_bytes"])
+                self.last_uplink = {k: snmp[k] for k in ("rx_bytes", "tx_bytes")}
             except (OSError, KeyError, ValueError, subprocess.TimeoutExpired):
                 log.warning("uplink counters unavailable")
+            # Repeat totals for UniFi only. The estimator must see the gap.
+            if self.last_uplink is not None:
+                up.update(self.last_uplink)
+        else:
+            self.last_uplink = None
         try:
             if traffic.enabled():
                 traffic.update(rows, snmp, self.root / "estimates.json", save, self.uplink)
-            self.record_sample(rows, snmp)
+            if os.environ.get("TPLINK_LOCAL_SAMPLES") == "1":
+                self.record_sample(rows, snmp)
         except (ValueError, KeyError, IndexError, TypeError, AttributeError, OSError):
             log.warning("legacy telemetry unavailable")
 

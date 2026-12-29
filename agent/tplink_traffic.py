@@ -1,9 +1,11 @@
 """Estimated byte counters on access ports only, using matched uplink samples."""
 
 import json
+import logging
 import math
 import os
 
+log = logging.getLogger("dragoman.tplink_traffic")
 SIDES = ("rx", "tx")
 MOD = 2**32
 
@@ -84,13 +86,64 @@ def publish(rows, state):
         rows[i].update(rx_bytes=pair[0], tx_bytes=pair[1])
 
 
+def valid_state(state):
+    """Check the persisted fields used by step() and publish() before consuming any totals."""
+
+    def counts(values, size):
+        return (
+            isinstance(values, list)
+            and len(values) == size
+            and all(type(n) is int and 0 <= n < 2**64 for n in values)
+        )
+
+    def positive(n):
+        return type(n) in (float, int) and 0 < n < 1e12
+
+    if not isinstance(state, dict) or state.get("uplink") not in range(1, 25):
+        return False
+    totals = state.get("totals")
+    if not isinstance(totals, list) or len(totals) != 23 or not all(counts(pair, 2) for pair in totals):
+        return False
+    last = state.get("last")
+    if last is not None:
+        if not isinstance(last, dict) or not positive(last.get("t")) or not counts(last.get("octets"), 2):
+            return False
+        ports = last.get("ports")
+        if not isinstance(ports, list) or len(ports) != 24 or not all(counts(p, 3) for p in ports):
+            return False
+    history = state.get("history")
+    return isinstance(history, list) and all(
+        isinstance(h, list)
+        and len(h) == 4
+        and positive(h[0])
+        and positive(h[1])
+        and counts(h[2], 2)
+        and counts(h[3], 2)
+        for h in history
+    )
+
+
+def load_state(path, save):
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if state == {} or valid_state(state):
+            return state
+    except FileNotFoundError:
+        return {}
+    except (ValueError, RecursionError):
+        pass
+    log.warning("invalid estimates.json, restarting access totals from zero")
+    save(path, {})
+    return {}
+
+
 def update(rows, snmp, path, save, uplink):
     # Keep the uplink last in the private sampling format only.
     by_port = {r["port_idx"]: r for r in rows}
     if set(by_port) != set(range(1, 25)) or uplink not in by_port or len(rows) != 24:
         raise ValueError("invalid port table")
     rows = [by_port[i] for i in sorted(by_port) if i != uplink] + [by_port[uplink]]
-    state = json.loads(path.read_text()) if path.exists() else {}
+    state = load_state(path, save)
     if state.get("uplink") != uplink:
         state = {}
     if snmp is not None:
