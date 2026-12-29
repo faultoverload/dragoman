@@ -1,55 +1,61 @@
-"""The atomic apply: commit-confirm, verify, confirm, save.
+"""The atomic apply: precheck, arm the revert, commit, verify, confirm.
 
 This is the write path, and it is the only place in the EdgeOS backend that can change the router. It
 is written for the one device the owner has: the EdgeRouter Lite is the house's only router and its WAN
 edge, so a change that takes the management access away takes the whole house offline and cannot be
 fixed from outside (the WAN is assumed unreachable).
 
-**The shape of it.** The EdgeOS configuration is changed in a transaction that the router itself undoes:
+**What the router's revert is** (read off an EdgeOS 3.0.1 router, `/opt/vyatta/sbin/vyatta-config-mgmt.pl`): the
+configuration wrapper has no `commit-confirm`; the CLI's one is `vyatta-config-mgmt.pl --action commit-confirm`,
+which copies the SAVED boot config aside and schedules an `at` job that writes it back and REBOOTS the router
+unless `--action confirm` removes the job first. So the revert is a reboot into the saved configuration, and a push
+starts only when the saved configuration is the running one.
+
+**The shape of it.**
 
     sg vyattacfg -c "bash -s" <<'EOS'
-    /opt/vyatta/sbin/vyatta-cfg-cmd-wrapper begin
-    /opt/vyatta/sbin/vyatta-cfg-cmd-wrapper set interfaces ethernet eth1 vif 20 address '10.0.2.2/25'
+    cw begin
+    cw set interfaces ethernet eth1 vif 20 address '10.0.2.2/25'
     ...
-    /opt/vyatta/sbin/vyatta-cfg-cmd-wrapper commit-confirm 5
+    echo y | vyatta-config-mgmt.pl --action commit-confirm --minutes 5      # arm, and check that it is armed
+    cw commit                                                               # refused: take the timer off again
+    cw end
     EOS
 
-`commit-confirm 5` commits the change and, unless it is confirmed within five minutes, the router
-goes back to the configuration it had before. The agent then checks that the router still works:
+The revert is armed BEFORE the commit, so there is no moment in which the change is live and nothing would undo
+it. The agent then checks that the router still works:
 
   1. **The management session.** A new SSH session to the router, over the management address, with
      the agent's own key. This is the check that matters most: if the change broke the management
      access, the router undoes the change by itself and the house comes back.
   2. **A ping of the WAN gateway.** The router pings the gateway its default route points at. This is
      the router's own way out; a change that broke it shows here.
-  3. **A DNS lookup through the router.** The router resolves a name with its own resolver. This is
+  3. **A DNS lookup through the router.** The router asks its own resolver for a name. This is
      the check that the DNS forwarding still works.
 
 All three must pass. If any of them fails, the agent sends nothing more: the router's own timer undoes
-the change, and the push is reported as not confirmed. The agent never sends a `confirm` it has not
+the change, and the push is reported as not confirmed. The agent never confirms a change it has not
 earned.
 
-**Only then**: `confirm` (which tells the router the change may stay) and then `save` (which writes it
-to the router's boot configuration). The save is the last step, because a saved change survives a
-reboot, and an unsaved one does not: if the router is power-cycled before the save, it comes back with
-the configuration it had.
+**Only then**: the confirm (which removes the scheduled revert, and is only sent while it is still scheduled). The
+agent does not save: an unsaved change does not survive a reboot, the operator saves it, and the next push is refused
+until the saved configuration is the running one again.
 
 **The details that matter.**
 
   * **`sg vyattacfg`.** The configuration is changed with `sg vyattacfg -c "bash -s"`, not as the
     agent's own user. The primary group must be `vyattacfg`, or the files the transaction writes belong
     to the wrong group and no other administrator can change them afterwards.
-  * **`vyatta-cfg-cmd-wrapper`.** Every step is a call to the wrapper: `begin`, `set`, `delete`,
-    `commit-confirm`, `confirm`, `save`, `end`. Each `set` is guarded: `|| { cw end; exit 2; }`, so a
-    failed step ends the transaction and the push stops there instead of committing half of it.
-  * **`save` for a non-root user.** The plain `save` needs root. A user who is not root saves with
-    `/opt/vyatta/sbin/vyatta-save-config.pl`, which asks for the password on the terminal. The agent
-    cannot type a password into the router's terminal, so the save is left to the operator: the agent
-    says the change is committed and confirmed, and that the operator has to save it.
+  * **The wrapper's commands.** `begin`, `set`, `delete`, `commit`, `end` (EdgeOS 3.0.1 has no `commit-confirm`,
+    `confirm` or `compare` in it). Each `set` is guarded: `|| { cw end; exit 2; }`, so a failed step ends the
+    transaction and the push stops there instead of committing half of it. Every other step that can fail is guarded
+    the same way, with its own exit status (`EXIT_*`).
+  * **The commands the session sends** (`exec_line`) are the scripts, `show version` (through the operational
+    wrapper), `ping -c` and `host`. EdgeOS has no `nslookup`, and its operational wrapper refuses `ping`.
 
-**Nothing here has run against a real router.** The command sets are checked against the recorded
-transcript fake and against the parser in agent/edgeos_config.py; see the card's notes for what is
-UNPROVEN-ON-HARDWARE.
+**What ran on a real router (2026-12-29):** the session, the `sg vyattacfg` script path, the three verification
+commands and the precheck. **Not yet:** the arming, a commit and the revert itself (`tools/edgeos-revert-test.py`,
+stage 1b of `docs/edgeos-rollout.md`).
 """
 
 import asyncio
@@ -67,6 +73,16 @@ WRAPPER = "/opt/vyatta/sbin/vyatta-cfg-cmd-wrapper"
 CONFIG_GROUP = "vyattacfg"
 # The script that saves the configuration for a user who is not root.
 SAVE_SCRIPT = "/opt/vyatta/sbin/vyatta-save-config.pl"
+# The router's own commit-confirm. The cfg-cmd-wrapper has no `commit-confirm` and no `confirm` (read off the
+# router, EdgeOS 3.0.1: begin end discard set delete deactivate activate show comment commit save load
+# rule-rename move), so the timer is armed with this script, which is what the `commit-confirm` of the CLI runs.
+# `--action commit-confirm` copies the SAVED boot config (/config/config.boot) aside and schedules an `at` job
+# that writes it back and REBOOTS the router; `--action confirm` removes the job.
+CONFIG_MGMT = "/opt/vyatta/sbin/vyatta-config-mgmt.pl"
+# The file the pending job's number is kept in: it is there while a revert is scheduled.
+CONFIRM_JOB = "/var/run/confirm.job"
+# The saved configuration, and the operational command that prints the running one.
+BOOT_CONFIG = "/config/config.boot"
 
 # How long the router waits before it undoes the change on its own, in minutes. The agent confirms it
 # well inside this window.
@@ -92,8 +108,8 @@ _now = time.monotonic
 # The commands the verification may run. They are on their own list, separate from the read list, and
 # they are the only commands that are not reads.
 VERIFY_COMMANDS = (
-    "ping count 3 <gateway>",
-    "nslookup <name>",
+    "ping -c 3 -W 2 <gateway>",
+    "host -W 5 <name> 127.0.0.1",
 )
 
 
@@ -122,31 +138,83 @@ class NotConfirmed(Exception):
 
 # --- the command sets ---------------------------------------------------------------------------------------
 
+def _script(lines):
+    """A script for `sg vyattacfg -c "bash -s"`: the `cw` function, then the lines."""
+    return "\n".join(["cw() { %s \"$@\"; }" % WRAPPER] + list(lines)) + "\n"
+
+
+# Exit statuses of the scripts below. The agent reads them; a status that is not 0 is never a success.
+EXIT_SET_REFUSED = 2        # the router refused a `set` or `delete`: nothing was committed
+EXIT_NOT_ARMED = 3          # the revert timer could not be armed: nothing was committed
+EXIT_COMMIT_REFUSED = 4     # the router refused the commit: the timer was taken off again
+EXIT_PENDING = 5            # a revert is already scheduled: nothing was done
+EXIT_NOT_SAVED = 6          # the saved configuration differs from the running one: nothing was done
+
+
+def precheck_script():
+    """The script that says whether a push may start. Nothing in it changes the router.
+
+    The router's revert is a REBOOT INTO THE SAVED CONFIGURATION (`CONFIG_MGMT`), so a push is only safe to
+    arm when the saved configuration IS the running one: otherwise the revert would also throw away whatever
+    was changed and not saved before. It also refuses while another revert is scheduled.
+
+    The two are compared as the router prints them, without the comments and the blank lines.
+    """
+    return _script([
+        f"[ ! -e {CONFIRM_JOB} ] || {{ echo 'a revert is already scheduled on the router'; exit {EXIT_PENDING}; }}",
+        "norm() { grep -v '^/\\*' | sed 's/[[:space:]]*$//' | grep -v '^$'; }",
+        f"saved=$(norm < {BOOT_CONFIG}) || exit {EXIT_NOT_SAVED}",
+        f"running=$({OP_WRAPPER} show configuration | norm) || exit {EXIT_NOT_SAVED}",
+        '[ -n "$running" ] || { echo "the running configuration could not be read"; exit %d; }' % EXIT_NOT_SAVED,
+        '[ "$saved" = "$running" ] || { echo "the saved configuration differs from the running one"; '
+        f"exit {EXIT_NOT_SAVED}; }}",
+        "echo ok",
+    ])
+
+
 def wrapper_script(commands, minutes=COMMIT_MINUTES):
     """The whole transaction as the shell script the router runs.
 
-    The script is what `sg vyattacfg -c "bash -s"` reads. It opens the transaction with `begin`, does
-    the work with `set` and `delete`, commits with `commit-confirm`, and ends with `end`.
+    The script is what `sg vyattacfg -c "bash -s"` reads. In order:
 
-    Every `set` and every `delete` is guarded: if the wrapper fails, the transaction is ended and the
-    script exits with 2, so a half-applied change is never committed.
+      1. `begin` opens the transaction, and every `set` and `delete` is guarded: if the router refuses one,
+         the transaction is ended and the script exits with 2, so a half-applied change is never committed;
+      2. the revert is ARMED (`CONFIG_MGMT --action commit-confirm`): the router will reboot into its saved
+         configuration in `minutes` minutes unless the change is confirmed. It is armed BEFORE the commit, so
+         there is no moment in which the change is live and nothing would undo it, and it is checked to be
+         armed (the script answers "Another confirm is pending" with a status of 0 when it did not arm);
+      3. `commit`; a refused commit takes the timer off again and exits with 4;
+      4. `end`.
+
+    The scripts exit status is its last command's, so every step that can fail is guarded: without that a
+    refused step followed by `cw end`, which succeeds, would be read as a success.
     """
-    lines = ["cw() { %s \"$@\"; }" % WRAPPER, "cw begin"]
+    lines = ["cw begin || exit %d" % EXIT_SET_REFUSED]
     for command in commands:
         # The command is `set ...` or `delete ...`: the guard is the same for both.
-        lines.append(f"cw {command} || {{ cw end; exit 2; }}")
-    # The commit is guarded like every other step: the script's exit status is the status of its last
-    # command, and without the guard a refused `commit-confirm` would end in `cw end`, which succeeds, and the
-    # agent would read an exit status of 0 for a transaction that committed nothing.
-    lines.append(f"cw commit-confirm {minutes} || {{ cw end; exit 3; }}")
+        lines.append(f"cw {command} || {{ cw end; exit {EXIT_SET_REFUSED}; }}")
+    lines.append(f"[ ! -e {CONFIRM_JOB} ] || {{ cw end; exit {EXIT_PENDING}; }}")
+    # `echo y`: the script asks "Proceed?" and must not read the rest of this script from stdin.
+    lines.append(f"echo y | {CONFIG_MGMT} --action commit-confirm --minutes {minutes} >/dev/null "
+                 f"|| {{ cw end; exit {EXIT_NOT_ARMED}; }}")
+    lines.append(f"[ -e {CONFIRM_JOB} ] || {{ cw end; exit {EXIT_NOT_ARMED}; }}")
+    lines.append(f"cw commit || {{ {CONFIG_MGMT} --action confirm; cw end; exit {EXIT_COMMIT_REFUSED}; }}")
     lines.append("cw end")
-    return "\n".join(lines) + "\n"
+    return _script(lines)
 
 
 def confirm_script():
-    """The script that confirms the committed change: the router keeps it."""
-    lines = ["cw() { %s \"$@\"; }" % WRAPPER, "cw begin", "cw confirm || { cw end; exit 3; }", "cw end"]
-    return "\n".join(lines) + "\n"
+    """The script that confirms the committed change: the router's scheduled revert is removed.
+
+    It confirms only a revert that is still scheduled: `--action confirm` answers "No confirm pending" with a
+    status of 0 when the job has already run, which would read as a confirmed change on a router that is
+    rebooting into its saved configuration. The job file is checked before and after.
+    """
+    return _script([
+        f"[ -e {CONFIRM_JOB} ] || {{ echo 'no revert is scheduled: it has already run'; exit {EXIT_NOT_ARMED}; }}",
+        f"{CONFIG_MGMT} --action confirm || exit {EXIT_NOT_ARMED}",
+        f"[ ! -e {CONFIRM_JOB} ] || {{ echo 'the revert is still scheduled'; exit {EXIT_NOT_ARMED}; }}",
+    ])
 
 
 def save_script():
@@ -176,40 +244,83 @@ def delete_command(path):
 
 # --- the session ---------------------------------------------------------------------------------------------
 
+# The operational-mode wrapper: `show` and `ping` are its commands, not the shell's.
+OP_WRAPPER = "/opt/vyatta/bin/vyatta-op-cmd-wrapper"
+# The shell the transaction script is fed to, as the group the configuration files must belong to.
+SCRIPT_SHELL = f'sg {CONFIG_GROUP} -c "bash -s"'
+
+
+def exec_line(command):
+    """What the router is asked to run for one command of the apply step: (the command line, its stdin).
+
+    The apply step builds three kinds of command and nothing else:
+
+      * the transaction and confirm scripts (`wrapper_script`, `confirm_script`), which start with the `cw`
+        function and are fed to `sg vyattacfg -c "bash -s"` on stdin;
+      * `show version`, an operational-mode command, which goes through the operational wrapper;
+      * `ping` and `host`, which are ordinary programs (checked on EdgeOS 3.0.1: the operational wrapper
+        answers `ping` with "Invalid command", and `nslookup` is not installed, `host` is).
+
+    Anything else is refused: this session can change the router, so it only sends what the apply step builds.
+    """
+    if command.startswith("cw() {"):
+        return SCRIPT_SHELL, command
+    word = command.split(" ", 1)[0]
+    if word == "show":
+        return f"{OP_WRAPPER} {command}", None
+    if word in ("ping", "host"):
+        return command, None
+    raise ValueError(f"not a command the apply step builds: {command[:40]!r}")
+
+
 class Session:
-    """One SSH session on the router, for the write path.
+    """The SSH login of the write path.
 
     The session is separate from the read session of agent/edgeos.py: the read session's command
     allow-list has no write command on it at all, and a write must never be sent through it.
 
-    `run` runs one shell command and gives back its output. `group` is the primary group of the
-    session's user: it must be `vyattacfg`, or the files the transaction writes belong to the wrong
-    group.
+    `run` runs one command of the apply step over an exec channel (see `exec_line`) and gives back
+    (stdout, stderr, exit status). `group` is the primary group the transaction needs: `vyattacfg`, or the
+    files the transaction writes belong to the wrong group.
     """
 
     def __init__(self, conn, group=None):
         self.conn = conn
         self.group = group
-        self._session = None
 
     async def __aenter__(self):
-        self._session = await self.conn.create_process(term_type="vt100", term_size=(200, 0),
-                                                        errors="replace")
         return self
 
     async def __aexit__(self, *exc):
-        if self._session is not None:
-            self._session.close()
-            self._session = None
+        return False
 
     async def run(self, command, timeout=COMMIT_TIMEOUT):
-        """The output of one command. The command is not checked against the read allow-list: this is
-        the write session, and the commands here are the ones the apply step builds."""
-        out = await self._session.run(command, check=False, timeout=timeout)
+        line, stdin = exec_line(command)
+        out = await self.conn.run(line, input=stdin, check=False, timeout=timeout, encoding="utf-8", errors="replace")
         return out.stdout or "", out.stderr or "", out.exit_status
 
 
 # --- the apply steps -----------------------------------------------------------------------------------------
+
+_TRANSACTION_EXIT = {
+    EXIT_SET_REFUSED: "a set or delete was refused; nothing was committed",
+    EXIT_NOT_ARMED: "the revert could not be armed; nothing was committed",
+    EXIT_COMMIT_REFUSED: "the commit was refused; the revert was taken off again",
+    EXIT_PENDING: "a revert is already scheduled; nothing was done",
+}
+
+
+def _precheck_reason(status, out, err):
+    """Why the precheck said no, in words for the log."""
+    if status == EXIT_PENDING:
+        return ("a revert is already scheduled on the router (/var/run/confirm.job): a push is not started over "
+                "it. Confirm it or let it run first.")
+    if status == EXIT_NOT_SAVED:
+        return ("the router's saved configuration is not its running configuration, and the router's revert is a "
+                "reboot into the SAVED one, which would throw the difference away: save the running configuration "
+                "(`save` in configure mode, on the console) and try again. " + (out or err or "").strip()[:200])
+    return f"the precheck failed (status {status}): {(err or out or '').strip()[:200]}"
+
 
 class Applier:
     """Applies a set of changes to the router, atomically.
@@ -257,7 +368,7 @@ class Applier:
         if self.gateway:
             try:
                 async with self.session_factory() as session:
-                    out, err, status = await session.run(f"ping count 3 {self.gateway}", timeout=30)
+                    out, err, status = await session.run(f"ping -c 3 -W 2 {self.gateway}", timeout=30)
                     ok = status == 0 and _ping_received(out) > 0
                     checks.append({"check": "wan_gateway_ping", "ok": ok,
                                    "detail": f"the router pings its gateway {self.gateway}" if ok
@@ -271,8 +382,9 @@ class Applier:
         # 3. A DNS lookup through the router.
         try:
             async with self.session_factory() as session:
-                out, err, status = await session.run(f"nslookup {DNS_PROBE}", timeout=30)
-                ok = status == 0 and ("Address" in (out or "") or "answer" in (out or "").lower())
+                out, err, status = await session.run(f"host -W 5 {DNS_PROBE} 127.0.0.1", timeout=30)
+                # `host` exits 0 for an NXDOMAIN too: the answer is what counts ("localhost. has IPv4 address ...").
+                ok = status == 0 and bool(re.search(r"has (IPv4 |IPv6 )?address", out or ""))
                 checks.append({"check": "dns_lookup", "ok": ok,
                                "detail": f"the router resolves {DNS_PROBE}" if ok
                                else f"the router did not resolve {DNS_PROBE}"})
@@ -299,9 +411,19 @@ class Applier:
             commands.extend(change.commands)
         for path in deletes:
             commands.append(delete_command(path))
+        # Nothing is armed before the router says it is safe to: no revert pending, and the saved configuration
+        # is the running one (the revert is a reboot into the saved configuration).
+        try:
+            async with self.session_factory() as session:
+                out, err, status = await self._run_script(session, precheck_script())
+        except Exception as exc:
+            raise ApplyRefused(f"the router could not be checked before the push: {exc or type(exc).__name__}") from None
+        if status != 0:
+            raise ApplyRefused(_precheck_reason(status, out, err))
         script = wrapper_script(commands, self.minutes)
         started = _now()
-        log.info("edgeos: %d command(s) in one commit-confirm %d", len(commands), self.minutes)
+        log.info("edgeos: %d command(s) in one armed commit, the router reverts in %d minutes unless confirmed",
+                 len(commands), self.minutes)
         try:
             async with self.session_factory() as session:
                 out, err, status = await self._run_script(session, script)
@@ -309,7 +431,7 @@ class Applier:
             raise ApplyRefused(f"the transaction could not be started: {exc or type(exc).__name__}") from None
         if status != 0:
             # The transaction was ended by the guard in the script: nothing was committed.
-            raise ApplyRefused(f"the router refused the change (status {status}): "
+            raise ApplyRefused(f"the router refused the change ({_TRANSACTION_EXIT.get(status, f'status {status}')}): "
                                f"{(err or out or '').strip()[:300]}")
         # The change is committed now, and the router will undo it in `minutes` unless it is confirmed.
         checks = []

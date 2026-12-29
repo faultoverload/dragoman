@@ -106,26 +106,42 @@ start, and the seed is what the drift check compares against: the seed is the co
 controller's view was built from, and the drift check reads the router's configuration again and compares
 it. So the seed is also the **baseline for the drift check of every stage below**.
 
-## Stage 1b: prove the rollback, by hand, before any flag is set
+## Stage 1b: prove the revert on the router, before any flag is set
 
-The whole write path rests on `commit-confirm`, and nothing has run it on this router through the agent. The
-review of 2026-12-25 could not settle whether, when the timer runs out, the router **reverts in place** or **reloads
-into the last saved configuration** (Vyatta-derived systems document the second). The difference is a WAN outage of
-a boot's length, and the loss of every confirmed-but-unsaved change. Find out on purpose, with the serial console
-attached and the family told:
+**What is known (read off the router's own scripts on 2026-12-29):** the router's revert is a **reboot into the
+saved configuration** (`docs/edgeos.md`, "The revert flow"): `vyatta-config-mgmt.pl --action commit-confirm` copies
+`/config/config.boot` aside and schedules an `at` job that writes it back and reboots; `--action confirm` removes
+the job. The wrapper the agent first used has no `commit-confirm` at all, so the agent now arms the router's own
+script before it commits. Two things in that are checked on the real router below: that the arming works the way
+the agent calls it (`echo y |` for the "Proceed?" question), and that the job really fires and the router really
+comes back on its saved configuration.
 
-1. `ssh` in and `configure`. Save first (`save`), so the saved and the running configuration are the same.
-2. Make one harmless change (`set system host-name test-rollback`), then `commit-confirm 2`.
-3. Do **not** confirm. Watch the console for two minutes and write down: does the router reload (how long was the
-   WAN down?), or does the name simply come back? Does `show configuration` still say `test-rollback`?
-4. Make the same change, `commit-confirm 2`, then `confirm` inside the window: does it stay? Then `discard` it
-   and leave the router as you found it.
-5. Check the three commands the verification runs, in the same shell the agent uses:
-   `ssh <router> 'ping count 3 <gateway>'` and `ssh <router> 'nslookup localhost'`. The ping must print a
-   `received` summary; `nslookup` must exist.
+With the serial console attached and the family told:
 
-Write the result into `docs/edgeos.md`, in the "Not settled" paragraph. **Do not set `EDGEOS_APPLY=1` before this
-stage is done.**
+1. **Save the running configuration**, on the console: `configure`, `save`, `exit`. The agent refuses to push while
+   the saved and the running configuration differ (at the time of writing they differ by about fifteen lines: password
+   hashes the router renders again, and a default node), because the revert would throw the difference away.
+2. **The arming, without a change (nothing is committed; costs nothing if it works):**
+
+       python3 tools/edgeos-revert-test.py arm --host <router> --user <agent user> --key <agent key>
+
+   It runs the agent's own precheck, arms a 2-minute revert through the agent's own session, checks that the job
+   file exists, and confirms at once. The last lines must show the job file gone and `atq` empty. If the confirm
+   fails the router reboots in 2 minutes into the configuration you just saved.
+3. **The revert itself, with one harmless change (the router reboots; WAN down for a boot):**
+
+       python3 tools/edgeos-revert-test.py fire --host <router> --user <agent user> --key <agent key>
+
+   It commits `set system host-name revert-test` with a 2-minute revert and does **not** confirm, then polls every
+   10 seconds for 6 minutes. Write down: when the router went down, when it answered again (the WAN outage), and
+   the host name it came back with, which must be the old one. Watch the console as well.
+4. Check the verification commands in the shell the agent uses: `ssh <router> 'ping -c 3 -W 2 <gateway>'` must print a
+   `received` summary, and `ssh <router> 'host -W 5 localhost 127.0.0.1'` must say `has IPv4 address`. (`nslookup` is
+   not installed on EdgeOS, and the operational wrapper refuses `ping`.)
+
+Write the result into `docs/edgeos.md`, in "Still unproven on hardware". **Do not set `EDGEOS_APPLY=1` before steps 2
+and 3 are done.** After a real push, **save by hand** before the next one: the agent confirms but does not save, and
+refuses the next push while the two differ.
 
 ## Stage 2: the dry run of one feature
 
@@ -182,24 +198,24 @@ away.
 
     show configuration | match static-route
 
-**What the push does, in order** (`agent/edgeos_apply.py`): one `commit-confirm 5` transaction, then the
-three checks, then `confirm`, and **not** `save`:
+**What the push does, in order** (`agent/edgeos_apply.py`): a read-only precheck, one transaction that arms the
+revert and then commits, then the three checks, then the confirm, and **not** `save`:
 
 | Step | What it is | What it proves |
 |---|---|---|
-| `commit-confirm 5` | the change is committed and the router goes back to the configuration it had, by itself, in five minutes unless it is confirmed | the change is undoable by the router alone |
+| precheck | no revert is already scheduled, and the saved configuration is the running one | the router's revert (a reboot into the saved configuration) loses nothing but the push |
+| arm, then `commit` | the router's own `vyatta-config-mgmt.pl --action commit-confirm --minutes 5` is armed first, checked, then the change is committed | the change is undoable by the router alone: in five minutes it reboots into the saved configuration unless it is confirmed |
 | **the management session** | a new SSH session over the management address, with the agent's own key, and `show version` | the management access still works — the check a lock-out breaks |
 | **the WAN gateway ping** | the router pings the gateway its default route points at | the router's own way out still works |
 | **the DNS lookup** | the router resolves a name with its own resolver | the DNS forwarding still works |
-| `confirm` | the change may stay | only sent when all three checks passed |
+| confirm | the scheduled revert is removed (`--action confirm`), and the job file is checked to be gone | only sent when all three checks passed, and only while the revert is still scheduled |
 
 All three checks must pass. If one fails, the agent sends nothing more: the router's own timer undoes the
 change and the push is reported as not confirmed
-(`"committed but not confirmed (...); the router goes back to the configuration it had"`).
+(`"committed but not confirmed (...); the router goes back to the configuration it had"`). **The router does that by
+rebooting into its saved configuration: the WAN is down for the length of a boot.**
 
-**The save is left to you.** The plain `save` needs root and
-`/opt/vyatta/sbin/vyatta-save-config.pl` asks for the password on the router's terminal, which the agent
-cannot type. So the push's report carries the exact line to run by hand — it is in `last_push["save_command"]`
+**The save is left to you.** The agent does not save. The push's report carries the exact line to run by hand — it is in `last_push["save_command"]`
 — and the change is committed but not yet in the boot configuration. **An unsaved change does not survive a
 reboot**: power-cycle the router before the save and it comes back with the configuration it had.
 
@@ -212,8 +228,8 @@ reboot**: power-cycle the router before the save and it comes back with the conf
 
 **Rollback for this stage:**
 
-* **The router undoes it by itself** if the push was not confirmed: `commit-confirm 5` reverts to the
-  configuration the router had before, five minutes after the commit, with no confirm.
+* **The router undoes it by itself** if the push was not confirmed: five minutes after the commit it reboots into its
+  saved configuration (which the precheck made the same as the running one before the push), with no confirm.
 * **If it was confirmed but not saved**: a reboot brings back the configuration the router had, because
   `save` never ran. Rebooting is a clean rollback here.
 * **If it was confirmed and saved**: the change is in `/config/config.boot`, and the rollback is the
@@ -423,10 +439,11 @@ turns a careful change into a silent undo. Leave it at `0` and read the held pus
 cannot be fixed from outside, because the WAN is assumed unreachable. So the recovery is in this order, and
 the console from stage 0 is what makes the first two possible.
 
-**Step 1: the router's own timer, if the change was not confirmed.** The agent's push uses
-`commit-confirm 5`: unless the change is confirmed within five minutes, the router goes back to the
-configuration it had, by itself. Nothing has to be done at all: wait five minutes and the router is as it
-was. This is why the push is a `commit-confirm` and not a plain `commit`.
+**Step 1: the router's own timer, if the change was not confirmed.** The agent's push arms the router's
+`commit-confirm` before it commits: unless the change is confirmed within five minutes, the router reboots into its
+saved configuration, by itself. Nothing has to be done at all: wait five minutes plus a boot and the router is as it
+was. This is why the push arms a revert and does not make a plain `commit`. **Do not power-cycle the router before the
+timer has fired**: the scheduled job survives a reboot only as the saved configuration.
 
 **Step 2: the console.** If the change *was* confirmed, the router is in the broken state and the way in is
 the serial console or a laptop on the LAN:
@@ -543,10 +560,12 @@ replayed from a recorded controller rather than a real one.
 
 - **every step of this runbook.** No stage has been run against a real router through the agent: not the
   seed, not the dry run, not one push, not one verify command, not one save;
-- that the router accepts these commands, that the `commit-confirm` timer behaves as the vendor documents,
-  and that the three verification commands answer as they are expected to here;
-- that the commit-confirm transaction, which the agent runs with `sg vyattacfg`, is accepted by a router
-  whose configuration files belong to the `vyattacfg` group;
+- that the router accepts the `set` commands the translator builds (each is checked by the router's own parser only when
+  a push runs), and that the `at` job fires and reboots the router into the saved configuration (stage 1b step 3).
+  The three verification commands and the `sg vyattacfg` script path were run on the real router on 2026-12-29;
+- that a whole transaction (arm, commit, confirm), which the agent runs with `sg vyattacfg`, is accepted by a router
+  whose configuration files belong to the `vyattacfg` group (a `begin`/`end` script was run as group `vyattacfg`;
+  no `commit` was);
 - the router's configuration history: the commit revisions, the `rollback N` list and the
   `/config/archive/` ring buffer are not in the captures and have not been seen on this router;
 - the controller's reaction to a UXG inform from a non-Ubiquiti device, and the shape of the udapi document

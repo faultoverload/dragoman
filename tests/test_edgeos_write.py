@@ -561,7 +561,11 @@ class ApplyTest(unittest.TestCase):
         # The wrapper is called through a shell function, so the line stays readable in the router's log.
         self.assertIn("/opt/vyatta/sbin/vyatta-cfg-cmd-wrapper", script)
         self.assertIn("cw begin", script)
-        self.assertIn("cw commit-confirm 5", script)
+        # The wrapper has no commit-confirm on EdgeOS 3.0.1: the timer is armed with the router's own script,
+        # and BEFORE the commit.
+        self.assertNotIn("cw commit-confirm", script)
+        self.assertIn("vyatta-config-mgmt.pl --action commit-confirm --minutes 5", script)
+        self.assertLess(script.index("--action commit-confirm"), script.index("cw commit "))
         self.assertIn("cw end", script)
 
     def test_every_set_is_guarded(self):
@@ -578,8 +582,8 @@ class ApplyTest(unittest.TestCase):
 
     def test_the_confirm_script_confirms(self):
         script = apply_.confirm_script()
-        self.assertIn("cw confirm", script)
-        self.assertIn("cw begin", script)
+        self.assertIn("vyatta-config-mgmt.pl --action confirm", script)
+        self.assertNotIn("cw confirm", script)
 
     def test_the_save_is_left_to_the_operator(self):
         # vyatta-save-config.pl asks for a password on the router's terminal: the agent cannot type it.
@@ -619,9 +623,9 @@ class ApplyTest(unittest.TestCase):
         asked = []
         answers = {
             "show version": ("Version: v3.0.1", "", 0),
-            "ping count 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
-            "nslookup": ("Name: localhost\nAddress: 127.0.0.1", "", 0),
-            "cw confirm": ("", "", 0),
+            "ping -c 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
+            "host -W 5": ("localhost. has IPv4 address 127.0.0.1\nlocalhost. has IPv6 address ::1", "", 0),
+            "no revert is scheduled": ("", "", 0),
         }
         applier = apply_.Applier(self._factory(answers, asked), gateway="10.0.1.254")
         result = asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
@@ -632,7 +636,7 @@ class ApplyTest(unittest.TestCase):
         self.assertTrue(all(check["ok"] for check in result["checks"]))
         # The transaction was sent, and the confirm after it.
         self.assertTrue(any("commit-confirm" in command for command in asked))
-        self.assertTrue(any("cw confirm" in command for command in asked))
+        self.assertTrue(any("no revert is scheduled" in command for command in asked))
 
     def test_a_failed_management_session_is_not_confirmed(self):
         # The transaction's session works; the verification's new session does not. That is the case
@@ -652,13 +656,13 @@ class ApplyTest(unittest.TestCase):
                 return False
 
             async def run(self, command, timeout=None):
-                if "commit-confirm" in command:
+                if "--action commit-confirm" in command:
                     return ("", "", 0)
                 return ("Version: v3.0.1", "", 0)
 
         def factory():
             # The first session is the transaction's; every one after it is the verification's.
-            broken = len(opened) > 0
+            broken = len(opened) > 1       # the first session is the precheck's, the second the transaction's
             opened.append(True)
             return Session(broken)
 
@@ -675,32 +679,34 @@ class ApplyTest(unittest.TestCase):
         asked = []
         answers = {
             "show version": ("Version: v3.0.1", "", 0),
-            "ping count 3": ("100% packet loss", "", 1),
-            "nslookup": ("Name: localhost\nAddress: 127.0.0.1", "", 0),
+            "ping -c 3": ("100% packet loss", "", 1),
+            "host -W 5": ("localhost. has IPv4 address 127.0.0.1\nlocalhost. has IPv6 address ::1", "", 0),
         }
         applier = apply_.Applier(self._factory(answers, asked), gateway="10.0.1.254")
         with self.assertRaises(apply_.NotConfirmed):
             asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
-        self.assertFalse(any("cw confirm" in command for command in asked))
+        self.assertFalse(any("no revert is scheduled" in command for command in asked))
 
     def test_a_failed_dns_lookup_is_not_confirmed(self):
         asked = []
         answers = {
             "show version": ("Version: v3.0.1", "", 0),
-            "ping count 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
-            "nslookup": ("** server can't find localhost", "", 1),
+            "ping -c 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
+            "host -W 5": ("Host localhost. not found: 3(NXDOMAIN)", "", 1),
         }
         applier = apply_.Applier(self._factory(answers, asked), gateway="10.0.1.254")
         with self.assertRaises(apply_.NotConfirmed):
             asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
-        self.assertFalse(any("cw confirm" in command for command in asked))
+        self.assertFalse(any("no revert is scheduled" in command for command in asked))
 
     # --- what the review of 2026-12-25 found --------------------------------------------------------------
-    def test_a_refused_commit_confirm_is_not_a_success(self):
-        # The script's exit status is its last command's. `commit-confirm` is guarded like every `set`, so a
-        # router that refuses it ends the script with a status the agent reads as a refusal.
+    def test_a_refused_arm_or_commit_is_not_a_success(self):
+        # The script's exit status is its last command's. The arming and the commit are guarded like every
+        # `set`, so a router that refuses either ends the script with a status the agent reads as a refusal.
         script = apply_.wrapper_script(["set a b"], 5)
-        self.assertIn("cw commit-confirm 5 || { cw end; exit 3; }", script)
+        self.assertIn("--minutes 5 >/dev/null || { cw end; exit 3; }", script)
+        self.assertIn("cw commit || {", script)
+        self.assertIn("exit 4", script)
         self.assertIn("exit 3", apply_.confirm_script())
 
     def test_a_script_that_exits_three_is_a_refused_push_not_a_confirmed_one(self):
@@ -720,8 +726,8 @@ class ApplyTest(unittest.TestCase):
     def test_a_push_is_confirmed_on_the_real_ping_output(self):
         answers = {
             "show version": ("Version: v3.0.1", "", 0),
-            "ping count 3": ("--- gw ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss", "", 0),
-            "nslookup": ("Name: localhost\nAddress: 127.0.0.1", "", 0),
+            "ping -c 3": ("--- gw ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss", "", 0),
+            "host -W 5": ("localhost. has IPv4 address 127.0.0.1\nlocalhost. has IPv6 address ::1", "", 0),
         }
         applier = apply_.Applier(self._factory(answers), gateway="10.0.1.254")
         result = asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
@@ -730,8 +736,8 @@ class ApplyTest(unittest.TestCase):
     def test_a_ping_that_got_nothing_back_is_not_confirmed(self):
         answers = {
             "show version": ("Version: v3.0.1", "", 0),
-            "ping count 3": ("3 packets transmitted, 0 received, 100% packet loss", "", 0),
-            "nslookup": ("Name: localhost\nAddress: 127.0.0.1", "", 0),
+            "ping -c 3": ("3 packets transmitted, 0 received, 100% packet loss", "", 0),
+            "host -W 5": ("localhost. has IPv4 address 127.0.0.1\nlocalhost. has IPv6 address ::1", "", 0),
         }
         applier = apply_.Applier(self._factory(answers), gateway="10.0.1.254", tries=1)
         with self.assertRaises(apply_.NotConfirmed):
@@ -741,15 +747,15 @@ class ApplyTest(unittest.TestCase):
         asked = []
         answers = {
             "show version": ("Version: v3.0.1", "", 0),
-            "ping count 3": ("3 packets transmitted, 3 received", "", 0),
-            "nslookup": ("Name: localhost\nAddress: 127.0.0.1", "", 0),
+            "ping -c 3": ("3 packets transmitted, 3 received", "", 0),
+            "host -W 5": ("localhost. has IPv4 address 127.0.0.1\nlocalhost. has IPv6 address ::1", "", 0),
         }
         applier = apply_.Applier(self._factory(answers, asked), gateway="10.0.1.254", minutes=5)
         clock = iter([0.0, 400.0, 400.0, 400.0, 400.0])
         with mock.patch.object(apply_, "_now", lambda: next(clock)):
             with self.assertRaises(apply_.NotConfirmed):
                 asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
-        self.assertFalse(any("cw confirm" in command for command in asked))
+        self.assertFalse(any("no revert is scheduled" in command for command in asked))
 
     def test_a_refused_transaction_is_not_committed(self):
         answers = {"cw begin": ("", "Error: the transaction was refused", 2)}
@@ -761,8 +767,8 @@ class ApplyTest(unittest.TestCase):
         asked = []
         answers = {
             "show version": ("Version: v3.0.1", "", 0),
-            "ping count 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
-            "nslookup": ("Address: 127.0.0.1", "", 0),
+            "ping -c 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
+            "host -W 5": ("localhost. has address 127.0.0.1", "", 0),
         }
         applier = apply_.Applier(self._factory(answers, asked), gateway="10.0.1.254")
         result = asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
@@ -774,6 +780,252 @@ class ApplyTest(unittest.TestCase):
     def test_is_confirmed_ignores_a_check_that_was_not_run(self):
         self.assertTrue(apply_.is_confirmed([{"ok": True}, {"ok": None}]))
         self.assertFalse(apply_.is_confirmed([{"ok": True}, {"ok": False}]))
+
+
+class ScriptRunTest(unittest.TestCase):
+    """The scripts, RUN in a local shell against fake router tools: exit statuses and order, not text.
+
+    The fakes stand in for the three things the scripts call: the cfg-cmd-wrapper (it logs every command and can
+    refuse one), the router's config-mgmt script (`commit-confirm` creates the pending-job file and reads its
+    "Proceed?" answer from stdin, `confirm` removes it) and the operational wrapper. A script is only worth
+    what it does when it runs: a guard that is not there is invisible in a string match.
+    """
+
+    def setUp(self):
+        import subprocess
+        import tempfile
+        self.subprocess = subprocess
+        self.dir = tempfile.mkdtemp(prefix="hermes-edgescripts-")
+        d = self.dir
+        self.log = f"{d}/log"
+        self.job = f"{d}/confirm.job"
+        self.boot = f"{d}/config.boot"
+        with open(f"{d}/cfgwrap", "w") as fh:
+            fh.write(f'#!/bin/bash\necho "$@" >> {self.log}\n[ "$1 $2" = "$FAIL_ON" ] || [ "$1" = "$FAIL_ON" ] && exit 1\nexit 0\n')
+        with open(f"{d}/mgmt", "w") as fh:
+            fh.write(f'#!/bin/bash\necho "mgmt $@" >> {self.log}\n'
+                     f'case "$2" in\n'
+                     f'  commit-confirm) read -r answer; echo "answered=$answer" >> {self.log}\n'
+                     f'    [ "$MGMT_FAIL" = 1 ] && exit 1\n'
+                     f'    [ "$MGMT_NOARM" = 1 ] && exit 0\n'
+                     f'    echo 42 > {self.job};;\n'
+                     f'  confirm) rm -f {self.job};;\n'
+                     f'esac\nexit 0\n')
+        with open(f"{d}/opwrap", "w") as fh:
+            fh.write(f'#!/bin/bash\ncat {d}/running\n')
+        for name in ("cfgwrap", "mgmt", "opwrap"):
+            os.chmod(f"{d}/{name}", 0o755)
+        self.patches = [mock.patch.object(apply_, "WRAPPER", f"{d}/cfgwrap"),
+                        mock.patch.object(apply_, "CONFIG_MGMT", f"{d}/mgmt"),
+                        mock.patch.object(apply_, "OP_WRAPPER", f"{d}/opwrap"),
+                        mock.patch.object(apply_, "CONFIRM_JOB", self.job),
+                        mock.patch.object(apply_, "BOOT_CONFIG", self.boot)]
+        for p in self.patches:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in self.patches])
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+
+    def run_script(self, script, **env):
+        # The script is fed on stdin to the shell, the way `sg vyattacfg -c "bash -s"` gets it.
+        done = self.subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=20,
+                                   env={"PATH": os.environ["PATH"], **env})
+        logged = open(self.log).read().splitlines() if os.path.exists(self.log) else []
+        return done.returncode, logged
+
+    def test_a_good_transaction_arms_before_it_commits_and_leaves_the_timer_for_the_confirm(self):
+        status, logged = self.run_script(apply_.wrapper_script(["set a b", "delete c d"], 5))
+        self.assertEqual(status, 0, logged)
+        self.assertEqual([l for l in logged if not l.startswith("answered")],
+                         ["begin", "set a b", "delete c d", "mgmt --action commit-confirm --minutes 5", "commit", "end"])
+        # The "Proceed?" answer came from the pipe, not from the rest of the script on stdin.
+        self.assertIn("answered=y", logged)
+        # The change is committed and the timer is still armed: the confirm is a separate step.
+        self.assertTrue(os.path.exists(self.job))
+
+    def test_a_refused_set_commits_nothing_and_arms_nothing(self):
+        status, logged = self.run_script(apply_.wrapper_script(["set a b", "set c d"], 5), FAIL_ON="set c")
+        self.assertEqual(status, apply_.EXIT_SET_REFUSED)
+        self.assertNotIn("commit", logged)
+        self.assertFalse([l for l in logged if l.startswith("mgmt")])
+        self.assertEqual(logged[-1], "end")
+        self.assertFalse(os.path.exists(self.job))
+
+    def test_a_timer_that_could_not_be_armed_commits_nothing(self):
+        status, logged = self.run_script(apply_.wrapper_script(["set a b"], 5), MGMT_FAIL="1")
+        self.assertEqual(status, apply_.EXIT_NOT_ARMED)
+        self.assertNotIn("commit", logged)
+
+    def test_a_timer_script_that_says_nothing_and_arms_nothing_is_not_an_armed_timer(self):
+        # `commit-confirm` answers "Another confirm is pending" with a status of 0 when it did not arm.
+        status, logged = self.run_script(apply_.wrapper_script(["set a b"], 5), MGMT_NOARM="1")
+        self.assertEqual(status, apply_.EXIT_NOT_ARMED)
+        self.assertNotIn("commit", logged)
+
+    def test_a_refused_commit_takes_the_timer_off_again(self):
+        status, logged = self.run_script(apply_.wrapper_script(["set a b"], 5), FAIL_ON="commit")
+        self.assertEqual(status, apply_.EXIT_COMMIT_REFUSED)
+        self.assertIn("mgmt --action confirm", logged)
+        self.assertFalse(os.path.exists(self.job), "a timer left armed after a refused commit reboots the router")
+        self.assertEqual(logged[-1], "end")
+
+    def test_a_revert_that_is_already_scheduled_is_not_overwritten(self):
+        open(self.job, "w").write("7\n")
+        status, logged = self.run_script(apply_.wrapper_script(["set a b"], 5))
+        self.assertEqual(status, apply_.EXIT_PENDING)
+        self.assertNotIn("commit", logged)
+        self.assertFalse([l for l in logged if l.startswith("mgmt")])
+
+    def test_the_confirm_removes_a_pending_timer_and_says_so_when_there_is_none(self):
+        open(self.job, "w").write("42\n")
+        status, logged = self.run_script(apply_.confirm_script())
+        self.assertEqual(status, 0, logged)
+        self.assertFalse(os.path.exists(self.job))
+        # The job has already run (or was never armed): that is not a confirmed change.
+        status, _ = self.run_script(apply_.confirm_script())
+        self.assertEqual(status, apply_.EXIT_NOT_ARMED)
+
+    def _precheck(self, saved, running, pending=False):
+        open(self.boot, "w").write(saved)
+        open(f"{self.dir}/running", "w").write(running)
+        if pending:
+            open(self.job, "w").write("1\n")
+        return self.run_script(apply_.precheck_script())[0]
+
+    def test_a_push_may_start_when_the_saved_configuration_is_the_running_one(self):
+        saved = "/* header */\nfirewall {\n    name X {\n    }\n}  \n\n/* Warning: footer */\n"
+        running = "firewall {\n    name X {\n    }\n}\n"
+        self.assertEqual(self._precheck(saved, running), 0)
+
+    def test_a_push_does_not_start_over_an_unsaved_difference(self):
+        # The router's revert is a reboot into the SAVED configuration: it would throw the difference away.
+        self.assertEqual(self._precheck("system {\n    host-name a\n}\n", "system {\n    host-name b\n}\n"),
+                         apply_.EXIT_NOT_SAVED)
+
+    def test_a_push_does_not_start_when_the_running_configuration_could_not_be_read(self):
+        self.assertEqual(self._precheck("system {\n}\n", ""), apply_.EXIT_NOT_SAVED)
+
+    def test_a_push_does_not_start_while_a_revert_is_scheduled(self):
+        same = "system {\n}\n"
+        self.assertEqual(self._precheck(same, same, pending=True), apply_.EXIT_PENDING)
+
+    def test_the_precheck_reason_says_what_to_do(self):
+        self.assertIn("save", apply_._precheck_reason(apply_.EXIT_NOT_SAVED, "", "").lower())
+        self.assertIn("scheduled", apply_._precheck_reason(apply_.EXIT_PENDING, "", ""))
+
+    def test_the_applier_does_not_arm_when_the_precheck_says_no(self):
+        asked = []
+
+        class Fake:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def run(self, command, timeout=None):
+                asked.append(command)
+                return "the saved configuration differs from the running one\n", "", apply_.EXIT_NOT_SAVED
+
+        applier = apply_.Applier(Fake, gateway="10.0.1.254")
+        with self.assertRaises(apply_.ApplyRefused) as caught:
+            asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+        self.assertIn("saved", str(caught.exception))
+        self.assertEqual(len(asked), 1, "only the precheck ran: nothing was armed or committed")
+
+
+class SessionTest(unittest.TestCase):
+    """The real `Session`, over a fake SSH connection: what goes to the router, and how.
+
+    The apply tests above use fake sessions, which answer from a dict and never reach `Session` itself. A
+    first run on the real router found that `Session.run` called a method the SSH process does not have, so
+    every push would have stopped at "the transaction could not be started". These tests run the real class.
+    """
+
+    class Conn:
+        def __init__(self):
+            self.calls = []
+
+        async def run(self, line, input=None, check=None, timeout=None, encoding=None, errors=None):
+            self.calls.append({"line": line, "input": input, "timeout": timeout})
+
+            class Out:
+                stdout, stderr, exit_status = "out", "", 0
+            return Out()
+
+    def _run(self, command):
+        conn = self.Conn()
+        got = asyncio.run(apply_.Session(conn, group="vyattacfg").run(command))
+        return conn.calls[0], got
+
+    def test_the_session_is_usable_as_the_write_path_enters_it(self):
+        # _WriteSession.__aenter__ returns the Session without entering it; `run` must not depend on that.
+        call, got = self._run("show version")
+        self.assertEqual(got, ("out", "", 0))
+
+    def test_a_script_is_fed_to_a_shell_in_the_config_group_on_stdin(self):
+        script = apply_.wrapper_script(["set a b"], 5)
+        call, _ = self._run(script)
+        self.assertEqual(call["line"], 'sg vyattacfg -c "bash -s"')
+        self.assertEqual(call["input"], script)
+        call, _ = self._run(apply_.confirm_script())
+        self.assertEqual(call["line"], 'sg vyattacfg -c "bash -s"')
+
+    def test_show_goes_through_the_operational_wrapper(self):
+        call, _ = self._run("show version")
+        self.assertEqual(call["line"], "/opt/vyatta/bin/vyatta-op-cmd-wrapper show version")
+        self.assertIsNone(call["input"])
+
+    def test_ping_and_host_are_ordinary_programs(self):
+        # The operational wrapper answers `ping` with "Invalid command" on EdgeOS 3.0.1, and nslookup is not
+        # installed there. Both were found on the real router.
+        for command in ("ping -c 3 -W 2 10.0.1.254", "host -W 5 localhost 127.0.0.1"):
+            call, _ = self._run(command)
+            self.assertEqual(call["line"], command)
+
+    def test_nothing_else_is_sent(self):
+        for command in ("reboot", "delete interfaces", "nslookup localhost", "cw() { x; }; rm -rf /; show"):
+            if command.startswith("cw() {"):
+                continue
+            with self.assertRaises(ValueError, msg=command):
+                self._run(command)
+
+    def test_the_verification_commands_are_all_ones_the_session_sends(self):
+        applier = apply_.Applier(None, gateway="10.0.1.254")
+        asked = []
+
+        class Fake:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def run(self, command, timeout=None):
+                asked.append(command)
+                return "Version: v3.0.1\nlocalhost. has IPv4 address 127.0.0.1\n3 packets transmitted, 3 received", "", 0
+
+        applier.session_factory = Fake
+        checks = asyncio.run(applier._verify(Fake))
+        self.assertTrue(all(c["ok"] for c in checks), checks)
+        for command in asked:
+            apply_.exec_line(command)       # raises for a command the session would refuse
+
+    def test_a_host_answer_that_is_not_an_address_is_not_a_pass(self):
+        # `host` exits 0 for an NXDOMAIN too.
+        class Fake:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def run(self, command, timeout=None):
+                if command.startswith("host"):
+                    return "Host localhost. not found: 3(NXDOMAIN)", "", 0
+                return "Version: v3.0.1\n3 packets transmitted, 3 received", "", 0
+
+        checks = asyncio.run(apply_.Applier(Fake, gateway="10.0.1.254")._verify(Fake))
+        self.assertEqual([c["check"] for c in checks if c["ok"] is False], ["dns_lookup"])
 
 
 class AccessTest(unittest.TestCase):

@@ -310,20 +310,42 @@ The kinds that are **numbered** are the firewall rules, the NAT rules and the po
 kinds that are **named** — a network (its VLAN id), a DHCP scope, a static mapping, a static route —
 have a number that is not the agent's, so for them the tag in the description is what owns them.
 
-### The commit-confirm flow, and its three checks
+### The revert flow, and its three checks
 
-The change is made in one transaction that the router itself undoes (`agent/edgeos_apply.py`):
+**What the router's revert really is (read off a real EdgeOS 3.0.1 router on 2026-12-29, `PROVEN-ON-HARDWARE` for
+the source, `UNPROVEN` for the timing).** `vyatta-cfg-cmd-wrapper` has no `commit-confirm` and no `confirm`: it
+knows `begin end discard set delete deactivate activate show comment commit save load rule-rename move`, and
+answers anything else with `Invalid command`. The CLI's `commit-confirm` is `/opt/vyatta/sbin/vyatta-config-mgmt.pl
+--action commit-confirm --minutes N`, and its source says:
 
-    sg vyattacfg -c "bash -s" <<'EOS'
-    /opt/vyatta/sbin/vyatta-cfg-cmd-wrapper begin
-    /opt/vyatta/sbin/vyatta-cfg-cmd-wrapper set interfaces ethernet eth1 vif 20 address '10.0.2.2/25'
+1. it **copies the saved boot config** (`/config/config.boot`) aside as the rollback config;
+2. it schedules an `at` job (`atd` runs on the router) for N minutes ahead that **writes that copy back as the boot
+   config and reboots the router**;
+3. it records the job in `/var/run/confirm.job`; `--action confirm` removes the job (`atrm`) and the file.
+
+So the revert is **a reboot into the saved configuration**, not an in-place undo: the WAN is down for the length of
+a boot, and anything that was changed and not saved before the push is lost with the pushed change. The agent is built
+around that:
+
+- **It does not start over an unsaved difference.** A precheck (read-only) compares `/config/config.boot` with
+  `show configuration`, comment lines and blank lines left out, and refuses the push when they differ: save the running
+  configuration first (`save`, in configure mode, on the console). It also refuses while `/var/run/confirm.job` exists.
+  On the real router the two differed at the time of writing, so **the first push needs one manual `save`**.
+- **It arms before it commits**, so there is no moment in which the change is live and nothing would undo it, and it
+  checks that the job file exists afterwards (the script answers "Another confirm is pending" with a status of 0 when it
+  did not arm). A refused commit takes the timer off again.
+- **It confirms only a revert that is still scheduled.** `--action confirm` answers "No confirm pending" with a status of
+  0 when the job has already run; the confirm script checks the job file before and after.
+
+The change is made in one transaction (`agent/edgeos_apply.py`, run as `sg vyattacfg -c "bash -s"` with the script on
+stdin):
+
+    cw begin
+    cw set interfaces ethernet eth1 vif 20 address '10.0.2.2/25'      # each one guarded: || { cw end; exit 2; }
     ...
-    /opt/vyatta/sbin/vyatta-cfg-cmd-wrapper commit-confirm 5
-    EOS
-
-`commit-confirm 5` commits the change and, unless it is confirmed within five minutes, the router goes
-back to the configuration it had before. Every `set` and every `delete` is guarded
-(`|| { cw end; exit 2; }`), so a failed step ends the transaction and half of it is never committed.
+    echo y | /opt/vyatta/sbin/vyatta-config-mgmt.pl --action commit-confirm --minutes 5   # arm, then check it is armed
+    cw commit                                                            # refused: disarm, exit 4
+    cw end
 
 The agent then checks that the router still works. **All three checks must pass** before anything is
 confirmed:
@@ -331,43 +353,42 @@ confirmed:
 | Check | What it does | What it proves |
 |---|---|---|
 | **The management session** | a new SSH session to the router, over the management address, with the agent's own key, and `show version` | the management access still works: this is the check that matters most, because it is the one a lock-out breaks |
-| **The WAN gateway ping** | the router pings the gateway its default route points at (`ping count 3 <gateway>`) | the router's own way out still works |
-| **The DNS lookup** | the router resolves a name with its own resolver (`nslookup localhost`) | the DNS forwarding still works, and the router's own name servers still answer |
+| **The WAN gateway ping** | the router pings the gateway its default route points at (`ping -c 3 -W 2 <gateway>`) | the router's own way out still works |
+| **The DNS lookup** | the router asks its own resolver for a name (`host -W 5 localhost 127.0.0.1`, an answer of `has address` is a pass) | the DNS forwarding still works, and the router's own resolver still answers |
 
 A check that fails is recorded and the next one is still tried, so the report says **which** of them
 failed. The verification is tried up to three times, two seconds apart, and it has to fit inside the
-commit-confirm window.
+revert window.
 
-If any check fails, the agent sends **nothing more**: no `confirm`. The router's own timer undoes the
-change, and the push is reported as not confirmed.
+If any check fails, the agent sends **nothing more**: no confirm. The router's own timer reboots it into the saved
+configuration, and the push is reported as not confirmed.
 
-**Three things the review of 2026-12-25 changed, and one it could not settle.**
+**Found on the real router on 2026-12-29, all of which would have stopped every push:**
 
-- The script's exit status is its last command's. `commit-confirm` and `confirm` are now guarded like every `set`
-  (`|| { cw end; exit 3; }`). Before, a router that refused `commit-confirm` ended the script in `cw end`, which
-  succeeds: the agent read a status of 0 for a transaction that had committed nothing, ran the checks against the
-  unchanged router, and reported the change as confirmed.
-- The WAN check is read from the ping summary (`3 packets transmitted, 3 received`), not from the word "success",
-  which the ping on EdgeOS never prints. With the old test every push on a real router would have failed its own
-  check and been left to the timer.
-- The WAN check had no gateway to ping: the applier was built without one, so the check always said "not run"
-  and a push was confirmed on two checks, not three. The gateway is now read from the default route in
-  `show ip route`; when it cannot be read the log says the WAN ping is not part of the verification.
-- The verification has a clock. No further attempt is made, and no `confirm` is sent, when less than 45 seconds of
-  the commit-confirm window is left (worst case before: three attempts of three 30-second checks, more than the
-  five minutes the router gives).
-- **Not settled: what the router does when the timer runs out.** The doc above says the router "goes back to the
-  configuration it had before". On Vyatta-derived systems `commit-confirm` is documented as a **reload into the last
-  *saved* configuration**, which is not the same thing: the WAN is down for the length of a boot, and every change
-  the agent confirmed since the last manual save (the agent never saves) is lost with the unconfirmed one. Treat
-  both as **UNPROVEN-ON-HARDWARE** until stage 1 of the runbook has run `commit-confirm` once, on purpose, with
-  a harmless change, and timed what happens.
+- `Session.run` called a method the SSH process does not have, so every push ended at "the transaction could not be
+  started". The tests used fake sessions that never reached it; `SessionTest` now runs the real class.
+- The wrapper has no `commit-confirm` or `confirm` (above).
+- `nslookup` is not installed on EdgeOS (`host` is), and the operational wrapper answers `ping` with `Invalid command`
+  (the Linux `ping -c` works). Both checks could never have passed.
 
-Only then: `confirm`, so the change may stay. **The save is left to the operator.** The plain `save`
-needs root, and `vyatta-save-config.pl` asks for the password on the router's terminal, which the
-agent cannot type. The push's report carries the exact line to run by hand. An unsaved change does not
-survive a reboot: if the router is power-cycled before the save, it comes back with the configuration
-it had.
+**Earlier review findings that still hold.**
+
+- The script's exit status is its last command's: every step that can fail is guarded, so a refused step followed by
+  `cw end`, which succeeds, is not read as a success. `ScriptRunTest` runs the generated scripts in a local shell
+  against fake router tools and checks the exit statuses and the order.
+- The WAN check is read from the ping summary (`3 packets transmitted, 3 received`), not from the word "success".
+- The gateway is read from the default route in `show ip route`; when it cannot be read the log says the WAN ping is not
+  part of the verification.
+- The verification has a clock. No further attempt is made, and no confirm is sent, when less than 45 seconds of the
+  revert window is left.
+
+**Still unproven on hardware:** that `--action commit-confirm` accepts its answer on a pipe (it asks `Proceed? [yes]`),
+how long the reboot takes, and that the `at` job fires. `docs/edgeos-rollout.md`, stage 1b, tests exactly this with a
+2-minute timer that is confirmed at once, with you at the console.
+
+**The save is left to the operator.** The agent confirms the change and does not save it: an unsaved change does not
+survive a reboot, and the next push is refused until the running configuration is saved (above). The push's report
+carries the exact line to run by hand.
 
 ### The lock-out guard
 
