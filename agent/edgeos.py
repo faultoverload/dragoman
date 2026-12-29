@@ -51,6 +51,7 @@ MAX_OUTPUT = 4 * 1024 * 1024    # characters of one command
 # The only commands this module may send. Every one of them is a read: a `show`, or a read of a file in
 # /proc or /sys. A command that is not on this list is refused before it reaches the router, and the refusal
 # is logged. The list is a whitelist on purpose: this is the house's only router.
+OP_WRAPPER = "/opt/vyatta/bin/vyatta-op-cmd-wrapper"
 ALLOWED = (
     "show version",
     "show system uptime",
@@ -164,22 +165,20 @@ class Cli:
 
     def __init__(self, conn):
         self.conn = conn
-        self._session = None
 
     async def __aenter__(self):
-        self._session = await self.conn.create_process(term_type="vt100", term_size=(200, 0),
-                                                        errors="replace")
+        # Found on the real router (2026-12-28): create_process() returns an interactive shell, which has no
+        # run(); the reads go over one exec channel each, through EdgeOS's own operational-mode wrapper (a plain
+        # `show version` is "command not found" in a non-interactive vbash).
         return self
 
     async def __aexit__(self, *exc):
-        if self._session is not None:
-            self._session.close()
-            self._session = None
+        return None
 
     async def run(self, command):
         """The output of one read-only command. Raises CommandRefused for anything not on the allow-list."""
         check_command(command)
-        out = await self._session.run(command, check=False)
+        out = await self.conn.run(f"{OP_WRAPPER} {command}", check=False, encoding="utf-8", errors="replace")
         text = out.stdout or ""
         if len(text) > MAX_OUTPUT:
             raise EdgeError(f"{command}: endless output")
@@ -188,7 +187,7 @@ class Cli:
     async def read_file(self, path):
         """The content of one file in /proc or /sys."""
         check_file(path)
-        out = await self._session.run(f"cat {path}", check=False)
+        out = await self.conn.run(f"cat {path}", check=False, encoding="utf-8", errors="replace")
         return out.stdout or ""
 
 

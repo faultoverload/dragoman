@@ -388,40 +388,30 @@ class ReadOnly(unittest.TestCase):
     def test_the_cli_refuses_before_it_sends(self):
         """The check is in the code that sends the command, not only in the caller."""
 
-        class Proc:
+        class Conn:
             def __init__(self):
                 self.sent = []
 
-            async def run(self, command, check=False):
+            async def run(self, command, **kw):
                 self.sent.append(command)
                 return type("Out", (), {"stdout": ""})()
 
-            def close(self):
-                pass
-
-        class Conn:
-            def __init__(self, proc):
-                self.proc = proc
-
-            async def create_process(self, **kw):
-                return self.proc
-
-        proc = Proc()
+        conn = Conn()
 
         async def go():
-            async with edgeos.Cli(Conn(proc)) as cli:
+            async with edgeos.Cli(conn) as cli:
                 with self.assertRaises(edgeos.CommandRefused):
                     await cli.run("commit")
                 with self.assertRaises(edgeos.CommandRefused):
                     await cli.run("configure")
                 with self.assertRaises(edgeos.CommandRefused):
                     await cli.read_file("/etc/passwd")
-                # A read is allowed and is sent.
+                # A read is allowed and is sent, through the operational-mode wrapper.
                 await cli.run("show version")
                 await cli.read_file("/proc/loadavg")
 
         asyncio.run(go())
-        self.assertEqual(proc.sent, ["show version", "cat /proc/loadavg"])
+        self.assertEqual(conn.sent, ["/opt/vyatta/bin/vyatta-op-cmd-wrapper show version", "cat /proc/loadavg"])
 
     def test_the_backend_refuses_to_apply_a_config(self):
         """The backend's apply() changes nothing and says so."""
@@ -433,6 +423,52 @@ class ReadOnly(unittest.TestCase):
         backend = Fake()
         self.assertFalse(backend.apply("switch.port.1.name=wan"))
         self.assertTrue(backend.read_only)
+
+
+class Cli(unittest.TestCase):
+    """The reads go over one exec channel each (found on the real router, 2026-12-28: the first version asked an
+    interactive shell to run() and every read failed with "'SSHClientProcess' object has no attribute 'run'")."""
+
+    class Conn:
+        def __init__(self):
+            self.sent = []
+
+        async def run(self, command, **kwargs):
+            self.sent.append(command)
+
+            class Result:
+                stdout = "Version:      v3.0.1\n"
+            return Result()
+
+    def test_a_command_goes_through_the_operational_mode_wrapper(self):
+        conn = self.Conn()
+
+        async def go():
+            async with edgeos.Cli(conn) as cli:
+                return await cli.run("show version")
+        self.assertEqual(asyncio.run(go()), "Version:      v3.0.1\n")
+        self.assertEqual(conn.sent, ["/opt/vyatta/bin/vyatta-op-cmd-wrapper show version"])
+
+    def test_a_command_off_the_allow_list_is_refused_before_anything_is_sent(self):
+        conn = self.Conn()
+
+        async def go():
+            async with edgeos.Cli(conn) as cli:
+                await cli.run("configure")
+        with self.assertRaises(edgeos.CommandRefused):
+            asyncio.run(go())
+        self.assertEqual(conn.sent, [])
+
+    def test_a_file_is_read_with_cat_and_only_from_the_named_ones(self):
+        conn = self.Conn()
+
+        async def go():
+            async with edgeos.Cli(conn) as cli:
+                await cli.read_file("/proc/loadavg")
+                with self.assertRaises(Exception):
+                    await cli.read_file("/etc/shadow")
+        asyncio.run(go())
+        self.assertEqual(conn.sent, ["cat /proc/loadavg"])
 
 
 class Fixtures(unittest.TestCase):

@@ -195,7 +195,10 @@ meaning comes from the prior art or the protocol notes and this device has not b
 `agent/edgeos.py` opens one SSH session with asyncssh, key authentication only, and runs only the read-only
 commands on an allow-list; `agent/edgeos_parse.py` turns each command's output into plain data; the backend
 builds the UXG inform payload from that data. A few reads of `/proc` and `/sys` are on their own allow-list,
-so a file that is not named there cannot be read either. `tests/emulator/edgeos.py` replays the captured
+so a file that is not named there cannot be read either. Each read is one exec channel, and a `show` command goes
+through `/opt/vyatta/bin/vyatta-op-cmd-wrapper` (a plain `show version` is "command not found" in a non-interactive
+shell; the first version of this backend asked an interactive shell to run it, and every read failed on the real
+router). `tests/emulator/edgeos.py` replays the captured
 transcripts byte-for-byte, so the parsers are tested against the real device's output without the device.
 
 | In the controller | From |
