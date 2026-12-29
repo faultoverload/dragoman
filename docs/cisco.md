@@ -3,6 +3,11 @@
 `agent/cisco.py` (`DEVICE_BACKEND=cisco`) puts a Cisco Catalyst behind the agent. Tested on a 3850-24T and a
 3850-12XS on IOS-XE 16.12.07. The Catalyst keeps its own OS; the agent talks to its management port.
 
+> **It needs IOS XE with RESTCONF.** A Catalyst with classic IOS (2960, 2960-X, 3560, 3750 and other older models) has none, and every
+> read ends in `HTTP Error 404`. Use the show-only SNMP backend for those: [`docs/snmp.md`](snmp.md).
+
+An experiment that runs on the switch itself: [`docs/guestshell.md`](guestshell.md).
+
 ## Read
 
 On every inform, over RESTCONF (`Cisco-IOS-XE-interfaces-oper`, see Telemetry below): link, speed, duplex, flow
@@ -17,7 +22,7 @@ A MAC entry carries no learn time on a Catalyst: it is reported with `age` 0 and
 `uptime`, the time since it first saw the address on that port (`docs/protocol.md`, "MAC table times"). A failed
 MAC table read reports the last one read, so the clients do not look gone and then reconnected.
 
-The uplink is `CISCO_UPLINK`, or else the up port with the most learned MACs.
+The uplink is `CISCO_UPLINK`, or else the port the agent takes it to be (`docs/deploy.md`, "The uplink").
 
 ## Telemetry
 
@@ -160,12 +165,21 @@ running config before its first push and again with every later read (logged onc
     default route only works once the operator carries VLAN 4040 on the uplink. The claim goes when the agent
     finds this, with a warning, and the controller stops offering routing for the device;
   - `UNIFI-ACL` starts with `permit tcp any host <address> eq 22` and `eq 443` for the management address (unknown:
-    every global-table address of the switch), so no UniFi ACL rule can cut the agent off from SSH and RESTCONF.
+    every global-table address of the switch), so no UniFi ACL rule can cut the agent off from SSH and RESTCONF;
+  - with `CISCO_UPLINK` set, a config is **not sent** when it could cut the agent off at that port (or at a port UniFi
+    aggregates with it): the port disabled, another untagged VLAN, the loss of the VLAN the switch has its address in,
+    BPDU guard, spanning tree off, port isolation, port security, storm control, an egress limit, a forced speed, a
+    mirror port, another link aggregation. As with the other backends nothing of that config is sent, the log says why
+    (`translator: NOT SENT to ...`, again at each try and drift check), and the controller keeps the switch in
+    Provisioning until the setting is changed in UniFi. What the switch already runs is not refused, nor what the
+    applied record says the agent set there earlier, so to have such a setting, type it on the switch. A setting that
+    goes is never refused. Without `CISCO_UPLINK` the agent does not know which port to guard, and warns about it in the log when changes are on.
 - **Whatever the setup**, an SVI the switch has and the applied record does not say the agent made (a management
   SVI, anything typed by hand) is never rewritten or removed: a network UniFi routes on that VLAN is logged and not
   routed by the agent. The same for `ip routing` set before the agent wanted it: the agent never writes or removes
   it. Delete such an SVI by hand to let UniFi route its VLAN. A state directory that starts empty (a new volume)
-  therefore treats the agent's own earlier SVIs as hand-made.
+  therefore treats the agent's own earlier SVIs as hand-made. Isolate Network does not work for a network on such
+  an SVI, which is logged as a warning; it does keep other networks from it (Layer 3, below).
 
 Until the running config has been read once (the switch did not answer at start), the agent renders as if in
 band and unknown: no routing, the ACL keeping `CISCO_HOST` open; nothing is pushed until it can read the switch
@@ -501,7 +515,7 @@ Decisions:
   802.1X on either; not tried), the uplink named by `CISCO_UPLINK` or its aggregation (the switch above runs no
   supplicant, so closing it cuts off every port), and a port whose VLANs are left as they are (native None). Their
   mode is logged and the port stays open.
-- **No `CISCO_UPLINK`, no 802.1X.** The agent's own guess at the uplink (the up port with the most MACs) can change
+- **No `CISCO_UPLINK`, no 802.1X.** The agent's own guess at the uplink (`docs/deploy.md`, "The uplink") can change
   from one read to the next, and a wrong guess would close the real uplink. So without `CISCO_UPLINK` the agent does
   not claim 802.1X (the settings check warns at start), and `render()` writes 802.1X on no port.
 - **No usable server** (a secret the agent will not type: empty, over 128 characters, with a space, a `?`, which
@@ -572,7 +586,7 @@ switch static route. Nothing is rendered while `switch.routing_enabled` is false
 | each `switch.routing_interface.N` (the routed networks and the controller's transit, VLAN 4040) | `vlan <id>` (even if no port carries it), `interface Vlan<id>` with `description <name>`, `ip address <ip> <mask>`, `no shutdown` |
 | `opmode=dhcp_relay`, `dhcp_relay.K.ip` | `ip helper-address <ip>` per server on the SVI |
 | `opmode=dhcp_server`, `dhcp_server.*` | `ip dhcp pool UNIFI-<vlan>` with `network`, `default-router`, `dns-server`, `lease <d> [<h> [<m>]]` (none for one day, IOS's default; a gateway that is not an IPv4 address becomes the SVI's own address, and a lease time that is not whole seconds up to a year leaves the default, each logged); `ip dhcp excluded-address` for the rest of the subnet (IOS leases from all of it otherwise) and for the SVI's own address if it lies in the range |
-| `purpose=guest` (Isolate Network) | `ip access-list extended UNIFI-ISOLATE-<vlan>`: `deny` to and from each other network routed on the switch, then `permit ip any any`; applied `in` and `out` on the network's SVI |
+| `purpose=guest` (Isolate Network) | `ip access-list extended UNIFI-ISOLATE-<vlan>`: `deny` to and from each other network routed on the switch, on whichever interface, then `permit ip any any`; applied `in` and `out` on the network's SVI |
 | `route.K` with `gateway=<ip>` / `gateway=Null0` / `interface=<id>` | `ip route <prefix> <mask> <ip>` / `... Null0` / `... Vlan<id of that network>`; the transit's route 1 is the switch's default route |
 
 Decisions:
@@ -592,6 +606,15 @@ Decisions:
   catches traffic routed into the network). The transit is left open: the gateway is the network's way out and,
   for networks the gateway routes, decides itself (disunified's reading, NOTICE). DHCP relay answers come from the
   switch itself and are not filtered by the outbound list.
+  - The networks on interfaces the agent did not make count too (another SVI, VLAN 1's, a routed port), with the
+    addresses the running config shows, secondary ones included, whatever UniFi has for that VLAN. Not one in a VRF
+    or shut down: the switch does not route there. An interface made or changed later is in the list from the next
+    push or drift check. For an address by DHCP the running config names no network: UniFi's for that VLAN is taken,
+    and without one a warning says what the isolated networks are not kept from.
+  - The gateway may be in one of those, so the DHCP relay servers (UDP 67, and port 53) and DNS servers (port 53)
+    UniFi gives the isolated network stay reachable there. A DNS server elsewhere that a relayed DHCP server hands
+    out is not known to the agent and is blocked there.
+  - A network behind a router in another network (a static route) is not in the list.
 - **Not done:** route distances (the controller does not push them), OSPF, BGP, routed ports and VRRP (not claimed:
   OSPF and BGP need their own bits and a routing daemon config the agent would have to translate, routed ports
   `no switchport` on a mapped port, VRRP a second switch), `switch.netconf.public.*` (unused).
@@ -831,6 +854,9 @@ error with the next command. Behaviour proven on the 3850-12XS (16.12.07):
   (found on a 3850-24T).
 - A prompt that leaves configuration mode, no answer within 15 s, or a closed session stops the push. Nothing is
   recorded and the next config or drift check sends it again.
+- Those 15 s (60 for a `show`, 120 for `write memory`) are for a silence. A whole answer may take four times as long, at
+  most 240 s, so a switch that sends a character now and then does not hold the agent for good. The longest `show
+  running-config` measured took under 3 s together with the other reads of a drift check. An answer over 8 MiB is given up.
 
 ## Identity pinning
 
@@ -903,7 +929,9 @@ before authentication: "Host key is not trusted"); `CISCO_REPIN=1` re-pinned bot
   not drift; a hand-made `shutdown` is, since the agent writes `no shutdown` on every port UniFi has enabled.
 - **No loops.** If a block shows the same difference again right after a clean re-push, IOS writes that line
   differently from the agent, or keeps refusing it. The block is logged once and left alone until its desired
-  lines change.
+  lines change. If IOS refused a line that keeps something out (802.1X, port security, isolation, BPDU guard, a disabled
+  port, a port's access list), the block is not sent again either, but the config does not count as applied:
+  the log says so, the controller keeps the switch in Provisioning, and the port table shows the port as it is, open.
 
 Proven on the 3850-12XS with the agent code run from a scratch copy against the switch and its controller
 config: with no drift, a check took 0.9 s. A hand change (one port made an access port in VLAN 30 with a
@@ -921,6 +949,27 @@ the console cable is plugged into): hostname, management address on Gi0/0 (Mgmt-
 admin, SSH v2, HTTPS, NETCONF and RESTCONF. NETCONF answers within seconds; RESTCONF returns 502 for about two
 minutes after `restconf`. The 3850-12XS may come up as stack member 2 (ports `Te2/0/x`). On the 3850-24T's
 C3850-NM-2-10G uplink module only slots 3 and 4 are 10G (`Te1/1/3`, `Te1/1/4`); slots 1 and 2 are 1G.
+
+## Catalyst 3650
+
+> **We have no report from a 3650 yet.** It should work because the 3650 runs the same IOS-XE releases as the 3850, up to 16.12, with the same commands; only the
+> ports differ. Start with `CISCO_APPLY=0` and read what the agent would send. A report of a real one is welcome.
+
+`examples/catalyst-3650-48.env` is for one with 48 ports. The uplinks are built in, and their names depend on the model, so take them from
+`show interfaces status`:
+
+| Model | Ports besides Gi1/0/1-48 | `CISCO_PORTS` |
+|---|---|---|
+| 48TS, 48PS, 48FS | four 1G SFP cages | `Gi1/0/1-48,Gi1/1/1-4` |
+| 48TD, 48PD, 48FD | two of the cages are 10G | probably `Gi1/0/1-48,Gi1/1/1-2,Te1/1/3-4`, as on a 3850's 2x10G module |
+| 48TQ, 48PQ, 48FQ | four 10G SFP+ cages | `Gi1/0/1-48,Te1/1/1-4` |
+
+- **IOS-XE 16.12** is what the agent was proven with. Older releases may lack the RESTCONF models it reads ("Telemetry").
+- **A gigabit cage** (`Gi1/1/1`) is reported as SFP, and no speed or duplex is sent to it.
+- **PoE is left alone.** On a 48PS, 48PD, 48FS and the like the ports keep powering what they power, but UniFi shows no PoE and cannot switch it off.
+- **Multigigabit ports** (12X48 and 48FQM models) are named `Te1/0/N` and are reported as SFP+ cages, which they are not.
+- In a stack, `Gi2/0/1` and so on belong to the second switch. UniFi's 48-port model has 52 ports, so map one switch's.
+- `US48PRO2` (USW Pro 48) has the same 48 ports and four cages. It is not in the list of models tried with a controller in `docs/testing.md`; an SNMP user runs it (issue #139).
 
 ## Results
 

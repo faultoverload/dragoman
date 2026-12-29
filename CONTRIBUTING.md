@@ -1,9 +1,7 @@
 # Contributing
 
-Bug reports, hardware reports, fixes and pull requests for any other switch are all welcome. The Juniper, Horaco and
-SNMP backends have run on virtual switches only, the MikroTik RouterOS one has only read a real one, and the Brocade and
-Ruckus ICX, SwOS Lite and TP-Link Easy Smart ones have run on one switch each: they are starting points for somebody with
-the hardware to finish.
+Bug reports, hardware reports, fixes and pull requests for any other switch are all welcome. Most backends are starting points
+for somebody with the hardware to finish: the README's table says what each has run on.
 This page is what a change needs to be merged.
 
 ## Setting up
@@ -21,6 +19,12 @@ The on-switch agent (`switch/`, `docs/switch.md`) needs Go 1.27, from `switch/`:
 
     gofmt -l . && go vet ./... && go test ./...
     ./build.sh dist     # the release binaries: MIPS and ARM
+
+The ESP32 firmware (`esp32/`, `docs/esp32.md`) needs ESP-IDF 5.5, from `esp32/`:
+
+    idf.py build
+    python test/check.py "$(bash test/run.sh | tail -1)"
+    bash carrier/build.sh     # only after a change to carrier/carrier.c; needs SDCC
 
 That is what CI runs (the pip-audit steps check the pinned Python packages against published advisories), and it
 needs no switch and no controller (`docs/testing.md`). To try the agent against a controller, use a throwaway one in Docker
@@ -64,39 +68,65 @@ they are what the protocol docs record.
 
 | Path | What |
 |---|---|
-| `agent/` | The container's agent and its image (`Dockerfile`, `requirements.txt`, `healthcheck.py`): `settings.py` (every setting, checked at start), `inform.py` (packet format), `sshd.py` and `devauth.py` (adoption, device SSH), `dragoman.py` (main loop, simulated backend), `backend.py` (what a backend implements: the abstract class every backend subclasses, controller command dispatch, PoE hooks; `docs/protocol.md`, "Backends"), `capabilities.py` (the capability bits claimed for what a backend honours), `lifecycle.py` (cfgversion after apply, authkey gate, missed Forget, URL checks), `mactimes.py` (MAC learn times), `rates.py` (port byte rates), `oneoff.py` (locate, restart, upgrade), `seed.py` and `controller_api.py` (first push after adoption, seeding the controller: `docs/seed.md`), `cisco.py` (Catalyst backend) with its feature modules `cisco_*.py` (`docs/cisco.md`), `routeros.py` (MikroTik, `docs/routeros.md`), `swos.py` (MikroTik SwOS Lite, `docs/swos.md`), `tplink.py` (TP-Link Easy Smart, `docs/tplink.md`), `horaco.py` (Horaco, read-only, `docs/horaco.md`), `junos.py` (Juniper, `docs/junos.md`), `fastiron.py` (Brocade and Ruckus ICX, read-only, `docs/fastiron.md`) and `snmp.py` (read-only, `docs/snmp.md`) on `polled.py` and `portcfg.py` (the base all but the Catalyst share: `docs/backends.md`), `openwrt_*.py` (the OpenWrt translators, not yet a backend: `docs/openwrt.md`), `blocklist.py` (the controller's blocked clients), `pin.py` (the switch's certificate and host key, pinned on first use), `webread.py` (size limit and no redirects for the APIs it asks), `redact.py` |
-| `switch/` | The on-switch agent for OpenWrt, in Go (`docs/switch.md`): its translators (a port of `agent/openwrt_*.py`), the inform loop on unifi-emu's `inform.Session`, and `openwrt/` with the init script and an example settings file |
+| `agent/` | The container's agent and its image: the list below |
+| `switch/` | The on-switch agent for OpenWrt, in Go (`docs/switch.md`): its translators, the inform loop on unifi-emu's `inform.Session`, and `openwrt/` with the init script and an example settings file. `cmd/dragoman-guestshell`, `internal/iosxe` and `guestshell/` are the Guest Shell experiment (`docs/guestshell.md`) |
+| `esp32/` | Firmware for an ESP32 wired to an unmanaged TP-Link TL-SG108, in C for ESP-IDF (`docs/esp32.md`). `test/run.sh` tests it on a PC |
 | `cisco/` | Bootstrapping a Catalyst over its console: `base-config.txt`, `console.py`, `setup-switch.sh` |
-| `tools/` | `decode-pcap.py` (decode captured inform traffic, secrets removed), `lab-tests.py` and `lab-shots.js` (tests against a lab controller), `sanitize-replies.py` (scrub recorded controller replies into fixtures), `env-table.py` (the settings table in `docs/deploy.md`) |
+| `tools/` | `decode-pcap.py` (decode captured inform traffic, secrets removed), `lab-tests.py` and `lab-shots.js` (tests against a lab controller), `lab-stack.py` (the simulated stack against a throwaway controller), `sanitize-replies.py` (scrub recorded controller replies into fixtures), `env-table.py` (the settings table in `docs/deploy.md`) |
 | `tests/` | unit tests, the replay harness `replay.py` with recorded controller sequences in `fixtures/replay/` (`docs/testing.md`) |
-| `docs/` | `deploy.md`, `protocol.md`, `cisco.md`, `routeros.md`, `swos.md`, `tplink.md`, `horaco.md`, `junos.md`, `fastiron.md`, `snmp.md`, `openwrt.md`, `switch.md`, `seed.md`, `testing.md`, `backends.md` (adding a backend) |
+| `docs/` | a guide for each switch, and `deploy.md` (running the container), `protocol.md` (what UniFi and the agent say to each other), `backends.md` (adding a backend), `accesspoint.md` (showing an access point), `seed.md` (the first push), `testing.md` |
 | `examples/` | `one-switch.yaml` (the README's quick start), `compose.yaml` (two Catalysts) with their settings files, and a settings file for each other backend |
 | `.github/workflows/ci.yml` | unit tests, the image (amd64, arm64) and the on-switch agent's tests and builds (MIPS, ARM) on every push; a `v*.*.*` tag publishes the image and attaches the on-switch binaries to the release |
+| `.github/workflows/lab-stack.yml` | `tools/lab-stack.py` on a GitHub runner, started by hand (`docs/testing.md`, "Stack test") |
 | `NOTICE` | material taken from other projects, with their licences |
 | `CONTRIBUTING.md`, `SECURITY.md` | how to contribute; how to report a vulnerability |
+
+In `agent/`, each module says at its top what it does:
+
+- **the agent**: `dragoman.py` (main loop, simulated switch), `settings.py` (every setting, checked at start), `inform.py` (packet
+  format), `identity.py` (what each UniFi model says of itself), `lifecycle.py`, `oneoff.py` (locate, restart, upgrade), `sshd.py` and
+  `devauth.py` (adoption, device SSH), `seed.py` and `controller_api.py` (the first push), `healthcheck.py`;
+- **what backends build on**: `backend.py` (the interface), `polled.py` and `portcfg.py` (the base all but the Catalyst share),
+  `capabilities.py` (what the controller is told the switch can do), `clishell.py` and `cliwrite.py` (a switch with a command line),
+  `accesspoint.py`, `webread.py`, `pin.py` (the switch's certificate and host key), `blocklist.py`, `mactimes.py`, `rates.py`, `redact.py`;
+- **the backends**: `docs/backends.md` lists them with their modules.
 
 ## Adding a backend
 
 `docs/backends.md` is the checklist. The agent around the backend (inform, adoption, capability claims) stays the
 same, so a backend is mostly translators plus a way to read the switch's state. **Any other switch is welcome** (Aruba,
-Arista, Zyxel, Dell and so on). A backend may start on a virtual switch, or read-only, as long as its doc says so
+Arista, Dell and so on). A backend may start on a virtual switch, or read-only, as long as its doc says so
 at the top. These exist and need somebody with the hardware:
 
-- **MikroTik RouterOS 7** exists, and has made changes on a virtual MikroTik only (`docs/routeros.md`): reports from real
+- **MikroTik RouterOS 7** exists, and has changed no more than one port's VLAN on a physical one (`docs/routeros.md`): reports from real
   switches, trying its PoE (`ROUTEROS_POE`), and isolation and storm control, are what it needs next.
-- **MikroTik SwOS Lite** (`docs/swos.md`) and **TP-Link Easy Smart** (`docs/tplink.md`) have each run on one switch: reports from
-  other models are what they need next.
-- **Horaco** and the same switches under other brands are shown read-only (`docs/horaco.md`), tried on the vendors' firmware in
-  an emulator only: a report from a physical one comes first, then writing and PoE.
+- **MikroTik SwOS Lite** (`docs/swos.md`), **full SwOS** (`docs/swos_full.md`) and **TP-Link Easy Smart** (`docs/tplink.md`) have each
+  run on one switch: reports from other models are what they need next.
+- **Zyxel GS1200** (`docs/zyxel.md`) has run on one GS1200-8: reports from a GS1200-5 and from other firmware are what it needs next.
+- **Horaco** and the same switches under other brands (`docs/horaco.md`): showing has run on one HC-SWTGW218AS, changing on the
+  vendors' firmware in an emulator only. A dry run on a physical one comes first, then writing on a port that does not matter, and
+  reports from other models. PoE is missing.
 - **Juniper EX and QFX** has run on a virtual Juniper only (`docs/junos.md`): a report of what it reads from a physical switch
   comes first.
-- **Brocade and Ruckus ICX** are shown read-only over SSH (`docs/fastiron.md`) and have run on one ICX7250: PoE readings
-  and reports from other models come first, then a way to undo a change that cuts the agent off, which writing needs.
-- **TP-Link Omada and Netgear** are shown read-only over SNMP (`docs/snmp.md`). Setting VLANs on them needs somebody with
+- **Brocade and Ruckus ICX** (`docs/fastiron.md`): showing has run on one ICX7250, changing on a simulated switch only. A report of a
+  change on a real one, on a port that does not matter, comes first, then link aggregation and port speeds.
+- **Cisco SG200-08P** (`docs/sg200.md`) reads one real switch on 1.0.8.3. Reports from the SG200-08 and from an SG200-08P delivering power would help. Keep login files and raw pages private.
+- **Cisco SG350** and the rest of the 350 and 550 series (`docs/sg350.md`): written from the command reference, run on a simulated switch only. A
+  read-only report from a real one comes first.
+- **Ubiquiti EdgeSwitch** (`docs/edgeswitch.md`): VLANs and most port settings work on one ES-16-XG. Reports from other models come first,
+  then spanning tree, link aggregation and PoE (`EDGESWITCH_POE`).
+- **RTLPlayground** (`docs/rtlplayground.md`): showing has run on two real switches, changing on a mock only. A dry run comes first, then
+  a change on a port that does not matter.
+- **TP-Link Omada and Netgear** are shown read-only over SNMP (`docs/snmp.md`), so far on two Netgear GS348T. That model can be
+  changed too, as an option (`docs/gs348t.md`). Reports from other models come first. Setting VLANs on them needs somebody with
   the switch, to see what each model accepts and what undoes a change that cuts the agent off.
+- **A Catalyst from its own Guest Shell** (`docs/guestshell.md`) is an experiment that has run on no switch: the output of
+  `dragoman-guestshell -probe` from a 3650 or 3850 is the first thing it needs.
+- **Unmanaged switches with an ESP32** (`docs/esp32.md`) is an experiment on one TL-SG108. The chip's ID and a copy of its settings memory from other cheap switches
+  come first, then reports from days of use with real devices.
 - **OpenWrt switches** (`docs/switch.md`): the on-switch agent reads the ports and features of any switch with a DSA driver,
   and has run on one Realtek RTL9302D only. The output of `dragoman-switch -probe` from any other is the first thing it
-  needs; then what each feature really does there. The container's OpenWrt translators (`docs/openwrt.md`) are not in use.
+  needs; then what each feature really does there.
 
 Open an issue before you start a large one, so two people don't build the same thing.
 

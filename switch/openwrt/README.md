@@ -14,7 +14,8 @@ The binary comes with each release, by the switch's processor (`uname -m`, and `
 |---|---|
 | `dragoman-switch-linux-mips-softfloat` | big-endian MIPS: every Realtek switch OpenWrt supports (`mips_24kc`, `mips_4kec`) |
 | `dragoman-switch-linux-mipsle-softfloat` | little-endian MIPS (`mipsel_...`) |
-| `dragoman-switch-linux-armv7` | 32-bit ARM with an FPU (`arm_cortex-a...`) |
+| `dragoman-switch-linux-armv7` | 32-bit ARMv7 with an FPU: a `DISTRIB_ARCH` that names one (`arm_cortex-a7_neon-vfpv4`, `arm_cortex-a9_vfpv3-d16`) |
+| `dragoman-switch-linux-armv7-softfloat` | 32-bit ARMv7 without one, or whose OpenWrt kernel leaves it off: a bare `arm_cortex-a9` (`bcm53xx`, such as the Meraki MX64 and MX65) |
 | `dragoman-switch-linux-arm64` | 64-bit ARM (`aarch64_...`) |
 
 Only the first has run on a switch. To build it, from `switch/` (Go 1.27; `docs/switch.md`, "Building and testing", for the
@@ -48,7 +49,8 @@ the second patch adds.
 For an RTL930x, apply the patches in `patches/realtek/` here in the OpenWrt tree (`patch -p1`), in the order of their numbers, before
 building. Without 0001 the switch routes with its processor (`docs/switch.md`, "Routing in the chip"), without 0002 it limits
 only broadcast storms, without 0003 it takes no QoS profiles, and without 0004 do not set `option dhcp_guarding '1'`: the DHCP servers you
-name would not be heard. Without 0005 it takes no MAC ACL rules. All five ran on an RTL9302D.
+name would not be heard. Without 0005 it takes no MAC ACL rules. All five ran on an RTL9302D, on OpenWrt main 5706a14 (2026-12-24), which
+they are made for.
 
 Add `ustp` to the image's packages too: with it the switch runs RSTP (OpenWrt's ustpd), without it the kernel's
 slower STP. Storm control, port mirroring and egress rate limits need tc and its modules in the image: add `tc-tiny kmod-sched-core kmod-sched-flower

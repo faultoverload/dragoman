@@ -6,11 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/wmcparla/dragoman/switch/internal/identity"
 	"github.com/wmcparla/dragoman/switch/internal/lldp"
 )
 
@@ -30,7 +30,11 @@ func writeTree(t *testing.T, root string, files map[string]string) {
 func payload(t *testing.T, r *rig) map[string]any {
 	t.Helper()
 	var m map[string]any
-	if err := json.Unmarshal(r.a.session.BuildPayload(r.now), &m); err != nil {
+	sent, err := identity.Wire(r.a.session.BuildPayload(r.now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(sent, &m); err != nil {
 		t.Fatal(err)
 	}
 	return m
@@ -103,8 +107,7 @@ func TestAdoptedPayload(t *testing.T) {
 	if m["serial"] != "020000000001" || m["uptime"] != 100.0 || m["locating"] != false {
 		t.Errorf("serial %v uptime %v locating %v", m["serial"], m["uptime"], m["locating"])
 	}
-	b, _ := json.Marshal(m)
-	if strings.Contains(string(b), "poe") {
+	if p1["port_poe"] != false || p1["poe_caps"] != 0.0 || p1["poe_mode"] != nil || m["total_max_power"] != 0.0 {
 		t.Error("the payload claims PoE")
 	}
 	if lt := m["lldp_table"].([]any); len(lt) != 0 {
@@ -119,11 +122,11 @@ func TestAdoptedPayload(t *testing.T) {
 	}
 }
 
-func TestPendingPayloadIsIdentityOnly(t *testing.T) {
-	r := newRig(t, false, false)
-	m := payload(t, r)
-	if m["port_table"] != nil || m["sys_stats"] != nil || m["mac"] != testMAC || m["model"] != "US24PRO" || m["default"] != true {
-		t.Fatalf("%v", m)
+func TestPendingPayload(t *testing.T) {
+	m := payload(t, newRig(t, false, false))
+	if m["state"] != 1.0 || m["default"] != true || m["x_authkey"] != nil || m["_default_key"] != nil ||
+		len(m["port_table"].([]any)) != 26 {
+		t.Error(m)
 	}
 }
 
@@ -176,5 +179,27 @@ func TestTemperatureAndSFP(t *testing.T) {
 	}
 	if _, ok := ports[0].(map[string]any)["sfp_found"]; ok {
 		t.Error("a copper port reports sfp_found")
+	}
+}
+
+// With ustpd the kernel names this switch as the root, which is not known to be so.
+func TestSpanningTreeRootOnlyFromTheKernel(t *testing.T) {
+	for state, want := range map[string]any{"1": "02:00:00:00:00:0b", "2": nil} {
+		r := newRig(t, false, true)
+		writeTree(t, r.a.tel.Root, map[string]string{
+			"sys/class/net/switch/bridge/priority":  "4096\n",
+			"sys/class/net/switch/bridge/stp_state": state + "\n",
+			"sys/class/net/switch/bridge/root_id":   "1000.02000000000b\n",
+			"sys/class/net/lan1/brport/path_cost":   "4\n",
+		})
+		os.Remove(filepath.Join(r.a.tel.Root, "sys/class/net/lan1/master"))
+		if err := os.Symlink("../switch", filepath.Join(r.a.tel.Root, "sys/class/net/lan1/master")); err != nil {
+			t.Fatal(err)
+		}
+		m := payload(t, r)
+		cost := m["port_table"].([]any)[0].(map[string]any)["stp_pathcost"]
+		if m["stp_priority"] != 4096.0 || m["root_switch"] != want || (cost != nil) != (want != nil) {
+			t.Errorf("stp_state %s: priority %v root %v cost %v", state, m["stp_priority"], m["root_switch"], cost)
+		}
 	}
 }

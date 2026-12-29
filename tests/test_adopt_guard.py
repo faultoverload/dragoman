@@ -7,13 +7,17 @@ from unittest import mock
 
 import tests.util  # noqa: F401  (puts agent/ on the path)
 import cisco
+import edgeswitch
 import fastiron
 import horaco
 import junos
+import netgear_nsdp
 import routeros
+import sg350
 import snmp
 import swos
 import tplink
+import zyxel
 
 LOGIN = {"HOST": "192.0.2.9", "USER": "u", "PW": "p"}
 WRITING = {
@@ -21,11 +25,15 @@ WRITING = {
     "ROUTEROS": (routeros.RouterOSBackend, {**LOGIN, "PORTS": "ether1-3"}),
     "SWOS": (swos.SwosBackend, {**LOGIN, "UPLINK": "1"}),
     "TPLINK": (tplink.TplinkBackend, {**LOGIN, "UPLINK": "8"}),
+    "NETGEAR_NSDP": (netgear_nsdp.NetgearNsdpBackend, {"HOST": "192.0.2.9", "PW": "p", "UPLINK": "8"}),
+    "ZYXEL": (zyxel.ZyxelBackend, {**LOGIN, "UPLINK": "8"}),
     "JUNOS": (junos.JunosBackend, {**LOGIN, "PORTS": "ge-0/0/0"}),
 }
 READING = {
+    "EDGESWITCH": (edgeswitch.EdgeSwitchBackend, LOGIN),
     "FASTIRON": (fastiron.FastIronBackend, LOGIN),
     "HORACO": (horaco.HoracoBackend, LOGIN),
+    "SG350": (sg350.SG350Backend, LOGIN),
     "SNMP": (snmp.SnmpBackend, {"HOST": "192.0.2.9", "COMMUNITY": "c"}),
 }
 OWN, OTHER = "http://192.0.2.5:8080/inform", "http://198.51.100.7:8080/inform"

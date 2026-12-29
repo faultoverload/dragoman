@@ -18,7 +18,6 @@ import logging
 import os
 import re
 import secrets
-import time
 import urllib.request
 
 import polled
@@ -87,9 +86,11 @@ class Api:
         headers = {"Content-Type": "text/plain"} if method == "POST" else {}
         conn = http.client.HTTPConnection(self.host, self.port, timeout=TIMEOUT)
         try:
-            conn.request(method, path, body, {**headers, **({"Authorization": auth} if auth else {})})
-            r = conn.getresponse()
-            return r.status, r.getheader("WWW-Authenticate") or "", webread.read(r)
+            with webread.deadline(conn):
+                conn.request(method, path, body, {**headers, **({"Authorization": auth} if auth else {})})
+                r = conn.getresponse()
+                answer = r.status, r.getheader("WWW-Authenticate") or "", webread.read(r)
+            return answer
         except http.client.HTTPException as exc:
             raise OSError(f"{method} {path}: {type(exc).__name__}") from None
         finally:
@@ -132,12 +133,16 @@ class Raw:
             self.members = {v["i01"]: v["i02"] for v in vlan}
             self.igmp = {v["i01"]: v["i03"] for v in vlan}
             lists = [fwd["i15"], fwd["i17"], fwd["i18"], link["i05"], lacp["i03"]]
-            numbers = [fwd["i19"], rstp["i01"], *(link[k] for k in LINK_FIELDS if k not in ("i0a", "i05"))]
+            numbers = [fwd["i19"], rstp["i01"], *(link[k] for k in LINK_FIELDS if k not in ("i0a", "i05")), link["i06"], link["i15"]]
         except (KeyError, TypeError) as exc:
             raise ValueError(f"not the SwOS Lite settings this backend knows ({exc} missing)") from None
         if not self.count or any(not isinstance(x, list) or len(x) != self.count for x in lists) \
-                or not all(isinstance(n, int) for n in numbers):
+                or not all(isinstance(n, int) for n in (*numbers, *self.members, *self.members.values(), *(n for x in lists for n in x))):
             raise ValueError("not the SwOS Lite settings this backend knows")
+
+
+def link_up(link, i):
+    return bit(link["i06"], i) and not bit(link["i15"], i)   # i15: a link that is paused
 
 
 def default_name(i, count, sfp):
@@ -177,6 +182,8 @@ def refusals(want, live, raw, uplink, protect=frozenset()):
     out = []
     if uplink is None:
         out.append("SWOS_UPLINK is not set, so the port that must stay reachable is not known")
+    elif no := portcfg.no_link(uplink, {i + 1 for i in range(raw.count) if link_up(raw.link, i)}, "SWOS_UPLINK"):
+        out += no
     else:
         w, have = want.ports[uplink], live.ports[uplink]
         if not w.enabled:
@@ -270,7 +277,7 @@ def table(link, rstp, stats, hosts, natives, sfp):
         macs.setdefault(h["i02"], []).append(h["i01"])
     for i in range(count):
         wide = lambda low, high: stats[low][i] + (stats[high][i] << 32)
-        up = bit(link["i06"], i) and not bit(link["i15"], i)   # i15: a link that is paused
+        up = link_up(link, i)
         code = link["i08"][i]
         rx = {"unicast": wide("i05", "i27"), "multicast": wide("i08", "i2b"), "broadcast": wide("i07", "i29")}
         tx = {"unicast": wide("i11", "i28"), "multicast": wide("i13", "i2c"), "broadcast": wide("i14", "i2a")}
@@ -325,9 +332,12 @@ class SwosBackend(PolledBackend):
         self.ports = [f"port{i}" for i in range(1, count + 1)]
 
     def read_config(self):
-        self._raw = Raw(*(self.api("GET", p) for p in ("fwd.b", "vlan.b", "link.b", "rstp.b", "lacp.b")))
-        self._found(self._raw.count)
-        return config(self._raw, self.sfp)
+        try:
+            self._raw = Raw(*(self.api("GET", p) for p in ("fwd.b", "vlan.b", "link.b", "rstp.b", "lacp.b")))
+            self._found(self._raw.count)
+            return config(self._raw, self.sfp)
+        except (AttributeError, LookupError, TypeError, OverflowError, RecursionError) as exc:   # push() must get to its undo
+            raise ValueError(f"an answer this backend does not know ({type(exc).__name__}: {exc})") from None
 
     def _reconcile(self, drift=False):
         if not self.ports:   # the number of ports comes from the switch
@@ -375,26 +385,13 @@ class SwosBackend(PolledBackend):
             for page, value in ops:
                 log.info("  %s %s", page, encode(value))
                 self.api("POST", page, value)
-            left = self._differs(want)
+            left = self.differs(want, CONFIRM)
         except polled.ERRORS as exc:
             left = f"a write failed: {exc}"
         if not left:
             return True
         log.info("translator: NOT CONFIRMED on %s (%s); writing the old settings back", self.host, left)
         return self._undo(want, live, raw)
-
-    def _differs(self, want):
-        """What still differs from `want` after CONFIRM seconds, in words; empty once the switch reads back as it."""
-        end, left = time.monotonic() + CONFIRM, "never read back"
-        while time.monotonic() < end:
-            try:
-                left = "; ".join(f"{w}: {t}" for w, t, _ in portcfg.diff(want, self.read_config()))
-                if not left:
-                    return ""
-            except polled.ERRORS as exc:
-                left = str(exc)
-            time.sleep(2)
-        return left
 
     def _undo(self, want, live, raw):
         """False once the switch runs its settings from before the push again, None when that is not known."""
@@ -403,7 +400,7 @@ class SwosBackend(PolledBackend):
                 self.api("POST", page, value)
             except polled.ERRORS as exc:
                 log.info("translator: %s did not take %s back (%s)", self.host, page, exc)
-        left = self._differs(live)
+        left = self.differs(live, CONFIRM)
         if left:
             log.info("WARNING: the old settings of %s are not confirmed (%s): check its web page", self.host, left)
             return None

@@ -4,7 +4,7 @@
 > everything it sets and the undo are proven on an unused port ("Proven, and not"). Start in dry run.
 
 `DEVICE_BACKEND=swos` puts a MikroTik on SwOS Lite behind the controller, over the API its own web page uses. Full SwOS
-(CSS3xx, CRS3xx) names its settings differently: the agent says so and changes nothing. For RouterOS see `docs/routeros.md`.
+(CSS3xx, CRS3xx) names its settings differently: this backend says so and changes nothing; for one of those see `docs/swos_full.md`. For RouterOS see `docs/routeros.md`.
 
 ## Running it
 
@@ -63,7 +63,7 @@ not say which VLAN a MAC address is in, so each is shown in its port's untagged 
 SwOS has no transaction and does not undo a change by itself. Instead:
 
 - the uplink (`SWOS_UPLINK`) is never disabled, and its untagged VLAN and spanning tree are never changed: a config that asks
-  for it is refused whole, with the reason in the log. The agent must reach the switch through that untagged VLAN;
+  for it is refused whole, with the reason in the log. So is every config while that port has no link, as the number is then wrong. The agent must reach the switch through that untagged VLAN;
 - a port in `SWOS_PROTECT` is never changed at all, in the same way;
 - ports are added to VLANs first, then moved, then taken out of the old VLANs;
 - the settings are read back, and when they differ after 30 seconds the old ones are written back.

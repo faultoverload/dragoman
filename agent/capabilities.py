@@ -43,6 +43,13 @@ SW_KEEPALIVE_LOOP_PROTECTION = 1048576
 SW_PROAV_QOS = 8388608         # the port editor's QoS profiles (Pro AV)
 SW_IGMP_SNOOPING_ADVANCED = 67108864
 
+# Stacking (experiment, docs/protocol.md "Stacking"): claimed only by the simulated switch with DEVICE_STACK_UNITS
+# above 1, through stack_claim(), so no backend's `features` can name it.
+SW_STACKING = 134217728        # switch_caps.feature_caps
+STACK_CAPS = 139042888         # switch_caps.stack_caps: copied from firmware, not understood
+MAX_STACK_UNIT = 4             # switch_caps.max_stack_unit
+STACK_MAX_AGGREGATES = 32      # a stack's max_aggregate_sessions is capped here
+
 # switch_caps.feature_caps2
 SW2_LINK_DEBOUNCE = 1
 
@@ -106,6 +113,9 @@ FEATURES = {
     # Switch ACL rules (Policy Table, switch.acl.ip.N.* / switch.acl.mac.N.*) have no bit: the counts
     # max_custom_ip_acls and max_custom_mac_acls are the claim, and a count of 0 keeps that kind of rule away.
     "acl-ip": (None, 0),
+    # Offered to every switch, so without a bit: a backend names them to have them translated (portcfg.limit()).
+    "port-speed": (None, 0),
+    "mirror": (None, 0),
     "acl-mac": (None, 0),
     # The port editor's QoS profiles (per-port DSCP/CoS matching, remarking and queues), with the counts
     # max_qos_profiles and max_class_maps. The Catalyst cannot honour them (docs/cisco.md, "QoS"); the simulated
@@ -158,6 +168,9 @@ def inform_fields(features, **limits):
             "switch_caps": switch}
 
 
-def names(field, value):
-    """The FEATURES names whose bits are all set in value (for logs and tests)."""
-    return sorted(n for n, (f, v) in FEATURES.items() if f == field and value & v == v)
+def stack_claim(fields):
+    """inform_fields()'s result with the stacking claim added."""
+    switch = fields["switch_caps"]
+    switch["feature_caps"] |= SW_STACKING
+    switch.update(stack_caps=STACK_CAPS, max_stack_unit=MAX_STACK_UNIT)
+    return fields
