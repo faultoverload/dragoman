@@ -176,7 +176,7 @@ SPEC = [
     Setting("STATE_DIR", "/state", "all", None,
             "Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the "
             "switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000)."),
-    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "edgeos", "routeros", "swos", "swos_full", "tplink", "zyxel", "horaco", "rtlplayground", "junos", "fastiron", "edgeswitch", "sg350", "snmp", "engenius", "sg200", "netgear_nsdp"),
+    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "routeros", "swos", "swos_full", "tplink", "zyxel", "horaco", "rtlplayground", "junos", "fastiron", "edgeswitch", "sg350", "snmp", "engenius", "sg200", "netgear_nsdp", "edgeos"),
             "`sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a "
             "MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), "
             "`swos_full` (a MikroTik on full SwOS, `docs/swos_full.md`), "
