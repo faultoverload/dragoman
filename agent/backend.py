@@ -23,7 +23,6 @@ import abc
 import logging
 
 import capabilities
-from device_model import MODEL, MODEL_DISPLAY, SYSID
 
 log = logging.getLogger("dragoman")
 
@@ -183,19 +182,18 @@ class Backend(abc.ABC):
         """What to save of the controller's config, to apply again at the next start: all of it, unless the backend needs less."""
         return system_cfg
 
-    def model(self):
-        """(model, model_display, sysid) the device poses as in its inform.
+    def uni_model(self):
+        """(model, model_display, sysid) the device poses as in its inform, or None for the agent's own setting.
 
-        The controller draws the faceplate from the model and offers the device only the features that
-        model has, so the model is a property of the switch, not of the operator's settings. A backend
-        whose switch has its own model returns it here; the default is the agent's own setting
-        (DEVICE_MODEL, DEVICE_MODEL_DISPLAY, DEVICE_SYSID), which is what the simulated switch and the
-        backends that do not care use.
+        The controller draws the faceplate from the model and offers the device only the features that model has,
+        so the model is a property of the switch, not of the operator's settings. A backend whose switch has its own
+        model returns it here; None leaves it to DEVICE_MODEL, DEVICE_MODEL_DISPLAY and DEVICE_SYSID (agent/dragoman.py),
+        which is what the simulated switch and the backends that do not care use. (Not called `model`: an access
+        point's backend has an attribute of that name.)
 
-        The sysid is the catalog's `systemIdHexadecimal` for the model, as a number, or None to leave it
-        out.
+        The sysid is the catalog's `systemIdHexadecimal` for the model, as a number, or None to leave it out.
         """
-        return MODEL, MODEL_DISPLAY, SYSID
+        return None
 
     # --- write side ---------------------------------------------------------------------------------------------
     @abc.abstractmethod

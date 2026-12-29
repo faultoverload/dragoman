@@ -58,8 +58,6 @@ MODEL_DISPLAY = os.environ.get("DEVICE_MODEL_DISPLAY", "USW-Pro-24-PoE")
 VERSION = os.environ.get("DEVICE_VERSION", "8.0.8.17876")
 HOSTNAME = os.environ.get("DEVICE_HOSTNAME", "lab-sw01")
 SYSID = int(os.environ.get("DEVICE_SYSID", "0") or 0) or None   # the catalog's systemIdHexadecimal, as a number
-# The defaults of the agent's identity, in one place, so that the backends that do not pose as a
-# switch of their own and the ones that do agree on what the setting means (agent/device_model.py).
 
 # Port layout: copper ports first, then SFP+ cages; the last cage is the uplink. The copper defaults are a
 # gigabit US24PRO port; a 2.5G port as a real USW Flex 2.5G reports it is media 2P5GE, caps 1048687, 2500.
@@ -411,9 +409,10 @@ def payload(state, ports, ip):
         percent["cpu"] = real["cpu"]
     adopted = state["adopted"]
     serial = MAC.replace(":", "").upper()
-    # The model is the switch's own: a backend whose switch has one says so (Backend.model()), and the
-    # agent's setting is the default for the ones that do not care (agent/device_model.py).
-    model, model_display, sysid = ports.model()
+    # The model is the switch's own: a backend whose switch has one says so (Backend.uni_model()), and the
+    # agent's setting is the default for the ones that do not care.
+    own = getattr(ports, "uni_model", None)
+    model, model_display, sysid = (own() if callable(own) else None) or (MODEL, MODEL_DISPLAY, SYSID)
     caps = caps_fields(ports)
     if "switch_caps" in caps:   # a real switch names what it cannot do, with a 0
         caps["switch_caps"] = {**dict.fromkeys(identity.NO_LIMITS, 0), **caps["switch_caps"]}
@@ -449,30 +448,7 @@ def payload(state, ports, ip):
     }, ports.environment())
     if getattr(ports, "stack_units", 1) in range(2, 5):
         stack_inform(body, ports)
-    return gateway_fields(ports.inform(body), ports)
-
-
-def gateway_fields(body, ports):
-    """The gateway's own inform fields, for a backend that is a gateway.
-
-    A UniFi OS gateway is read through `if_table` and `network_table`, and is provisioned
-    through a udapi config plane. The controller sends no config sections at all unless the
-    inform says which ones the device supports (`udapi_version.versionDetail`), so a gateway
-    backend has to say it. A backend that is not a gateway keeps the switch's inform unchanged.
-    """
-    gateway = getattr(ports, "gateway", None)
-    if gateway is None:
-        return body
-    fields = gateway()
-    body.update(fields)
-    # The claims that gate the gateway-only features. Bit 1 is the speed test, bit 16 the live
-    # update: neither is claimed, because the EdgeOS does neither (docs/edgeos.md).
-    body["usg_caps"] = 0
-    body["usg2_caps"] = 0
-    # Which udapi sections the controller may send. Without this it sends none.
-    body["udapi_version"] = {"versionDetail": dict(ports.udapi_sections())}
-    return body
-
+    return ports.inform(body)
 
 
 def caps_fields(ports):
@@ -921,9 +897,6 @@ def main():
         else:
             from snmp import SnmpBackend
         ports = SnmpBackend(STATE_DIR, mac=MAC)
-    elif kind == "edgeos":
-        from edgeos import EdgeOSBackend
-        ports = EdgeOSBackend(STATE_DIR, mac=MAC)
     elif kind == "cisco12":
         from cisco12 import Cisco12Backend
         ports = Cisco12Backend(STATE_DIR, mac=MAC)

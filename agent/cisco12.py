@@ -232,10 +232,10 @@ class Cisco12Backend(PolledBackend):
     features = frozenset({"device-ssh", "stp", "stp-bpdu-guard", "stp-auto-edge", "vlan-access", "vlan-tagging",
                           "storm-control", "isolation", "port-security", "lacp"})
 
-    def model(self):
+    def uni_model(self):
         """The UniFi model this switch poses as: a USW-Pro-24, the closest 24-port switch without PoE.
 
-        The model is the switch's own, not the agent's setting (agent/device_model.py): the agent's
+        The model is the switch's own, not the agent's setting (Backend.uni_model(), agent/backend.py): the agent's
         default is a PoE model, and this switch has no PoE at all. The reasons are in
         agent/cisco12_model.py and in docs/cisco12.md, "The model".
         """

@@ -94,14 +94,14 @@ class TheModel(unittest.TestCase):
 
     def test_the_backend_says_which_model_it_poses_as(self):
         # The model is the switch's own, not the agent's setting: the agent's default is a PoE model.
-        b = cisco12.Cisco12Backend.model(None)
+        b = cisco12.Cisco12Backend.uni_model(None)
         self.assertEqual(b, (model.MODEL, model.MODEL_DISPLAY, model.SYSID))
 
     def test_another_backend_keeps_the_agents_own_model(self):
-        # The default of Backend.model() is the agent's setting, so the backends that do not care about
-        # the faceplate are not changed by this.
+        # The default of Backend.uni_model() is None, which leaves the model to the agent's setting, so the
+        # backends that do not care about the faceplate are not changed by this.
         import backend
-        self.assertEqual(backend.Backend.model(None), (backend.MODEL, backend.MODEL_DISPLAY, backend.SYSID))
+        self.assertIsNone(backend.Backend.uni_model(None))
 
 
 class Adoption(unittest.TestCase):
@@ -192,8 +192,10 @@ class Adoption(unittest.TestCase):
         b = self.backend(Switch())
         b.adopted()
         self.assertTrue(b.first.held)
-        result = b.apply(SYSTEM_CFG)
-        self.assertEqual(result, lifecycle.HELD)
+        # A dry run answers True and not HELD (polled.py: the controller would show the switch as Provisioning for
+        # good), and the hold stays. With CISCO12_APPLY=1 the answer is HELD (test_the_config_is_pushed_and_read_back).
+        self.assertTrue(b.apply(SYSTEM_CFG))
+        self.assertTrue(b.first.held)
 
     def test_the_adoption_is_refused_when_the_agent_would_change_the_switch(self):
         # The adopt guard: a device that is about to write to a switch that carries the house must not be

@@ -374,8 +374,8 @@ recovery timer, and `CISCO12_REPIN` pins the switch's SSH host key.
 
 **The model is not a setting here.** `DEVICE_MODEL`, `DEVICE_MODEL_DISPLAY` and `DEVICE_SYSID` are the agent's
 defaults for the devices it does not know the faceplate of; this backend's switch has its own model, so
-`Backend.model()` answers `US24PRO2` / `USW-Pro-24` / `60215` and those three variables are **ignored** here
-(`agent/device_model.py`, `agent/cisco12_model.py`). Setting them changes nothing for this device.
+`Backend.uni_model()` answers `US24PRO2` / `USW-Pro-24` / `60215` and those three variables are **ignored** here
+(`Backend.uni_model()` in `agent/backend.py`, `agent/cisco12_model.py`). Setting them changes nothing for this device.
 
 `docs/deploy.md` has the full table and the image, the state directory and the secrets.
 
