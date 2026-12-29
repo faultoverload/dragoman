@@ -278,6 +278,44 @@ class Guarding(unittest.TestCase):
         no = self.reasons(want({3: portcfg.Port(native=30, tagged=frozenset({40}))}))
         self.assertEqual(no, [])
 
+    # --- SG300_WRITE_PORTS: the only ports a push may change -------------------------------------------
+    def allowing(self, *ports):
+        self.guard = self.guard._replace(write_ports=frozenset(ports))
+
+    def test_with_no_write_ports_set_any_unguarded_port_may_change(self):
+        self.assertIsNone(self.guard.write_ports)
+        self.assertEqual(self.reasons(want({3: portcfg.Port(native=30), 4: portcfg.Port(native=30)})), [])
+
+    def test_a_port_that_is_allowed_may_change(self):
+        self.allowing(3)
+        self.assertEqual(self.reasons(want({3: portcfg.Port(native=30, tagged=frozenset({40}))})), [])
+
+    def test_a_plan_that_touches_a_port_that_is_not_allowed_is_refused_whole(self):
+        self.allowing(3)
+        no = self.reasons(want({3: portcfg.Port(native=30, tagged=frozenset({40})),
+                                4: portcfg.Port(native=30, tagged=frozenset({40}))}))
+        self.assertTrue(any(r.startswith("port 4") and "SG300_WRITE_PORTS" in r for r in no), no)
+        self.assertFalse(any(r.startswith("port 3") for r in no), no)
+
+    def test_a_name_on_a_port_that_is_not_allowed_is_refused_too(self):
+        self.allowing(3)
+        no = self.reasons(want({5: portcfg.Port(name="new name")}))
+        self.assertTrue(any(r.startswith("port 5") for r in no), no)
+
+    def test_no_vlan_is_deleted_while_write_ports_are_set(self):
+        self.allowing(3)
+        change = sg300_write.Change("VLAN 20", "vlan", 20, "deleted")
+        self.assertTrue(any("VLAN 20" in r and "SG300_WRITE_PORTS" in r
+                            for r in sg300_write.write_ports_reasons(frozenset({3}), [change])))
+
+    def test_a_vlan_may_be_created_while_write_ports_are_set(self):
+        change = sg300_write.Change("VLAN 50", "vlan", None, 50)
+        self.assertEqual(sg300_write.write_ports_reasons(frozenset({3}), [change]), [])
+
+    def test_a_change_that_is_no_port_and_no_vlan_is_refused(self):
+        change = sg300_write.Change("switch", "stp", False, True)
+        self.assertTrue(sg300_write.write_ports_reasons(frozenset({3}), [change]))
+
     def test_the_ap_port_is_found_from_the_switch_not_from_a_setting(self):
         # The access point's port comes from the LLDP neighbour's capabilities.
         self.assertEqual(sg300_cli.lldp_capabilities(text("lldp-neighbors"))[2], frozenset({"B", "W"}))
@@ -383,6 +421,22 @@ class Emulated(unittest.TestCase):
         self.assertNotIn("copy running-config startup-config", switch.typed)
         self.assertFalse(switch.saved)
         self.assertIn("copy startup-config running-config", switch.typed)
+
+    def test_write_ports_that_name_the_changed_port_let_the_push_go(self):
+        switch = Sg300()
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="0", SG300_WRITE_PORTS="3")
+        b._cfg = self.config()
+        b._reconcile()
+        self.assertIn("description \"SBC New\"", switch.typed)
+
+    def test_write_ports_that_do_not_name_the_changed_port_send_nothing(self):
+        switch = Sg300()
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="0", SG300_WRITE_PORTS="5")
+        b._cfg = self.config()
+        b._reconcile()
+        self.assertNotIn("description \"SBC New\"", switch.typed)
+        self.assertFalse(any(c.startswith(("description", "switchport", "shutdown", "vlan")) for c in switch.typed),
+                         switch.typed)
 
     def test_a_refusal_stops_the_push(self):
         # The switch refuses a command with its own "%" answer: the push stops there, nothing after it is

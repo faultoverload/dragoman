@@ -340,6 +340,7 @@ class Guard(NamedTuple):
     management_addresses: tuple = ()   # the addresses the agent reaches the switch on
     kept_vlans: frozenset = frozenset()  # the VLANs the access point's and the uplink's ports carry
     blind: str = ""                 # why the guard cannot tell which ports are the AP's and the uplink's, else ""
+    write_ports: Optional[frozenset] = None   # the only ports a push may change (SG300_WRITE_PORTS); None: any
 
     def __bool__(self):
         return bool(self.management_vlans or self.agent_vlans or self.ap_ports or self.uplink_ports)
@@ -379,6 +380,31 @@ def guard_from(running, lldp_ports=(), uplink_ports=(), blind=""):
 RISKY = frozenset({"native", "tagged", "mode", "shutdown", "poe", "lag", "speed", "duplex", "protected"})
 
 
+def write_ports_reasons(allowed, changes):
+    """The changes that are outside the ports the operator allows (SG300_WRITE_PORTS), in words.
+
+    A plan that touches any other port is refused whole, not trimmed: a plan the controller made for the whole
+    switch is not the plan of the allowed ports. A VLAN may be created, because a port that is allowed needs it
+    to exist; one is never deleted, and no change that is not a port's or a VLAN's is let through.
+    """
+    listed = ", ".join(str(n) for n in sorted(allowed)) or "none"
+    out = []
+    for change in changes:
+        where = change.where
+        if where.startswith("port "):
+            number = int(where.split()[1])
+            if number not in allowed:
+                out.append(f"{where}: {change.field} would change, but only port(s) {listed} may "
+                           f"(SG300_WRITE_PORTS)")
+        elif where.startswith("VLAN "):
+            if change.wanted == "deleted":
+                out.append(f"{where} would be deleted, and SG300_WRITE_PORTS (port(s) {listed}) lets no VLAN go")
+        else:
+            out.append(f"{where}: {change.field} would change, and SG300_WRITE_PORTS (port(s) {listed}) lets only "
+                       f"those ports and new VLANs change")
+    return out
+
+
 def guard_reasons(guard, changes):
     """What a push of these changes would do that it must not do, in words. Empty when it may go.
 
@@ -396,6 +422,8 @@ def guard_reasons(guard, changes):
         operator named none), every change that could cut a port off is refused.
     """
     out = []
+    if guard.write_ports is not None:
+        out += write_ports_reasons(guard.write_ports, changes)
     management = guard.management_vlans
     agent = guard.agent_vlans
     if guard.blind:

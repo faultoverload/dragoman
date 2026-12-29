@@ -374,6 +374,9 @@ class Sg300Backend(PolledBackend):
         # An unset variable guards nothing.
         self.guard_native = set(sg300_cli.expand_ports(os.environ.get("SG300_GUARD_NATIVE", "") or "auto"))
         self.guard_membership = set(sg300_cli.expand_ports(os.environ.get("SG300_GUARD_PORTS", "") or "auto"))
+        # The only ports a push may change; unset: any port the guard does not protect.
+        self.write_ports = (frozenset(sg300_cli.expand_ports(os.environ["SG300_WRITE_PORTS"]))
+                            if os.environ.get("SG300_WRITE_PORTS") else None)
         self.save = os.environ.get("SG300_SAVE", "0") == "1"
         # The minutes the switch has to reload itself if the push cuts the agent off. The watchdog is the
         # `reload in <minutes>` of the 300 series: the switch reboots and comes back with the startup
@@ -655,7 +658,8 @@ class Sg300Backend(PolledBackend):
             elif not uplink_ports:
                 blind = ("no uplink was found (no CDP neighbour, and SG300_GUARD_PORTS and SG300_GUARD_NATIVE "
                          "are unset): name the uplink's port in SG300_GUARD_PORTS")
-        return sg300_write.guard_from(running or sg300_cli.RunningConfig(), ap_ports, uplink_ports, blind)
+        guard = sg300_write.guard_from(running or sg300_cli.RunningConfig(), ap_ports, uplink_ports, blind)
+        return guard._replace(write_ports=self.write_ports)
 
     def _reasons(self, plan):
         """What the plan would do that must not be done, in words."""

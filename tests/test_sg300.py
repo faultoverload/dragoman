@@ -567,3 +567,25 @@ class NamedVlansTest(unittest.TestCase):
     def test_a_config_with_no_vlans_names_none(self):
         self.assertIsNone(self.named("switch.port.1.name=x\n"))
 
+
+class WritePortsSettingTest(unittest.TestCase):
+    base = {"DEVICE_BACKEND": "sg300", "DEVICE_MAC": "74:83:c2:00:00:27", "INFORM_URL": "http://10.0.0.1:8080/inform",
+            "SG300_HOST": "10.0.1.10", "SG300_USER": "u", "SG300_PW": "p"}
+
+    def check(self, **env):
+        import settings
+        return settings.validate({**self.base, **env})
+
+    def test_a_port_that_the_switch_does_not_have_is_an_error(self):
+        errors, _ = self.check(SG300_WRITE_PORTS="12")
+        self.assertTrue(any("SG300_WRITE_PORTS" in e for e in errors), errors)
+
+    def test_a_port_that_it_has_is_fine(self):
+        errors, _ = self.check(SG300_WRITE_PORTS="3")
+        self.assertEqual([e for e in errors if "SG300_WRITE_PORTS" in e], [])
+
+    def test_applying_without_write_ports_is_warned_about(self):
+        _, warnings = self.check(SG300_APPLY="1")
+        self.assertTrue(any("SG300_WRITE_PORTS" in w for w in warnings), warnings)
+        _, warnings = self.check(SG300_APPLY="1", SG300_WRITE_PORTS="3")
+        self.assertFalse(any("SG300_WRITE_PORTS" in w for w in warnings), warnings)

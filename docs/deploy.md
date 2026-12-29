@@ -417,6 +417,7 @@ the two differ or when the code reads a variable that is not in it.
 | `SG300_SAVE` | `0` | sg300 | `1` writes the startup config after a change the agent confirmed; `0` leaves the startup config alone, so a change that was not confirmed disappears at the next reload. |
 | `SG300_GUARD_NATIVE` | unset | sg300 | The ports whose untagged VLAN must never change (the trunk to the switch above). The agent refuses a config that would change it, because the management address hangs on it. |
 | `SG300_GUARD_PORTS` | unset | sg300 | The ports whose VLAN membership must never change (the port the access point is on). The agent refuses a config that would change it. |
+| `SG300_WRITE_PORTS` | unset | sg300 | The only ports a push may change, e.g. `3`. A config that would change any other port is refused whole, and no VLAN is deleted while this is set. Unset: any port that the guard does not protect. Set it to one spare port for the first change. |
 | `SG300_POE_BUDGET` | `0` | sg300 | The switch's PoE budget in watts, for a switch that does not report it. 62 on an SG300-10PP. |
 | `SG300_ROLLBACK` | `30` | sg300 | Minutes the switch has to reload itself if a push cuts the agent off (`reload in <minutes>`), which brings back the startup config that was not written (`docs/sg300.md`, "Applying"). 0 turns the watchdog off. |
 | `SG300_OVERRIDE` | `0` | sg300 | `1` pushes over a change that was made on the switch by hand (drift); `0` reports the drift and sends nothing. |

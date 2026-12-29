@@ -658,6 +658,10 @@ SPEC = [
     Setting("SG300_GUARD_PORTS", None, "sg300", sg300_ports,
             "The ports whose VLAN membership must never change (the port the access point is on). The agent refuses "
             "a config that would change it.", empty_ok=True),
+    Setting("SG300_WRITE_PORTS", None, "sg300", sg300_ports,
+            "The only ports a push may change, e.g. `3`. A config that would change any other port is refused whole, and "
+            "no VLAN is deleted while this is set. Unset: any port that the guard does not protect. Set it to one spare "
+            "port for the first change.", empty_ok=True),
     Setting("SG300_POE_BUDGET", "0", "sg300", integer(0, 1000),
             "The switch's PoE budget in watts, for a switch that does not report it. 62 on an SG300-10PP."),
     Setting("SG300_ROLLBACK", "30", "sg300", integer(0, 900),
@@ -855,13 +859,16 @@ def validate(env):
     if backend == "sg300":
         import sg300_cli
         count = len(sg300_cli.expand_ports(env.get("SG300_PORTS", "auto"))) or 10
-        for name in ("SG300_UPLINK", "SG300_GUARD_NATIVE", "SG300_GUARD_PORTS"):
+        for name in ("SG300_UPLINK", "SG300_GUARD_NATIVE", "SG300_GUARD_PORTS", "SG300_WRITE_PORTS"):
             value = env.get(name)
             if not value:
                 continue
             numbers = sg300_cli.expand_ports(value)
             if numbers and max(numbers) > count:
                 errors.append(f"{name}={value}: not a port in SG300_PORTS (1-{count})")
+        if env.get("SG300_APPLY") == "1" and not env.get("SG300_WRITE_PORTS"):
+            warnings.append("SG300_WRITE_PORTS unset: a config may change any port the guard does not protect; name the "
+                            "one spare port for the first change")
         if env.get("SG300_APPLY") == "1" and not env.get("SG300_GUARD_NATIVE"):
             warnings.append("SG300_GUARD_NATIVE unset: a config may change the untagged VLAN of the uplink, which "
                             "is where the management address hangs")

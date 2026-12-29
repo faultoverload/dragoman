@@ -26,6 +26,7 @@ What the write path does and does not do is in **[sg300.md](sg300.md)**; this pa
 | `SG300_ROLLBACK` | the **watchdog**, in **minutes**: the switch reloads itself if a push cuts the agent off | `30` |
 | `SG300_GUARD_NATIVE` | the ports whose untagged VLAN must never change | unset |
 | `SG300_GUARD_PORTS` | the ports whose VLAN membership must never change | unset |
+| `SG300_WRITE_PORTS` | the **only** ports a push may change: a config that changes any other port is refused whole, and no VLAN is deleted | unset (any port the guard does not protect) |
 
 **All the write flags are off by default.** The table with every setting is in **[deploy.md](deploy.md)**. The
 flags are edited in `examples/sg300.env` (or the file your compose stack points at), and the agent is restarted
@@ -162,6 +163,7 @@ unset:
 
     SG300_GUARD_NATIVE=7      # the uplink: its untagged VLAN must not change
     SG300_GUARD_PORTS=2       # the access point: its VLAN membership must not change
+    SG300_WRITE_PORTS=5       # the spare port, and no other: anything else in a config is refused whole
 
 Now turn on the dry run and make one change in the controller: **rename the spare port**, and nothing else. A
 name is the smallest change there is, and it does not move a VLAN.
