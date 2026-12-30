@@ -16,6 +16,7 @@ from unittest import mock
 
 import tests.util  # noqa: F401  (puts agent/ on the path)
 
+import dragoman
 import portcfg
 import sg300
 import sg300_cli
@@ -230,6 +231,15 @@ class Parsing(unittest.TestCase):
         self.assertEqual(got["object_id"], "1.3.6.1.4.1.9.6.1.83.10.2")
         self.assertEqual(got["uptime"], 277 * 86400 + 16 * 3600 + 26 * 60 + 57)
 
+    def test_chassis_mac(self):
+        """The MAC the switch gives its neighbours is the one `show system` prints, in lower case."""
+        self.assertEqual(sg300_cli.chassis_mac(text("system")), "00:e1:6d:a0:05:c0")
+        self.assertEqual(sg300_cli.chassis_mac("System MAC Address:    00:E1:6D:A0:05:C0\n"), "00:e1:6d:a0:05:c0")
+        # No MAC, or one that is not six bytes, is no chassis MAC: the controller must not be given a made-up one.
+        for bad in ("", "nothing here\n", "System MAC Address:                       not-a-mac\n",
+                    "System MAC Address:      00:e1:6d:a0:05\n", "System MAC Address:      00:e1:6d:a0:05:c0:ff\n"):
+            self.assertIsNone(sg300_cli.chassis_mac(bad), bad)
+
     def test_version(self):
         got = sg300_cli.version(text("version"))
         self.assertEqual(got["version"], "1.4.11.4")
@@ -401,6 +411,34 @@ class Emulated(unittest.TestCase):
         # The rest of the read still works: the ten ports, and the one LLDP neighbour.
         self.assertEqual(len(rows), 10)
         self.assertEqual([n["local_port_idx"] for n in lldp], [2])
+
+    def test_the_real_mac_goes_out_as_service_mac(self):
+        """The controller knows the switch by DEVICE_MAC only. A neighbour names the switch by its real MAC (the access
+        point's own uplink record, the Catalyst's LLDP entry for the port toward this switch): that MAC goes out as
+        service_mac, so the neighbour resolves to this switch and not to an unknown device on the wrong switch."""
+        b = self.backend(Sg300())
+        self.assertIsNone(b.chassis)                # nothing is known before the first read
+        b.read_state()
+        self.assertEqual(b.chassis, "00:e1:6d:a0:05:c0")
+        b.tick()
+        state = {"adopted": False, "inform_url": "http://192.0.2.1:8080/inform", "cfgversion": "?"}
+        with mock.patch.object(dragoman, "MAC", "74:83:c2:00:00:47"):
+            self.assertEqual(dragoman.payload(state, b, "192.0.2.2")["service_mac"], "00:e1:6d:a0:05:c0")
+
+    def test_the_real_mac_is_kept_when_a_read_does_not_have_it(self):
+        """A read whose `show system` has no MAC (busy switch, garbled answer) leaves the MAC the last read found: the
+        neighbours do not stop knowing the switch for a minute."""
+        b = self.backend(Sg300(garble={"show system": "System Name:   switch\n"}))
+        b.chassis = "00:e1:6d:a0:05:c0"
+        rows, system, _, _ = b.read_state()
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(b.chassis, "00:e1:6d:a0:05:c0")
+
+    def test_no_real_mac_when_the_switch_does_not_say(self):
+        """A switch that never says its MAC sends none: service_mac stays the agent's own."""
+        b = self.backend(Sg300(garble={"show system": "System Name:   switch\n"}))
+        b.read_state()
+        self.assertIsNone(b.chassis)
 
     def test_a_switch_that_has_no_cpu_command(self):
         # A firmware without `show cpu utilization` costs the figure and nothing else: the read goes on.

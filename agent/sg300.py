@@ -519,6 +519,11 @@ class Sg300Backend(PolledBackend):
         up = sg300_cli.uptime(a[SHOW["system"]]) or sg300_cli.uptime(a[SHOW["version"]])
         if up:
             system["uptime"] = up
+        # The MAC the switch gives its neighbours goes out as service_mac (backend.py, `chassis`). Without it the
+        # controller knows the switch only by DEVICE_MAC, and a neighbour that names the real MAC (the access
+        # point's uplink, the Catalyst's LLDP entry for the port toward this switch) matches another device: the
+        # access point is drawn under the Catalyst. A read that does not have the MAC keeps the last one.
+        self.chassis = sg300_cli.chassis_mac(a[SHOW["system"]]) or self.chassis
         # The CPU load of `show cpu utilization`: the "five seconds" figure, in percent. The command is not
         # in the `needed` list, so a firmware that refuses it costs the figure and nothing else.
         cpu = sg300_cli.cpu_utilization(a[SHOW["cpu"]])

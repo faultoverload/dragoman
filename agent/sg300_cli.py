@@ -891,6 +891,15 @@ def system(text):
     return out
 
 
+def chassis_mac(text):
+    """The MAC the switch gives its neighbours over LLDP, in lower case: the `System MAC Address` of `show system`.
+
+    None when the answer has none, or one that is not six bytes: the controller is never given a made-up MAC.
+    """
+    m = re.search(r"^System MAC Address:\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\s*$", text, re.M)
+    return m[1].lower() if m else None
+
+
 def version(text):
     """The switch's software and hardware versions from `show version`.
 
