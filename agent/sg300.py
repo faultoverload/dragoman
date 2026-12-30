@@ -13,6 +13,8 @@ The parsers and the command builders are in sg300_cli.py, where they are tested 
 """
 
 import asyncio
+import difflib
+import hashlib
 import json
 import logging
 import os
@@ -90,6 +92,49 @@ WRITE = re.compile(r"^(vlan|interface|switchport|description|shutdown|no shutdow
 
 class CliError(ValueError):
     """The switch refused a command or answered something that is not its output."""
+
+
+# --- running config against startup config --------------------------------------------------------------------------
+# The watchdog (`reload in`) reloads the switch into its STARTUP config, and the undo is `copy startup-config
+# running-config`. A change made by hand and not saved would be thrown away by either, so a push starts only when the
+# running config is the startup config. (The EdgeRouter backend makes the same rule: agent/edgeos_apply.py.)
+
+# What differs between two texts of the same config: the header (its lines are the same in both, but the switch
+# prints them in front of the config), the separators and the closing `end`.
+HEADER = re.compile(r"^(config-file-header|end$|!|v\d+\.\d+)", re.I)
+
+
+class NotSaved(Exception):
+    """The running config and the startup config could not be compared: nothing may be pushed.
+
+    (A difference is not an exception: `difference()` returns it.) `reason` says why the comparison could not be
+    made. It never carries config text, which can hold secrets.
+    """
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def normalise(text):
+    """A config as a list of lines, without what differs between two texts of the same config."""
+    return [line for line in (line.rstrip() for line in clean(text).splitlines())
+            if line.strip() and not HEADER.match(line)]
+
+
+def fingerprint(text):
+    """A fingerprint of a config as normalise() sees it: enough to tell whether it is the same config again. It is
+    kept on disk, so it is a hash and not the config, which can hold secrets."""
+    return hashlib.sha256("\n".join(normalise(text)).encode()).hexdigest()
+
+
+def difference(running, startup):
+    """The lines that are in one config and not in the other, as ('+'|'-', line): '+' only in the running config."""
+    out = []
+    for line in difflib.unified_diff(normalise(startup), normalise(running), lineterm="", n=0):
+        if line[:1] in "+-" and not line.startswith(("+++", "---")):
+            out.append((line[0], line[1:]))
+    return out
 
 
 # --- the session ----------------------------------------------------------------------------------------------------
@@ -404,6 +449,8 @@ class Sg300Backend(PolledBackend):
         self.timeout = int(os.environ.get("SG300_TIMEOUT", "") or TIMEOUT)
         # Where the agent writes what it applied, so a drift can be measured against it.
         self.applied_file = os.path.join(state_dir, "sg300-applied.json")
+        # The fingerprint of the running config this agent left after its last confirmed push (the saved-config check).
+        self.running_file = os.path.join(state_dir, "sg300-running.sha256")
         self._poe, self._nominal, self._consumed, self._missing, self._raw = {}, None, None, set(), None
         self._applied = {}
         # The switch's own port mode of each port ("trunk", "general" or "access"), which the compared fields do
@@ -741,6 +788,24 @@ class Sg300Backend(PolledBackend):
             log.info("translator: REFUSED on %s: the rollback watchdog is off (SG300_ROLLBACK=0), so nothing is "
                      "sent; set SG300_ROLLBACK to a number of minutes", self.host)
             return False
+        # The watchdog and the undo both go back to the STARTUP config: a hand change that was not saved would be
+        # thrown away with them. Read both configs before anything is armed or sent.
+        try:
+            unsaved, own = self._unsaved()
+        except NotSaved as exc:
+            log.info("translator: REFUSED on %s: the running config and the startup config could not be compared "
+                     "(%s), so nothing is sent", self.host, exc.reason)
+            return False
+        if own:
+            log.info("translator: the running config of %s differs from the startup config in %d lines, all left by "
+                     "this agent's own earlier pushes (SG300_SAVE=0): the push goes ahead", self.host, own)
+        if unsaved:
+            first = sorted({line.split()[0] for _, line in unsaved if line.split()})[:8]
+            log.info("translator: REFUSED on %s: the running config is not saved: %d lines differ from the startup "
+                     "config (first words: %s). A reload, which the watchdog and the undo both come down to, would "
+                     "throw them away. Nothing was sent. Save it on the console (`write memory`) or undo it, and the "
+                     "next push goes ahead", self.host, len(unsaved), ", ".join(first))
+            return False
         armed = self._arm()
         if not armed:
             # The rollback is the only way back from a lock-out without a console, and `reload in` is
@@ -766,8 +831,72 @@ class Sg300Backend(PolledBackend):
         if self.save:
             self._save()
         self._disarm(armed)
+        # What the switch runs now is what this agent left: the next push's saved-config check lets the agent's own
+        # unsaved pushes through (SG300_SAVE=0) and stops at anything else that changed since.
+        self._remember_running()
         self._record(plan, want, live)
         return True
+
+    def _unsaved(self):
+        """What blocks a push because the running config is not the startup config, as (lines, own).
+
+        `lines` is the difference between the two configs as ('+'|'-', line) pairs. `own` is the number of differing
+        lines that do NOT block because the running config is exactly the one this agent left after its last
+        confirmed push: with SG300_SAVE=0 the agent's own pushes wait unsaved through the staged rollout, and a hand
+        change is what the check is for. A change made by hand after the agent's last push gives another
+        fingerprint, and then every differing line blocks.
+
+        Read only, in one session. Raises NotSaved when either config cannot be read: with nothing to compare,
+        nothing is known about what the watchdog or the undo would throw away, so the caller must not push.
+        """
+        seen = {}
+
+        async def work(cli):
+            seen["running"] = await cli.run("show running-config")
+            seen["startup"] = await cli.run("show startup-config")
+
+        try:
+            asyncio.run(self._session(work))
+        except polled.ERRORS as exc:
+            raise NotSaved(f"the switch's configs could not be read ({type(exc).__name__})") from None
+        lines = difference(seen["running"], seen["startup"])
+        known = self._known_running()
+        if lines and known and fingerprint(seen["running"]) == known:
+            return [], len(lines)
+        return lines, 0
+
+    # --- the running config this agent left ----------------------------------------------------------------------
+    def _running_file(self):
+        return self.running_file
+
+    def _known_running(self):
+        """The fingerprint of the running config the agent left after its last confirmed push, or None."""
+        try:
+            with open(self._running_file()) as fh:
+                return fh.read().strip() or None
+        except OSError:
+            return None
+
+    def _remember_running(self):
+        """Write the fingerprint of what the switch runs now. When the switch cannot be read the old one is removed:
+        the next push then needs a running config that is the saved one, which is the safe way round."""
+        seen = {}
+
+        async def work(cli):
+            seen["running"] = await cli.run("show running-config")
+
+        path = self._running_file()
+        try:
+            asyncio.run(self._session(work))
+            with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+                fh.write(fingerprint(seen["running"]) + "\n")
+        except (OSError, ValueError, TimeoutError) as exc:      # CliError is a ValueError
+            log.info("translator: the running config of %s could not be fingerprinted after the push (%s); the "
+                     "next push needs a saved config", self.host, type(exc).__name__)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
     def _left(self, want):
         """What the switch still does not do, read back over a new connection."""

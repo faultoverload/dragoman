@@ -195,6 +195,12 @@ never sent unless the switch took the watchdog. The agent says so in the log whe
 
     translator: 10.0.1.10 did not take the watchdog (...); a lock-out would need a console
 
+**The saved-config check.** Before it arms the watchdog, the agent compares the running config with the startup
+config. A change made **by hand** and not saved blocks the push (the log says `the running config is not saved`),
+because the watchdog and the undo would throw it away: keep it with `write memory`, or drop it with `copy
+startup-config running-config`. The agent's **own** unsaved pushes of stages 3 to 5 (`SG300_SAVE=0`) do not block
+the next one (`docs/sg300.md`, "The saved-config check").
+
 **What to do in the controller:** change the **name** of the spare port again (or a second spare port's name), and
 nothing else. One change, one port, nothing that carries a VLAN.
 

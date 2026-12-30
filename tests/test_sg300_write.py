@@ -365,7 +365,6 @@ class Emulated(unittest.TestCase):
                "SG300_PW": "secret", "FIRST_PUSH": "apply", **env}
         with mock.patch.dict(os.environ, env):
             b = sg300.Sg300Backend(d.name)
-        b.state_dir = d.name
         return b
 
     def config(self):
@@ -481,6 +480,115 @@ class Emulated(unittest.TestCase):
         self.assertFalse([c for c in switch.typed if c.startswith("reload")])
         self.assertEqual([], [c for c in switch.typed if c.startswith(("vlan", "interface", "switchport"))])
 
+    # --- the saved-config precheck: the watchdog and the undo both go back to the STARTUP config -----------------
+    def hand_change(self, switch):
+        """A change made by hand and not saved: the running config differs from the startup config in one setting."""
+        switch.running = switch.running.replace("hostname switcha005c0", "hostname made-by-hand")
+        self.assertNotEqual(switch.running, switch.startup)
+
+    def test_a_push_is_refused_while_the_running_config_is_not_saved(self):
+        # `reload in` reloads into the startup config and the undo is `copy startup-config running-config`: a hand
+        # change that was not saved would be thrown away by either, so nothing is sent and nothing is armed.
+        switch = Sg300()
+        self.hand_change(switch)
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
+        b._cfg = self.config()
+        with self.assertLogs("dragoman.sg300", level="INFO") as caught:
+            b._reconcile()
+        self.assertEqual([c for c in switch.typed if c.startswith(("reload", "configure", "copy"))], [])
+        self.assertNotIn("description \"SBC New\"", switch.typed)
+        self.assertFalse(switch.saved)
+        self.assertIn("show startup-config", switch.typed)
+        said = "\n".join(caught.output)
+        self.assertIn("REFUSED", said)
+        self.assertIn("not saved", said)
+        self.assertIn("write memory", said)             # the way out is named
+        # How many lines differ and their first words are logged; the lines themselves (they can hold secrets) are not.
+        self.assertIn("2 lines differ", said)
+        self.assertIn("hostname", said)
+        self.assertNotIn("made-by-hand", said)
+
+    def test_a_push_goes_ahead_when_the_running_config_is_the_saved_one(self):
+        switch = Sg300()
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="5")
+        b._cfg = self.config()
+        b._reconcile()
+        self.assertIn("description \"SBC New\"", switch.typed)
+        # The comparison is made before the watchdog is armed and before the first configuration command.
+        asked = switch.typed.index("show startup-config")
+        self.assertLess(asked, switch.typed.index("reload in 5"))
+        self.assertLess(asked, switch.typed.index("configure terminal"))
+
+    def test_a_push_is_refused_when_the_startup_config_cannot_be_read(self):
+        # A guard that cannot see must refuse: with no startup config to compare, nothing is known about what the
+        # watchdog or the undo would throw away.
+        switch = Sg300(refuse={"show startup-config": "% Invalid input detected at '^' marker."})
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5")
+        b._cfg = self.config()
+        with self.assertLogs("dragoman.sg300", level="INFO") as caught:
+            b._reconcile()
+        self.assertEqual([c for c in switch.typed if c.startswith(("reload", "configure", "copy"))], [])
+        self.assertNotIn("description \"SBC New\"", switch.typed)
+        self.assertIn("could not be compared", "\n".join(caught.output))
+
+    def test_the_agents_own_unsaved_push_does_not_block_the_next_push(self):
+        # SG300_SAVE=0 leaves each confirmed push in the running config only, for the staged rollout of the runbook.
+        # The check is for HAND changes: the running config is still the one this agent left, so the next push goes ahead.
+        switch = Sg300()
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="5")
+        b._cfg = self.config()
+        b._reconcile()
+        self.assertIn("description \"SBC New\"", switch.typed)
+        self.assertNotEqual(switch.running, switch.startup, "the first push is not saved")
+        typed_before = len(switch.typed)
+        b._cfg = self.config().replace("SBC New", "SBC Newer")
+        with self.assertLogs("dragoman.sg300", level="INFO") as caught:
+            b._reconcile()
+        self.assertIn("description \"SBC Newer\"", switch.typed[typed_before:])
+        self.assertIn("all left by this agent's own earlier pushes", "\n".join(caught.output))
+
+    def test_a_hand_change_after_the_agents_own_unsaved_push_is_refused(self):
+        switch = Sg300()
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="5")
+        b._cfg = self.config()
+        b._reconcile()
+        self.assertIn("description \"SBC New\"", switch.typed)
+        switch.running = switch.running.replace("hostname switcha005c0", "hostname made-by-hand")   # by hand, unsaved
+        typed_before = len(switch.typed)
+        b._cfg = self.config().replace("SBC New", "SBC Newer")
+        with self.assertLogs("dragoman.sg300", level="INFO") as caught:
+            b._reconcile()
+        later = switch.typed[typed_before:]
+        self.assertNotIn("description \"SBC Newer\"", later)
+        self.assertEqual([c for c in later if c.startswith(("reload", "configure", "copy"))], [])
+        self.assertIn("not saved", "\n".join(caught.output))
+
+    def test_the_fingerprint_of_the_agents_own_push_is_kept_in_the_state_directory(self):
+        # The helper does not set `state_dir` on the backend, as the real constructor does not: the file has to be
+        # found from the directory the backend was built with.
+        switch = Sg300()
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="5")
+        self.assertFalse(hasattr(b, "state_dir"))
+        self.assertIsNone(b._known_running())
+        b._cfg = self.config()
+        b._reconcile()
+        known = b._known_running()
+        self.assertRegex(known, r"^[0-9a-f]{64}$")
+        self.assertEqual(os.path.dirname(b.running_file), os.path.dirname(b.applied_file))
+        self.assertEqual(oct(os.stat(b.running_file).st_mode & 0o777), "0o600")
+        # What is on disk is a hash: none of the switch's config is.
+        self.assertNotIn("hostname", open(b.running_file).read())
+
+    def test_a_running_config_that_cannot_be_fingerprinted_needs_a_saved_config_next(self):
+        switch = Sg300()
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="0", SG300_ROLLBACK="5")
+        b._cfg = self.config()
+        b._reconcile()
+        self.assertIsNotNone(b._known_running())
+        switch.refuse["show running-config"] = "% Invalid input detected at '^' marker."
+        b._remember_running()
+        self.assertIsNone(b._known_running(), "the old fingerprint must not outlive a failed read")
+
     def test_the_watchdog_is_armed_outside_the_configuration_mode(self):
         # `reload` is an EXEC command of the 300 series: in the configuration mode the switch refuses it,
         # and the watchdog would never be armed, which is the lock-out the design exists to prevent.
@@ -558,9 +666,26 @@ class Emulated(unittest.TestCase):
         b._cfg = self.config()
         b._reconcile()
         switch.running = switch.running.replace('description "SBC New"', 'description "By Hand"')
+        # The hand change is saved on the console: the override is about pushing over a change, not about throwing
+        # away one that was never saved (the next test).
+        switch.startup = switch.running
         before = len(switch.typed)
         b._reconcile()
         self.assertTrue([c for c in switch.typed[before:] if c.startswith("interface ")])
+
+    def test_the_override_does_not_lift_the_unsaved_check(self):
+        # SG300_OVERRIDE=1 says the controller wins over a hand change. It does not say that settings nobody saved
+        # may be thrown away by the watchdog or the undo: that stays refused until the change is saved.
+        switch = Sg300()
+        b = self.backend(switch, SG300_APPLY="1", SG300_SAVE="1", SG300_ROLLBACK="5", SG300_OVERRIDE="1")
+        b._cfg = self.config()
+        b._reconcile()
+        switch.running = switch.running.replace('description "SBC New"', 'description "By Hand"')
+        before = len(switch.typed)
+        with self.assertLogs("dragoman.sg300", level="INFO") as caught:
+            b._reconcile()
+        self.assertEqual([c for c in switch.typed[before:] if c.startswith(("interface ", "reload", "configure", "copy"))], [])
+        self.assertIn("not saved", "\n".join(caught.output))
 
     # --- the applied record --------------------------------------------
     def test_the_applied_record_is_written(self):
@@ -701,6 +826,31 @@ class Reviewed(unittest.TestCase):
         switch = Sg300()
         b = self.backend(switch)
         self.assertEqual(b.rollback, 30)
+
+
+class SavedConfigComparison(unittest.TestCase):
+    """What counts as a difference between the running config and the startup config (sg300.difference)."""
+
+    RUNNING = ("config-file-header\nswitcha005c0\nv1.4.11.4 / R800_NIK_1_4_219_025\nCLI v1.0\n!\nhostname switcha005c0\n"
+               "!\ninterface gigabitethernet1\n description \"Port 1\"\n!\nend\n")
+
+    def test_the_same_config_is_not_a_difference(self):
+        self.assertEqual(sg300.difference(self.RUNNING, self.RUNNING), [])
+
+    def test_a_header_or_a_separator_is_not_a_difference(self):
+        other = self.RUNNING.replace("CLI v1.0", "CLI v1.0\n").replace("\n!\n", "\n!\n!\n")
+        self.assertEqual(sg300.difference(other, self.RUNNING), [])
+
+    def test_a_change_by_hand_is_a_difference_in_either_direction(self):
+        running = self.RUNNING.replace("hostname switcha005c0", "hostname other")
+        self.assertEqual(sg300.difference(running, self.RUNNING),
+                         [("-", "hostname switcha005c0"), ("+", "hostname other")])
+        self.assertEqual(sg300.difference(self.RUNNING, running),
+                         [("-", "hostname other"), ("+", "hostname switcha005c0")])
+
+    def test_a_line_that_is_only_in_one_config_is_a_difference(self):
+        running = self.RUNNING.replace("!\nend\n", " description extra\n!\nend\n")
+        self.assertEqual(sg300.difference(running, self.RUNNING), [("+", " description extra")])
 
 
 if __name__ == "__main__":

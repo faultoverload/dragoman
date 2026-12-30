@@ -32,7 +32,6 @@ ASSUMED (docs/sg300.md): this finds out.
 
 import argparse
 import asyncio
-import difflib
 import os
 import re
 import sys
@@ -42,21 +41,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 import sg300  # noqa: E402
 
-HEADER = re.compile(r"^(config-file-header|end$|!|v\d+\.\d+)", re.I)
-
-
-def normalise(text):
-    lines = (line.rstrip() for line in sg300.clean(text).splitlines())
-    return [line for line in lines if line.strip() and not HEADER.match(line)]
-
-
-def difference(running, startup):
-    """The lines that are in one config and not in the other, as ('+'|'-', line)."""
-    out = []
-    for line in difflib.unified_diff(normalise(startup), normalise(running), lineterm="", n=0):
-        if line[:1] in "+-" and not line.startswith(("+++", "---")):
-            out.append((line[0], line[1:]))
-    return out
+# The comparison of the two configs is the agent's own (agent/sg300.py): the tool tests what the agent does.
+normalise, difference = sg300.normalise, sg300.difference
 
 
 async def idle_read(cli, seconds):
