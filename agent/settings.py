@@ -23,7 +23,7 @@ import portcfg
 
 EX_CONFIG = 78   # sysexits.h: configuration error
 # A variable with one of these prefixes that is not in SPEC is a typo or a leftover, never ignored silently.
-PREFIXES = ("DEVICE_", "SWITCH_", "PLC_", "CISCO_", "ROUTEROS_", "SWOS_", "TPLINK_", "ZYXEL_", "HORACO_", "RTLP_", "JUNOS_", "FASTIRON_", "EDGESWITCH_", "SG200_", "SG300_", "SG350_", "SNMP_", "EDGEOS_", "GS348T_", "CATALYST_", "ARUBA1930_", "EPC_", "NETGEAR_", "MOBILITYEXPRESS_", "LINUXBRIDGE_", "CONTROLLER_", "HEARTBEAT_")
+PREFIXES = ("DEVICE_", "SWITCH_", "PLC_", "CISCO_", "CISCO12_", "ROUTEROS_", "SWOS_", "TPLINK_", "ZYXEL_", "HORACO_", "RTLP_", "JUNOS_", "FASTIRON_", "EDGESWITCH_", "SG200_", "SG300_", "SG350_", "SNMP_", "EDGEOS_", "GS348T_", "CATALYST_", "ARUBA1930_", "EPC_", "NETGEAR_", "MOBILITYEXPRESS_", "LINUXBRIDGE_", "CONTROLLER_", "HEARTBEAT_")
 
 
 class Setting(NamedTuple):
@@ -194,6 +194,12 @@ def sg300_ports(v):
         sg300_cli.expand_ports(v)
 
 
+def cisco_port_list(v):
+    if v != "auto":
+        import cisco12
+        cisco12.expand_ports(v)
+
+
 def edgeswitch_list(v):
     if v != "auto":
         import edgeswitch
@@ -220,9 +226,9 @@ SPEC = [
     Setting("STATE_DIR", "/state", "all", None,
             "Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the "
             "switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000)."),
-    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "routeros", "swos", "swos_full", "tplink", "zyxel", "netgear_web", "horaco", "rtlplayground", "junos", "fastiron", "edgeswitch", "sg350", "sg300", "snmp", "engenius", "sg200", "netgear_nsdp", "edgeos",
+    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "cisco12", "routeros", "swos", "swos_full", "tplink", "zyxel", "netgear_web", "horaco", "rtlplayground", "junos", "fastiron", "edgeswitch", "sg350", "sg300", "snmp", "engenius", "sg200", "netgear_nsdp", "edgeos",
                                              "mobilityexpress", "linuxbridge", "homeplug"),
-            "`sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a "
+            "`sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst on IOS-XE, `docs/cisco.md`), `cisco12` (a Catalyst on classic IOS 12.2 over SSH, `docs/cisco12.md`), `routeros` (a "
             "MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), "
             "`swos_full` (a MikroTik on full SwOS, `docs/swos_full.md`), "
             "`homeplug` (a read-only powerline pair, `docs/homeplug.md`), "
@@ -808,12 +814,26 @@ SPEC = [
             "afterwards."),
     Setting("SG300_TIMEOUT", "60", "sg300", integer(1, 3600),
             "Seconds the agent waits for the switch to answer before it gives up on the session."),
+
+    # Catalyst on classic IOS 12.2 backend (SSH command line)
+    Setting("CISCO12_HOST", None, "cisco12", host, "The Catalyst's management address.", required=True),
+    Setting("CISCO12_PORT", "22", "cisco12", integer(1, 65535), "Its SSH port."),
+    Setting("CISCO12_USER", None, "cisco12", None, "Its login (privilege 15).", required=True),
+    Setting("CISCO12_PW", None, "cisco12", None, "Its password. Keep it in an env file.", secret=True, required=True),
+    Setting("CISCO12_PORTS", "auto", "cisco12", cisco_port_list,
+            "`auto` (every port in `show interfaces status`) or ports, UniFi port 1 first, e.g. `Gi1/0/1-24`. "
+            "The agent logs the map it uses."),
+    Setting("CISCO12_UPLINK", None, "cisco12", integer(0),
+            "UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs).", empty_ok=True),
+    Setting("CISCO12_REPIN", "0", "cisco12", flag,
+            "`1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it "
+            "afterwards."),
 ]
 
 BY_NAME = {s.name: s for s in SPEC}
 SCOPES = {"all": "all", "general": "most", "real": "all but sim", "sim": "sim", "cisco": "cisco", "routeros": "routeros",
           "swos": "swos", "swos_full": "swos_full", "swos_any": "swos, swos_full", "tplink": "tplink", "zyxel": "zyxel", "netgear_web": "netgear_web", "horaco": "horaco", "rtlplayground": "rtlplayground", "junos": "junos", "fastiron": "fastiron", "edgeswitch": "edgeswitch", "sg350": "sg350",
-          "sg200": "sg200", "sg300": "sg300", "netgear_nsdp": "netgear_nsdp", "snmp": "snmp", "edgeos": "edgeos", "engenius": "engenius",
+          "sg200": "sg200", "sg300": "sg300", "netgear_nsdp": "netgear_nsdp", "snmp": "snmp", "cisco12": "cisco12", "edgeos": "edgeos", "engenius": "engenius",
           "mobilityexpress": "mobilityexpress", "linuxbridge": "linuxbridge", "homeplug": "homeplug", "image": "health check"}
 
 

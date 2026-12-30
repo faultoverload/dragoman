@@ -1,0 +1,2 @@
+$ show monitor
+ No SPAN configuration is present in the system. 

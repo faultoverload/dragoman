@@ -1,0 +1,108 @@
+$ show ip dhcp pool
+Pool vlan20 :
+ Utilization mark (high/low)    : 100 / 0
+ Subnet size (first/next)       : 0 / 0 
+ Total addresses                : 126
+ Leased addresses               : 0
+ Excluded addresses             : 39
+ Pending event                  : none
+ 1 subnet is currently in the pool :
+ Current index        IP address range                    Leased/Excluded/Total
+ 198.51.100.1             198.51.100.1         - 198.51.100.126        0     / 39    / 126  
+
+Pool vlan30 :
+ Utilization mark (high/low)    : 100 / 0
+ Subnet size (first/next)       : 0 / 0 
+ Total addresses                : 126
+ Leased addresses               : 0
+ Excluded addresses             : 11
+ Pending event                  : none
+ 1 subnet is currently in the pool :
+ Current index        IP address range                    Leased/Excluded/Total
+ 203.0.113.1             203.0.113.1         - 203.0.113.126        0     / 11    / 126  
+
+Pool vlan40 :
+ Utilization mark (high/low)    : 100 / 0
+ Subnet size (first/next)       : 0 / 0 
+ Total addresses                : 254
+ Leased addresses               : 0
+ Excluded addresses             : 10
+ Pending event                  : none
+ 1 subnet is currently in the pool :
+ Current index        IP address range                    Leased/Excluded/Total
+ 198.18.0.1             198.18.0.1         - 198.18.0.254        0     / 10    / 254  
+
+Pool STATIC :
+ Utilization mark (high/low)    : 100 / 0
+ Subnet size (first/next)       : 0 / 0 
+ Total addresses                : 1
+ Leased addresses               : 1
+ Excluded addresses             : 1
+ Pending event                  : none
+ 0 subnet is currently in the pool :
+ Current index        IP address range                    Leased/Excluded/Total
+ 203.0.113.5             203.0.113.5         - 203.0.113.5          1     / 1     / 1    
+
+Pool OTHER :
+ Utilization mark (high/low)    : 100 / 0
+ Subnet size (first/next)       : 0 / 0 
+ Total addresses                : 1
+ Leased addresses               : 1
+ Excluded addresses             : 1
+ Pending event                  : none
+ 0 subnet is currently in the pool :
+ Current index        IP address range                    Leased/Excluded/Total
+ 198.51.100.10            198.51.100.10        - 198.51.100.10         1     / 1     / 1    
+
+Pool SBC :
+ Utilization mark (high/low)    : 100 / 0
+ Subnet size (first/next)       : 0 / 0 
+ Total addresses                : 1
+ Leased addresses               : 1
+ Excluded addresses             : 1
+ Pending event                  : none
+ 0 subnet is currently in the pool :
+ Current index        IP address range                    Leased/Excluded/Total
+ 192.0.2.6             192.0.2.6         - 192.0.2.6          1     / 1     / 1    
+
+Pool SBCHA :
+ Utilization mark (high/low)    : 100 / 0
+ Subnet size (first/next)       : 0 / 0 
+ Total addresses                : 1
+ Leased addresses               : 1
+ Excluded addresses             : 1
+ Pending event                  : none
+ 0 subnet is currently in the pool :
+ Current index        IP address range                    Leased/Excluded/Total
+ 192.0.2.25            192.0.2.25        - 192.0.2.25         1     / 1     / 1    
+
+Pool Nas2 :
+ Utilization mark (high/low)    : 100 / 0
+ Subnet size (first/next)       : 0 / 0 
+ Total addresses                : 1
+ Leased addresses               : 1
+ Excluded addresses             : 1
+ Pending event                  : none
+ 0 subnet is currently in the pool :
+ Current index        IP address range                    Leased/Excluded/Total
+ 198.51.100.30            198.51.100.30        - 198.51.100.30         1     / 1     / 1    
+
+Pool Streamer-01 :
+ Utilization mark (high/low)    : 100 / 0
+ Subnet size (first/next)       : 0 / 0 
+ Total addresses                : 1
+ Leased addresses               : 1
+ Excluded addresses             : 1
+ Pending event                  : none
+ 0 subnet is currently in the pool :
+ Current index        IP address range                    Leased/Excluded/Total
+ 198.51.100.40            198.51.100.40        - 198.51.100.40         1     / 1     / 1    
+
+Pool Pi4 :
+ Utilization mark (high/low)    : 100 / 0
+ Subnet size (first/next)       : 0 / 0 
+ Total addresses                : 0
+ Leased addresses               : 0
+ Excluded addresses             : 0
+ Pending event                  : none
+ 0 subnet is currently in the pool 

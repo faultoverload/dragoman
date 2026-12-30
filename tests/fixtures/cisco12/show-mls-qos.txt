@@ -1,0 +1,3 @@
+$ show mls qos
+QoS is disabled
+QoS ip packet dscp rewrite is enabled
