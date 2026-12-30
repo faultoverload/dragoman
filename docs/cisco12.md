@@ -79,6 +79,7 @@ against the real WS-C3750G-24T-S on 2026-12-24; the answers are in `tests/fixtur
 | port `stp_role`, `stp_state`, `stp_pathcost` | `show spanning-tree` | The per-port block of the tree |
 | port `stp_edge_port` | `show spanning-tree` | The portfast state of the port. How a port is set up as an edge is not read back: the switch decides that itself, so it is left out of the comparison with the controller |
 | `uptime` | `show version` | "uptime is 39 weeks, 4 days, 16 hours, 18 minutes" |
+| `service_mac` | `show version` | The `Base ethernet MAC Address` line, in lower case. The controller knows the switch by `DEVICE_MAC`, a pseudo-MAC. A neighbour that names the switch's real MAC matches no device unless the inform carries that MAC as `service_mac`; without it a device behind another switch can be drawn under the wrong one. Not sent when the switch does not say it; a read that lacks it keeps the last one (`docs/protocol.md`, "Informs") |
 | `system-stats.cpu` | `show processes cpu` | The five-second CPU load, as a percentage string |
 | `sys_stats.mem_total`, `sys_stats.mem_used`, `system-stats.mem` | `show memory statistics` | The Processor row only: the I/O pool is not the switch's memory. The percentage is the agent's own arithmetic on the two numbers |
 | `lldp_table` | `show cdp neighbors detail` | LLDP is off on this switch, so CDP is the only source of neighbours (see below). A neighbour whose CDP Device ID is not a MAC address is left out: the controller draws a neighbour by its chassis MAC |

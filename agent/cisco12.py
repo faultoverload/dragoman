@@ -356,6 +356,10 @@ class Cisco12Backend(PolledBackend):
         table = parse.mac_table(a["show mac address-table"])
         stp, protocol = parse.spanning_tree(a["show spanning-tree"])
         up, _ = parse.version(a["show version"])
+        # The MAC the switch gives its neighbours goes out as service_mac (backend.py, `chassis`). Without it the
+        # controller knows the switch only by DEVICE_MAC, and a neighbour that names the real MAC matches another
+        # device. A read that does not have the MAC keeps the last one.
+        self.chassis = parse.base_mac(a["show version"]) or self.chassis
         # LLDP is off on this switch ("% LLDP is not enabled"), so CDP is the source of the neighbours. The
         # CDP output of this switch names the neighbour by its MAC address, which the controller needs.
         neighbours = parse.lldp_neighbours(a["show lldp neighbors detail"], self.ports) or \

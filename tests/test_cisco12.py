@@ -19,6 +19,7 @@ import cisco12_cfg as cfgmod
 import cisco12_cli as cli
 import cisco12_parse as parse
 import cisco_session
+import dragoman
 import portcfg
 import polled
 from tests import cisco12_emulator as emu
@@ -198,6 +199,13 @@ class Parsing(unittest.TestCase):
         self.assertEqual(parse.base_mac(text("show-version")), "00:15:fa:6e:d4:4d")
         self.assertEqual(parse.cpu(text("show-processes-cpu")), 4)
         self.assertIsNone(parse.cpu("nothing"))
+
+    def test_base_mac_in_the_forms_a_switch_prints(self):
+        """IOS prints the base MAC dotted or colon-separated; anything that is not six bytes is no MAC."""
+        self.assertEqual(parse.base_mac("Base ethernet MAC Address       : 0015.fa6e.d44d\n"), "00:15:fa:6e:d4:4d")
+        self.assertEqual(parse.base_mac("Base ethernet MAC Address       : 00:15:FA:6E:D4:4D\n"), "00:15:fa:6e:d4:4d")
+        for bad in ("", "nothing here\n", "Base ethernet MAC Address       : zz\n", "Base ethernet MAC Address       : 00:15:fa\n"):
+            self.assertIsNone(parse.base_mac(bad), bad)
 
     def test_memory(self):
         used, free = parse.memory(text("show-memory-statistics"))
@@ -501,6 +509,33 @@ class Reading(unittest.TestCase):
                "CISCO12_PW": "secret", **env}
         with mock.patch.dict(os.environ, env):
             return cisco12.Cisco12Backend(d.name)
+
+    def test_the_real_mac_goes_out_as_service_mac(self):
+        """The controller knows the switch by DEVICE_MAC only. A neighbour names the switch by its real MAC: that MAC goes
+        out as service_mac, so the neighbour resolves to this switch and not to an unknown device on the wrong switch."""
+        b = self.backend(Switch())
+        self.assertIsNone(b.chassis)                # nothing is known before the first read
+        b.read_state()
+        self.assertEqual(b.chassis, "00:15:fa:6e:d4:4d")
+        b.tick()
+        state = {"adopted": False, "inform_url": "http://192.0.2.1:8080/inform", "cfgversion": "?"}
+        with mock.patch.object(dragoman, "MAC", "74:83:c2:00:00:4a"):
+            self.assertEqual(dragoman.payload(state, b, "192.0.2.2")["service_mac"], "00:15:fa:6e:d4:4d")
+
+    def test_the_real_mac_is_kept_when_a_read_does_not_have_it(self):
+        """A read whose `show version` is refused leaves the MAC the last read found: the neighbours do not stop knowing
+        the switch for a minute."""
+        b = self.backend(Switch(refuse=("show version",)))
+        b.chassis = "00:15:fa:6e:d4:4d"
+        rows, _, _, _ = b.read_state()
+        self.assertEqual(len(rows), 24)
+        self.assertEqual(b.chassis, "00:15:fa:6e:d4:4d")
+
+    def test_no_real_mac_when_the_switch_does_not_say(self):
+        """A switch that never says its MAC sends none: service_mac stays the agent's own."""
+        b = self.backend(Switch(refuse=("show version",)))
+        b.read_state()
+        self.assertIsNone(b.chassis)
 
     def test_a_switch_with_only_the_old_algorithms(self):
         s = Switch(algorithms=OLD)
