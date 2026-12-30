@@ -112,15 +112,15 @@ it. So the seed is also the **baseline for the drift check of every stage below*
 saved configuration** (`docs/edgeos.md`, "The revert flow"): `vyatta-config-mgmt.pl --action commit-confirm` copies
 `/config/config.boot` aside and schedules an `at` job that writes it back and reboots; `--action confirm` removes
 the job. The wrapper the agent first used has no `commit-confirm` at all, so the agent now arms the router's own
-script before it commits. Two things in that are checked on the real router below: that the arming works the way
-the agent calls it (`echo y |` for the "Proceed?" question), and that the job really fires and the router really
-comes back on its saved configuration.
+script before it commits. The arming is proven on the real router (2026-12-30: as root, under a terminal, with
+`echo y |` for the "Proceed?" question; step 2). What step 3 checks is that the job really fires and the router
+really comes back on its saved configuration.
 
 With the serial console attached and the family told:
 
 1. **Save the running configuration**, on the console: `configure`, `save`, `exit`. The agent refuses to push while
-   the saved and the running configuration differ (at the time of writing they differ by about fifteen lines: password
-   hashes the router renders again, and a default node), because the revert would throw the difference away.
+   the saved and the running configuration differ, because the revert would throw the difference away. (It compares
+   the saved file with `cli-shell-api showConfig`, not with `show configuration`, which masks the secrets.)
 2. **The arming, without a change (nothing is committed; costs nothing if it works):**
 
        python3 tools/edgeos-revert-test.py arm --host <router> --user <agent user> --key <agent key>

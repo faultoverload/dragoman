@@ -704,7 +704,7 @@ class ApplyTest(unittest.TestCase):
         # The script's exit status is its last command's. The arming and the commit are guarded like every
         # `set`, so a router that refuses either ends the script with a status the agent reads as a refusal.
         script = apply_.wrapper_script(["set a b"], 5)
-        self.assertIn("--minutes 5 >/dev/null || { cw end; exit 3; }", script)
+        self.assertIn('--minutes 5" /dev/null >/dev/null || { strays; cw end; exit 3; }', script)
         self.assertIn("cw commit || {", script)
         self.assertIn("exit 4", script)
         self.assertIn("exit 3", apply_.confirm_script())
@@ -803,14 +803,30 @@ class ScriptRunTest(unittest.TestCase):
         with open(f"{d}/cfgwrap", "w") as fh:
             fh.write(f'#!/bin/bash\necho "$@" >> {self.log}\n[ "$1 $2" = "$FAIL_ON" ] || [ "$1" = "$FAIL_ON" ] && exit 1\nexit 0\n')
         with open(f"{d}/mgmt", "w") as fh:
+            # The router's config-mgmt script. It needs a terminal for its prompt, and root for /var/run (the fake sudo
+            # sets FAKE_ROOT): as an ordinary user it schedules the `at` job and then fails to write the job file,
+            # which is what the real router did.
             fh.write(f'#!/bin/bash\necho "mgmt $@" >> {self.log}\n'
                      f'case "$2" in\n'
-                     f'  commit-confirm) read -r answer; echo "answered=$answer" >> {self.log}\n'
+                     f'  commit-confirm) [ -t 0 ] && [ -t 1 ] || {{ echo "Cannot write to terminal" >&2; exit 5; }}\n'
+                     f'    read -r answer; echo "answered=$answer" >> {self.log}\n'
                      f'    [ "$MGMT_FAIL" = 1 ] && exit 1\n'
                      f'    [ "$MGMT_NOARM" = 1 ] && exit 0\n'
-                     f'    echo 42 > {self.job};;\n'
-                     f'  confirm) rm -f {self.job};;\n'
+                     f'    echo 7 >> {d}/atq.state\n'
+                     f'    if [ "$FAKE_ROOT" = 1 ] && [ "$MGMT_NOROOT" != 1 ]; then echo 42 > {self.job}; '
+                     f'else echo "sh: confirm.job: Permission denied" >&2; fi;;\n'
+                     f'  confirm) [ "$FAKE_ROOT" = 1 ] || {{ echo "Permission denied" >&2; exit 1; }}\n'
+                     f'    rm -f {self.job}; : > {d}/atq.state;;\n'
                      f'esac\nexit 0\n')
+        with open(f"{d}/sudo", "w") as fh:
+            fh.write('#!/bin/bash\nexport FAKE_ROOT=1\nexec "$@"\n')
+        with open(f"{d}/atq.state", "w") as fh:
+            fh.write("")
+        with open(f"{d}/atq", "w") as fh:
+            fh.write(f'#!/bin/bash\n[ "$FAKE_ROOT" = 1 ] || exit 0\nawk \'{{print $1 "\\tfake"}}\' {d}/atq.state\n')
+        with open(f"{d}/atrm", "w") as fh:
+            fh.write(f'#!/bin/bash\n[ "$FAKE_ROOT" = 1 ] || exit 1\necho "atrm $1" >> {self.log}\n'
+                     f'grep -vxF "$1" {d}/atq.state > {d}/atq.state.new; mv {d}/atq.state.new {d}/atq.state\nexit 0\n')
         with open(f"{d}/opwrap", "w") as fh:
             # `show configuration` as the router prints it: the secrets are asterisks, so it never equals the saved file
             fh.write(f'#!/bin/bash\necho "masked: $@"\n')
@@ -818,12 +834,13 @@ class ScriptRunTest(unittest.TestCase):
             # cli-shell-api: only `showConfig --show-active-only --show-show-defaults` prints the running configuration
             fh.write(f'#!/bin/bash\n[ "$*" = "showConfig --show-active-only --show-show-defaults" ] || exit 3\n'
                      f'cat {d}/running\n')
-        for name in ("cfgwrap", "mgmt", "opwrap", "cliapi"):
+        for name in ("cfgwrap", "mgmt", "opwrap", "cliapi", "sudo", "atq", "atrm"):
             os.chmod(f"{d}/{name}", 0o755)
         self.patches = [mock.patch.object(apply_, "WRAPPER", f"{d}/cfgwrap"),
                         mock.patch.object(apply_, "CONFIG_MGMT", f"{d}/mgmt"),
                         mock.patch.object(apply_, "OP_WRAPPER", f"{d}/opwrap"),
                         mock.patch.object(apply_, "CLI_API", f"{d}/cliapi"),
+                        mock.patch.object(apply_, "SUDO", f"{d}/sudo"),
                         mock.patch.object(apply_, "CONFIRM_JOB", self.job),
                         mock.patch.object(apply_, "BOOT_CONFIG", self.boot)]
         for p in self.patches:
@@ -834,7 +851,7 @@ class ScriptRunTest(unittest.TestCase):
     def run_script(self, script, **env):
         # The script is fed on stdin to the shell, the way `sg vyattacfg -c "bash -s"` gets it.
         done = self.subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=20,
-                                   env={"PATH": os.environ["PATH"], **env})
+                                   env={"PATH": f"{self.dir}:{os.environ['PATH']}", **env})
         logged = open(self.log).read().splitlines() if os.path.exists(self.log) else []
         return done.returncode, logged
 
@@ -901,6 +918,41 @@ class ScriptRunTest(unittest.TestCase):
         saved = "/* header */\nfirewall {\n    name X {\n    }\n}  \n\n/* Warning: footer */\n"
         running = "firewall {\n    name X {\n    }\n}\n"
         self.assertEqual(self._precheck(saved, running), 0)
+
+    def test_the_revert_is_armed_under_a_terminal(self):
+        # Found on the real router: the script's "Proceed?" is asked through the controlling terminal, and on an exec
+        # channel (no terminal) it dies with "Cannot write to terminal". The fake needs a tty on stdin and stdout.
+        status, logged = self.run_script(f"{apply_.arm_command(5)}\n")
+        self.assertEqual(status, 0, logged)
+        self.assertIn("answered=y", logged)
+        self.assertTrue(os.path.exists(self.job))
+        os.remove(self.job)
+        status, _ = self.run_script(f"echo y | {apply_.CONFIG_MGMT} --action commit-confirm --minutes 5\n")
+        self.assertNotEqual(status, 0, "the fake refuses an arm with no terminal, as the router's script does")
+
+    def _atq(self):
+        return open(f"{self.dir}/atq.state").read().split()
+
+    def test_the_revert_is_armed_as_root_like_the_clis_own_commit_confirm(self):
+        # Found on the real router: as an ordinary user the script schedules the `at` job and then dies writing
+        # /var/run/confirm.job (and the root-owned rollback file). The confirm is a root job's too.
+        status, logged = self.run_script(apply_.wrapper_script(["set a b"], 5))
+        self.assertEqual(status, 0, logged)
+        self.assertTrue(os.path.exists(self.job))
+        self.assertEqual(self._atq(), ["7"])
+        self.assertEqual(self.run_script(apply_.confirm_script())[0], 0)
+        self.assertEqual(self._atq(), [])
+
+    def test_an_arm_that_scheduled_the_reboot_but_left_no_job_file_takes_the_reboot_off_again(self):
+        # The failure the real router showed: the `at` job exists, the job file does not, so `confirm` cannot find
+        # it and the router would reboot on its own. Only the jobs that are new since the arm are removed.
+        open(f"{self.dir}/atq.state", "w").write("3\n")        # somebody else's job: it must stay
+        status, logged = self.run_script(apply_.wrapper_script(["set a b"], 5), MGMT_NOROOT="1")
+        self.assertEqual(status, apply_.EXIT_NOT_ARMED, logged)
+        self.assertNotIn("commit", logged)
+        self.assertEqual(self._atq(), ["3"])
+        self.assertIn("atrm 7", logged)
+        self.assertNotIn("atrm 3", logged)
 
     def test_the_running_configuration_is_read_unmasked_with_its_defaults(self):
         # Found on the real router: `show configuration` prints the keys and password hashes as asterisks and leaves
@@ -1211,3 +1263,18 @@ class NoWriteByDefaultTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RunsAsRootTest(unittest.TestCase):
+    """The router's config-mgmt script is run as root, as the CLI's own commit-confirm runs it (found on the real
+    router: as `hermes` it scheduled the reboot and then died writing /var/run/confirm.job). The script-run tests
+    replace `sudo` with a fake, so the real command lines are checked here."""
+
+    def test_the_arm_the_confirm_and_the_disarm_all_run_under_sudo(self):
+        self.assertTrue(apply_.SUDO.startswith("sudo"))
+        mgmt = f"{apply_.SUDO} {apply_.CONFIG_MGMT}"
+        self.assertIn(f'script -qec "{mgmt} --action commit-confirm --minutes 5"', apply_.arm_command(5))
+        self.assertIn(f"{mgmt} --action confirm", apply_.confirm_script())
+        wrapper = apply_.wrapper_script(["set a b"], 5)
+        self.assertIn(f"cw commit || {{ {mgmt} --action confirm;", wrapper)
+        self.assertNotIn(f" {apply_.CONFIG_MGMT} --action", wrapper.replace(mgmt, ""))

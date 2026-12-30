@@ -17,7 +17,7 @@ starts only when the saved configuration is the running one.
     cw begin
     cw set interfaces ethernet eth1 vif 20 address '10.0.2.2/25'
     ...
-    echo y | vyatta-config-mgmt.pl --action commit-confirm --minutes 5      # arm, and check that it is armed
+    echo y | script -qec "sudo -n vyatta-config-mgmt.pl --action commit-confirm --minutes 5" /dev/null   # arm
     cw commit                                                               # refused: take the timer off again
     cw end
     EOS
@@ -173,6 +173,30 @@ def precheck_script():
     ])
 
 
+def arm_command(minutes):
+    """The command line that arms the router's revert (`--action commit-confirm`), answered and under a terminal.
+
+    The script asks "Proceed? [yes]" through the controlling terminal, not through stdin: on an exec channel, which
+    has none, it dies with "Cannot write to terminal: No such device or address ... line 370" (found on the real
+    router 2026-12-30, so every push would have been refused as not armed). `script -qec` runs it under a
+    pseudo-terminal (-e: and gives back its exit status), and `echo y |` is the answer; stdin is that pipe, so the
+    script cannot read the rest of the transaction script from stdin either.
+    """
+    return f'echo y | script -qec "{SUDO} {CONFIG_MGMT} --action commit-confirm --minutes {minutes}" /dev/null'
+
+
+def stray_jobs_prep():
+    """Shell lines that define `strays`: remove the `at` jobs that were not there before the arm.
+
+    The arm can schedule the router's reboot and still fail to write the job file (the failure found on the real
+    router): a reboot is then scheduled that `--action confirm` cannot find. Whatever arm fails or leaves no job file
+    takes the new jobs off again. Only jobs that are new since the snapshot are removed.
+    """
+    return [f"before=$({SUDO} atq | awk '{{print $1}}')",
+            f"strays() {{ {SUDO} atq | awk '{{print $1}}' | grep -vxF \"$before\" | "
+            f"while read j; do {SUDO} atrm \"$j\"; done; }}"]
+
+
 def wrapper_script(commands, minutes=COMMIT_MINUTES):
     """The whole transaction as the shell script the router runs.
 
@@ -195,11 +219,10 @@ def wrapper_script(commands, minutes=COMMIT_MINUTES):
         # The command is `set ...` or `delete ...`: the guard is the same for both.
         lines.append(f"cw {command} || {{ cw end; exit {EXIT_SET_REFUSED}; }}")
     lines.append(f"[ ! -e {CONFIRM_JOB} ] || {{ cw end; exit {EXIT_PENDING}; }}")
-    # `echo y`: the script asks "Proceed?" and must not read the rest of this script from stdin.
-    lines.append(f"echo y | {CONFIG_MGMT} --action commit-confirm --minutes {minutes} >/dev/null "
-                 f"|| {{ cw end; exit {EXIT_NOT_ARMED}; }}")
-    lines.append(f"[ -e {CONFIRM_JOB} ] || {{ cw end; exit {EXIT_NOT_ARMED}; }}")
-    lines.append(f"cw commit || {{ {CONFIG_MGMT} --action confirm; cw end; exit {EXIT_COMMIT_REFUSED}; }}")
+    lines.extend(stray_jobs_prep())
+    lines.append(f"{arm_command(minutes)} >/dev/null || {{ strays; cw end; exit {EXIT_NOT_ARMED}; }}")
+    lines.append(f"[ -e {CONFIRM_JOB} ] || {{ strays; cw end; exit {EXIT_NOT_ARMED}; }}")
+    lines.append(f"cw commit || {{ {SUDO} {CONFIG_MGMT} --action confirm; cw end; exit {EXIT_COMMIT_REFUSED}; }}")
     lines.append("cw end")
     return _script(lines)
 
@@ -213,7 +236,7 @@ def confirm_script():
     """
     return _script([
         f"[ -e {CONFIRM_JOB} ] || {{ echo 'no revert is scheduled: it has already run'; exit {EXIT_NOT_ARMED}; }}",
-        f"{CONFIG_MGMT} --action confirm || exit {EXIT_NOT_ARMED}",
+        f"{SUDO} {CONFIG_MGMT} --action confirm || exit {EXIT_NOT_ARMED}",
         f"[ ! -e {CONFIRM_JOB} ] || {{ echo 'the revert is still scheduled'; exit {EXIT_NOT_ARMED}; }}",
     ])
 
@@ -253,6 +276,13 @@ OP_WRAPPER = "/opt/vyatta/bin/vyatta-op-cmd-wrapper"
 # (`protocol-version v2`). Read on the real router (2026-12-30): with both, the saved file and the running
 # configuration are identical, line for line.
 CLI_API = "/bin/cli-shell-api"
+# The router's script runs as ROOT, the way the CLI's own `commit-confirm` runs it (found on the real router
+# 2026-12-30): as an ordinary user it schedules the `at` job and then dies writing /var/run/confirm.job (/var/run is
+# root's) and opening the root-owned /config/archive/config.boot-rollback, which leaves a reboot scheduled that
+# `--action confirm` cannot find. The scheduled revert is a root job too (`sudo sg vyattacfg ...`), so the login
+# needs passwordless sudo: the router's `hermes` has it (`NOPASSWD: ALL`; the narrowest grant that works is this one
+# script and `atq`/`atrm`, see docs/edgeos.md).
+SUDO = "sudo -n"
 # The shell the transaction script is fed to, as the group the configuration files must belong to.
 SCRIPT_SHELL = f'sg {CONFIG_GROUP} -c "bash -s"'
 

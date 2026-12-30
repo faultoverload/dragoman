@@ -59,9 +59,10 @@ async def precheck(args):
 def arm_script(minutes):
     # The same arming lines as the agent's transaction, with no set and no commit.
     return apply_._script([
-        f"echo y | {apply_.CONFIG_MGMT} --action commit-confirm --minutes {minutes} || exit {apply_.EXIT_NOT_ARMED}",
-        f"[ -e {apply_.CONFIRM_JOB} ] || {{ echo 'no job file after arming'; exit {apply_.EXIT_NOT_ARMED}; }}",
-        f"echo job-file=$(cat {apply_.CONFIRM_JOB}); atq",
+        *apply_.stray_jobs_prep(),
+        f"{apply_.arm_command(minutes)} || {{ strays; exit {apply_.EXIT_NOT_ARMED}; }}",
+        f"[ -e {apply_.CONFIRM_JOB} ] || {{ echo 'no job file after arming'; strays; exit {apply_.EXIT_NOT_ARMED}; }}",
+        f"echo job-file=$(cat {apply_.CONFIRM_JOB}); {apply_.SUDO} atq",
     ])
 
 
@@ -76,7 +77,7 @@ async def mode_arm(args):
         return 1
     out, err, status = await run(args, apply_.confirm_script())
     print(f"confirm: status {status}\n{out}{err}")
-    out, err, status = await run(args, f"ls {apply_.CONFIRM_JOB} 2>&1; atq")
+    out, err, status = await run(args, apply_._script([f"ls {apply_.CONFIRM_JOB} 2>&1; {apply_.SUDO} atq"]))
     print("after the confirm (the job file must be gone and atq empty):", out.strip() or "(nothing)")
     return 0 if "No such file" in out else 1
 

@@ -347,7 +347,8 @@ stdin):
     cw begin
     cw set interfaces ethernet eth1 vif 20 address '10.0.2.2/25'      # each one guarded: || { cw end; exit 2; }
     ...
-    echo y | /opt/vyatta/sbin/vyatta-config-mgmt.pl --action commit-confirm --minutes 5   # arm, then check it is armed
+    echo y | script -qec "sudo -n /opt/vyatta/sbin/vyatta-config-mgmt.pl --action commit-confirm --minutes 5" /dev/null
+                                                                         # arm (as root, under a tty), check it is armed
     cw commit                                                            # refused: disarm, exit 4
     cw end
 
@@ -375,6 +376,25 @@ configuration, and the push is reported as not confirmed.
 - `nslookup` is not installed on EdgeOS (`host` is), and the operational wrapper answers `ping` with `Invalid command`
   (the Linux `ping -c` works). Both checks could never have passed.
 
+**Found on the real router on 2026-12-30, each of which would also have stopped every push** (the arming is now
+proven end to end by `tools/edgeos-revert-test.py arm`: armed, job file written, confirmed, job file gone, `atq`
+empty):
+
+- **The precheck could never pass.** `show configuration` prints the SSH keys and the password hashes as asterisks and
+  leaves out the default node `protocol-version v2`, so it never equals the saved file. The running side is read with
+  `cli-shell-api showConfig --show-active-only --show-show-defaults`, which on this router equals the saved file line
+  for line.
+- **The "Proceed?" question is asked through the terminal, not stdin.** On an exec channel the script dies with
+  "Cannot write to terminal: No such device or address". The arm runs under `script -qec`, with `echo y |` as the answer.
+- **The script has to run as root**, as the CLI's own `commit-confirm` runs it. As `hermes` it scheduled the `at` job
+  and then died writing `/var/run/confirm.job` (`/var/run` is root's) and the root-owned
+  `/config/archive/config.boot-rollback`: a reboot was left scheduled that `--action confirm` could not find (it was
+  removed by hand with `atrm`, 90 seconds before it was due). The arm, the confirm and the disarm now run under
+  `sudo -n`, and an arm that fails or leaves no job file removes the `at` jobs that are new since it started
+  (`strays`). **The login the agent uses needs passwordless sudo**: this router's `hermes` has `NOPASSWD: ALL`; the
+  narrowest grant that works is `vyatta-config-mgmt.pl`, `atq` and `atrm`. The scheduled revert is itself a root job
+  (`sudo sg vyattacfg ...`), so this also covers the revert.
+
 **Earlier review findings that still hold.**
 
 - The script's exit status is its last command's: every step that can fail is guarded, so a refused step followed by
@@ -386,9 +406,10 @@ configuration, and the push is reported as not confirmed.
 - The verification has a clock. No further attempt is made, and no confirm is sent, when less than 45 seconds of the
   revert window is left.
 
-**Still unproven on hardware:** that `--action commit-confirm` accepts its answer on a pipe (it asks `Proceed? [yes]`),
-how long the reboot takes, and that the `at` job fires. `docs/edgeos-rollout.md`, stage 1b, tests exactly this with a
-2-minute timer that is confirmed at once, with you at the console.
+**Proven on hardware (2026-12-30):** the arming and the confirm (above). **Still unproven:** that the `at` job really
+fires and the router comes back on its saved configuration, and how long the reboot takes.
+`tools/edgeos-revert-test.py fire` (`docs/edgeos-rollout.md`, stage 1b, step 3) tests exactly this with a harmless
+change and a 2-minute timer, with you at the console.
 
 **The save is left to the operator.** The agent confirms the change and does not save it: an unsaved change does not
 survive a reboot, and the next push is refused until the running configuration is saved (above). The push's report
