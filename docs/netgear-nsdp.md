@@ -9,6 +9,11 @@
 command line on the GS108PEv2; NSDP is its management protocol on these models. Other models get a read-only
 fallback: identity and port state are shown, but `read_config()` and writes are refused.
 
+On a **GS110EMX** (firmware 1.0.2.8), cycling a copper port through 100 Mbit/s, 1, 2.5, 5 and 10 Gbit/s
+gave link status records (0x0c00) with speed codes 4, 5, 7, 8 and 6 respectively. The 2.5 and 5 Gbit/s
+records were captured on physical hardware and replayed against the decoder. No controller was involved
+in this test. The GS110EMX uses the read-only fallback.
+
 **Model compatibility:** GS116Ev2 is the hardware-tested 16-port model. Netgear distributes one
 `JGS516PE_GS116Ev2` firmware image, and JGS516PE is the PoE sibling sharing that image and the same NSDP
 profile (16 ports, 100 VLANs, auth-v2, Plus Utility gate, FDB TLV). The backend accepts the NSDP model string

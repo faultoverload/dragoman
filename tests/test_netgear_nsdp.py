@@ -443,6 +443,19 @@ class CodecTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             nsdp.ports_to_bitmap({9}, 8)
 
+    def test_gs110emx_multigig_link_speeds(self):
+        # GS110EMX firmware 1.0.2.8, captured 0x0c00 records on ports 9 and 10.
+        for raw, speed in (("090700", 2500), ("090800", 5000)):
+            with self.subTest(raw=raw):
+                records = [bytes((i, 0, 0)) for i in range(1, 9)]
+                records.extend([bytes.fromhex(raw), bytes.fromhex("0a0601")])
+                links = nsdp.decode_link(records, 10)
+                self.assertEqual(links[8]["speed"], speed)
+                self.assertTrue(links[8]["up"])
+                self.assertTrue(links[8]["full_duplex"])
+                self.assertEqual(links[9]["speed"], 10000)
+                self.assertEqual(links[9]["flow"], 1)
+
     def test_decoders_from_fixtures(self):
         links = nsdp.decode_link([v for t, v in nsdp.parse_tlvs(
             body_bytes(FIX_108, 0x0c00), nsdp.TYPE_ONLY_EMPTY_TAGS) if t == 0x0c00], 8)

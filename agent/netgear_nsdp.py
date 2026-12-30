@@ -81,7 +81,7 @@ RESULT_MESSAGES = {
     RESULT_DISABLED: "NSDP management disabled (enable Plus Utility)",
 }
 
-SPEED_MBPS = {0: 0, 1: 10, 2: 10, 3: 100, 4: 100, 5: 1000, 6: 10000}
+SPEED_MBPS = {0: 0, 1: 10, 2: 10, 3: 100, 4: 100, 5: 1000, 6: 10000, 7: 2500, 8: 5000}
 
 # GS108PEv2 emits empty values for these tags as a bare 2-byte tag without a length field.
 TYPE_ONLY_EMPTY_TAGS = frozenset({
