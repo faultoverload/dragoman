@@ -261,6 +261,7 @@ class Switch:
         # byte, and the emulator replays it as it was recorded.
         self.configured = False
         self.reload_minutes = None          # the minutes of the reload the agent scheduled, while it stands
+        self.startup = None                 # the config the switch last saved, once one was (else the capture)
         self.saved_by_reload_prompt = False  # whether the agent answered "yes" to the save question of `reload in`
         self.loop, ready = asyncio.new_event_loop(), threading.Event()
 
@@ -365,6 +366,7 @@ class Switch:
                     continue
                 if cmd == "write memory":
                     # The answer of a 3750G that saves its config, as the device prints it.
+                    self.startup = self.config.text() if self.configured else None
                     p.stdout.write("Building configuration...\r\n\r\n[OK]\r\n" + f"SW3750{sign}")
                     continue
                 if cmd.startswith("reload in ") or cmd == "reload cancel":
@@ -383,6 +385,19 @@ class Switch:
                     continue
                 if cmd in self.refuse or (cmd in NO_SUCH_COMMAND and cmd not in ANSWERS):
                     p.stdout.write(INVALID_INPUT.replace("\n", "\r\n") + f"SW3750{sign}")
+                    continue
+                if cmd == "show reload":
+                    # IOS 12.2: "No reload is scheduled." or the countdown.
+                    body = ("Reload scheduled in %d minutes and 55 seconds" % (self.reload_minutes - 1)
+                            if self.reload_minutes else "No reload is scheduled.")
+                    p.stdout.write(body + "\r\n" + f"SW3750{sign}")
+                    continue
+                if cmd == "show startup-config":
+                    # What the switch last saved: the capture until the agent (or a test) saves another config.
+                    body = self.startup if self.startup is not None else transcript("show running-config")
+                    body = body.replace("Building configuration...", "Using 6000 out of 524288 bytes", 1)
+                    p.stdout.write(body.replace("\n", "\r\n"))
+                    p.stdout.write(f"SW3750{sign}")
                     continue
                 if cmd == "show running-config":
                     # The switch's own running config. Before anything is configured it is the capture,
