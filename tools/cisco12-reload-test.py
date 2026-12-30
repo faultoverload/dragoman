@@ -26,7 +26,6 @@ Exit status 0 only when the timer was seen scheduled AND was seen cancelled.
 
 import argparse
 import asyncio
-import difflib
 import os
 import re
 import sys
@@ -40,38 +39,8 @@ import pin  # noqa: E402
 
 MINUTES = 5
 NO_RELOAD = re.compile(r"no reload is scheduled", re.I)
-# What IOS prints in front of the two configs and that changes without the config changing.
-HEADER = re.compile(r"^(Building configuration|Current configuration|Using \d+ out of|! Last configuration change|"
-                    r"! NVRAM config last updated|! No configuration change since|ntp clock-period)", re.I)
-
-
-# The switch makes its own HTTPS certificate on first use and shows it in the running config (21 lines) while the
-# startup config holds only its first line (found on the real 3750G, 2026-12-30). A reload makes it again: it is not
-# configuration a revert would lose, so it is left out of the comparison. Everything else still counts.
-SELF_SIGNED = re.compile(r"^crypto pki certificate chain TP-self-signed-", re.I)
-
-
-def normalise(text):
-    out, skipping = [], False
-    for line in (line.rstrip() for line in cli.clean(text).splitlines()):
-        if SELF_SIGNED.match(line):
-            skipping = True
-            continue
-        if skipping and line.startswith(" "):
-            continue
-        skipping = False
-        if line and not HEADER.match(line):
-            out.append(line)
-    return out
-
-
-def difference(running, startup):
-    """The lines that are in one config and not in the other, as ('+'|'-', line)."""
-    out = []
-    for line in difflib.unified_diff(normalise(startup), normalise(running), lineterm="", n=0):
-        if line[:1] in "+-" and not line.startswith(("+++", "---")):
-            out.append((line[0], line[1:]))
-    return out
+# The comparison of the two configs is the agent's own (agent/cisco12_cli.py): the tool tests what the agent does.
+normalise, difference = cli.normalise, cli.difference
 
 
 async def cancel(switch, sess, say):

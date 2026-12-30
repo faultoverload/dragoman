@@ -515,6 +515,128 @@ class TheWritePath(unittest.TestCase):
         got = b.push(self.want(), b._live)
         self.assertIsNone(got)
 
+    # --- the saved-config precheck: a revert goes back to the STARTUP config ------------------------------------
+    def hand_change(self, switch):
+        """A change made by hand and not saved: the running config now differs from the startup config in one line."""
+        switch.configured = True
+        switch.startup = switch.config.text()           # the config as it is now is the saved one ...
+        switch.config.global_lines.append(["snmp-server location made-by-hand", []])   # ... and then one hand change
+
+    def test_a_push_is_refused_while_the_running_config_is_not_saved(self):
+        # The dead-man timer reloads the switch into the STARTUP config, and the rollback is only the lines the push
+        # wrote: a hand change that was not saved would be thrown away with them. So nothing is sent.
+        s = Switch()
+        self.hand_change(s)
+        b = self.backend(s, CISCO12_APPLY="1")
+        b.read_config()
+        b._cfg = SYSTEM_CFG
+        with self.assertLogs("dragoman.cisco12", level="INFO") as logs:
+            got = b.push(self.want(), b._live)
+        self.assertIs(got, False)
+        self.assertEqual(s.config_lines, [])
+        self.assertNotIn("configure terminal", s.typed)
+        self.assertEqual([t for t in s.typed if t.startswith("reload")], [], "no timer may be armed")
+        self.assertIn("show startup-config", s.typed)
+        text = "\n".join(logs.output)
+        self.assertIn("REFUSED", text)
+        self.assertIn("not saved", text)
+        self.assertIn("write memory", text)           # the way out is named
+        # How many lines differ and their first words are logged; the lines themselves (they can hold secrets) are not.
+        self.assertIn("snmp-server", text)
+        self.assertIn("1 lines differ", text)
+        self.assertNotIn("made-by-hand", text)
+
+    def test_a_push_goes_ahead_when_the_running_config_is_the_saved_one(self):
+        s = Switch()
+        b = self.backend(s, CISCO12_APPLY="1")
+        b.read_config()
+        b._cfg = SYSTEM_CFG
+        self.assertIs(b.push(self.want(), b._live), True)
+        # The comparison is made before the timer is armed and before the first configuration line.
+        asked = s.typed.index("show startup-config")
+        self.assertLess(asked, next(i for i, t in enumerate(s.typed) if t.startswith("reload in")))
+        self.assertLess(asked, s.typed.index("configure terminal"))
+
+    def test_a_push_is_refused_when_the_startup_config_cannot_be_read(self):
+        # A guard that cannot see must refuse: with no startup config to compare, nothing is known about what a revert
+        # would throw away.
+        s = Switch(refuse=("show startup-config",))
+        b = self.backend(s, CISCO12_APPLY="1")
+        b.read_config()
+        b._cfg = SYSTEM_CFG
+        with self.assertLogs("dragoman.cisco12", level="INFO") as logs:
+            got = b.push(self.want(), b._live)
+        self.assertIs(got, False)
+        self.assertEqual(s.config_lines, [])
+        self.assertEqual([t for t in s.typed if t.startswith("reload")], [])
+        self.assertIn("could not be compared", "\n".join(logs.output))
+
+    def test_the_override_does_not_lift_the_unsaved_check(self):
+        # CISCO12_OVERRIDE=1 says the controller wins over a hand change. It does not say that settings nobody saved
+        # may be thrown away by the dead-man timer or the rollback: that stays refused until the change is saved.
+        s = Switch()
+        self.hand_change(s)
+        b = self.backend(s, CISCO12_APPLY="1", CISCO12_OVERRIDE="1")
+        b.read_config()
+        b._cfg = SYSTEM_CFG
+        self.assertIs(b.push(self.want(), b._live), False)
+        self.assertEqual(s.config_lines, [])
+        self.assertEqual([t for t in s.typed if t.startswith("reload")], [])
+
+    def test_the_agents_own_unsaved_push_does_not_block_the_next_push(self):
+        # CISCO12_SAVE=0 leaves each confirmed push in the running config only, for the staged rollout of the runbook.
+        # The check is for HAND changes: the running config is still the one this agent left, so the next push goes ahead.
+        s = Switch()
+        b = self.backend(s, CISCO12_APPLY="1", CISCO12_SAVE="0")
+        b.read_config()
+        b._cfg = SYSTEM_CFG
+        self.assertIs(b.push(self.want(), b._live), True)
+        self.assertTrue(cli.difference(s.config.text(), s.startup or ""), "the first push is not saved")
+        lines_before = len(s.config_lines)
+        with self.assertLogs("dragoman.cisco12", level="INFO") as logs:
+            self.assertIs(b.push(self.want(), b._live), True)
+        self.assertGreater(len(s.config_lines), lines_before)
+        self.assertIn("all left by this agent's own earlier pushes", "\n".join(logs.output))
+
+    def test_a_hand_change_after_the_agents_own_unsaved_push_is_refused(self):
+        s = Switch()
+        b = self.backend(s, CISCO12_APPLY="1", CISCO12_SAVE="0")
+        b.read_config()
+        b._cfg = SYSTEM_CFG
+        self.assertIs(b.push(self.want(), b._live), True)
+        s.config.global_lines.append(["snmp-server location made-by-hand", []])     # somebody, by hand, unsaved
+        typed_before, lines_before = len(s.typed), len(s.config_lines)
+        with self.assertLogs("dragoman.cisco12", level="INFO") as logs:
+            self.assertIs(b.push(self.want(), b._live), False)
+        self.assertEqual(len(s.config_lines), lines_before)
+        self.assertEqual([t for t in s.typed[typed_before:] if t.startswith("reload")], [])
+        self.assertIn("not saved", "\n".join(logs.output))
+
+    def test_the_fingerprint_of_the_agents_own_push_survives_a_restart(self):
+        s = Switch()
+        b = self.backend(s, CISCO12_APPLY="1", CISCO12_SAVE="0")
+        self.assertIsNone(b._known_running())
+        b.read_config()
+        b._cfg = SYSTEM_CFG
+        self.assertIs(b.push(self.want(), b._live), True)
+        known = b._known_running()
+        self.assertRegex(known, r"^[0-9a-f]{64}$")
+        self.assertEqual(self.backend(s, CISCO12_APPLY="1")._known_running(), known)    # a new start, the same state dir
+        self.assertEqual(oct(os.stat(b._running_file()).st_mode & 0o777), "0o600")
+        # What is on disk is a hash: none of the switch's config is.
+        self.assertNotIn("snmp", open(b._running_file()).read())
+
+    def test_a_running_config_that_cannot_be_fingerprinted_needs_a_saved_config_next(self):
+        s = Switch()
+        b = self.backend(s, CISCO12_APPLY="1", CISCO12_SAVE="0")
+        b.read_config()
+        b._cfg = SYSTEM_CFG
+        self.assertIs(b.push(self.want(), b._live), True)
+        self.assertIsNotNone(b._known_running())
+        s.refuse = ("show running-config",)
+        asyncio.run(b._remember_running())
+        self.assertIsNone(b._known_running(), "the old fingerprint must not outlive a failed read")
+
     def test_the_guard_refuses_a_push_that_would_take_the_agent_off(self):
         s = Switch()
         b = self.backend(s, CISCO12_APPLY="1")
@@ -698,3 +820,37 @@ class TheWritePath(unittest.TestCase):
             await cli.schedule_reload(sess, 5)
         finally:
             conn.close()
+
+
+class TheSavedConfigComparison(unittest.TestCase):
+    """What counts as a difference between the running config and the startup config (cisco12_cli.difference)."""
+
+    RUNNING = ("Building configuration...\n\nCurrent configuration : 7267 bytes\n!\n! Last configuration change at 10:00:00 UTC "
+               "Wed Dec 30 2026\n! NVRAM config last updated at 10:00:00 UTC Wed Dec 30 2026\n!\nhostname SW3750\n!\n"
+               "ntp clock-period 36029000\ninterface GigabitEthernet1/0/1\n description backup-balls\n!\nend\n")
+    STARTUP = ("Using 6000 out of 524288 bytes\n!\n! No configuration change since last restart\n!\nhostname SW3750\n!\n"
+               "interface GigabitEthernet1/0/1\n description backup-balls\n!\nend\n")
+
+    def test_the_headers_and_the_clock_are_not_differences(self):
+        self.assertEqual(cli.difference(self.RUNNING, self.STARTUP), [])
+
+    def test_a_separator_line_is_not_a_difference(self):
+        self.assertEqual(cli.difference(self.RUNNING + "!\n!\n", self.STARTUP), [])
+
+    def test_the_switchs_own_certificate_is_not_a_difference(self):
+        # The switch makes its HTTPS certificate on first use: 21 lines in the running config, one in the startup config.
+        cert = ("crypto pki certificate chain TP-self-signed-1234\n certificate self-signed 01\n  30820214 30820161\n"
+                "  A0030201 02020101\n  quit\n")
+        self.assertEqual(cli.difference(self.RUNNING.replace("hostname SW3750\n!\n", "hostname SW3750\n!\n" + cert), self.STARTUP), [])
+
+    def test_a_change_by_hand_is_a_difference_in_either_direction(self):
+        running = self.RUNNING.replace(" description backup-balls", " description something-else")
+        self.assertEqual(cli.difference(running, self.STARTUP),
+                         [("-", " description backup-balls"), ("+", " description something-else")])
+        self.assertEqual(cli.difference(self.RUNNING, self.STARTUP.replace("hostname SW3750\n!\n", "hostname SW3750\n!\nsnmp-server contact x\n")),
+                         [("-", "snmp-server contact x")])
+
+    def test_another_certificate_is_not_hidden(self):
+        # Only the self-signed one the switch makes by itself is left out of the comparison.
+        cert = "crypto pki certificate chain CA-1\n certificate ca 01\n  30820214\n  quit\n"
+        self.assertTrue(cli.difference(self.RUNNING.replace("hostname SW3750\n!\n", "hostname SW3750\n!\n" + cert), self.STARTUP))

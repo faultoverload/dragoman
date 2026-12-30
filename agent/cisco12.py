@@ -303,6 +303,41 @@ class Cisco12Backend(PolledBackend):
             return
         self._applied = {k: list(v) for k, v in blocks.items()}
 
+    # --- the running config this agent left ----------------------------------------------------------------------
+
+    def _running_file(self):
+        return os.path.join(self.state_dir, "cisco12-running.sha256")
+
+    def _known_running(self):
+        """The fingerprint of the running config the agent left after its last confirmed push, or None."""
+        try:
+            with open(self._running_file()) as fh:
+                return fh.read().strip() or None
+        except OSError:
+            return None
+
+    async def _remember_running(self):
+        """Write the fingerprint of what the switch runs now. When the switch cannot be read the old one is removed:
+        the next push then needs a running config that is the saved one, which is the safe way round."""
+        path = self._running_file()
+        try:
+            conn, sess = await self.switch._session()
+            try:
+                r = await sess.run("show running-config")
+            finally:
+                conn.close()
+            if r.errors():
+                raise cli.SessionError("show running-config was refused")
+            with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+                fh.write(cli.fingerprint(r.output) + "\n")
+        except (OSError, ValueError, TimeoutError, cli.SessionError) as exc:
+            log.info("cisco12: the running config could not be fingerprinted after the push (%s); the next push "
+                     "needs a saved config", type(exc).__name__)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
     # --- the read side -------------------------------------------------------------------------------------------
 
     def _map(self, status):
@@ -557,6 +592,18 @@ class Cisco12Backend(PolledBackend):
             log.info("cisco12: would send: %s", line)
         try:
             sent = asyncio.run(self._send(lines))
+        except cli.NotSaved as exc:
+            # Nothing was armed and nothing was sent: the switch was only read.
+            if exc.lines:
+                first = sorted({line.split()[0] for _, line in exc.lines if line.split()})[:8]
+                log.info("cisco12: REFUSED on %s: the running config is not saved: %d lines differ from the startup "
+                         "config (first words: %s). A reload, which the dead-man timer and the rollback both come "
+                         "down to, would throw them away. Nothing was sent. Save it on the console (`write memory`) "
+                         "or undo it, and the next push goes ahead", self.host, len(exc.lines), ", ".join(first))
+            else:
+                log.info("cisco12: REFUSED on %s: the running config and the startup config could not be compared "
+                         "(%s), so nothing is sent", self.host, exc.reason)
+            return False
         except (OSError, ValueError, TimeoutError, cli.SessionError) as exc:
             # The session broke off in the middle of the config: some of the lines may have gone in and the
             # rest not, and the agent cannot say which. The push is not applied, and the switch is read back
@@ -596,6 +643,9 @@ class Cisco12Backend(PolledBackend):
         self._write_applied(self._live_blocks)
         if self.save:
             asyncio.run(self._write_memory())
+        # What the switch runs now is what this agent left: the next push's saved-config check lets the agent's own
+        # unsaved pushes through (CISCO12_SAVE=0) and stops at anything else that changed since.
+        asyncio.run(self._remember_running())
         return True
 
     def _cancel_if_restored(self, before, blocks):
@@ -663,6 +713,14 @@ class Cisco12Backend(PolledBackend):
         """
         conn, sess = await self.switch._session()
         try:
+            # Before anything is armed or sent: the revert goes back to the STARTUP config, so a hand change that was
+            # not saved would be thrown away with it. Raises NotSaved, and push() turns that into a refusal.
+            unsaved, own = await cli.unsaved_lines(sess, self._known_running())
+            if own:
+                log.info("cisco12: the running config differs from the startup config in %d lines, all left by this "
+                         "agent's own earlier pushes (CISCO12_SAVE=0): the push goes ahead", own)
+            if unsaved:
+                raise cli.NotSaved("the running config is not the startup config", unsaved)
             if self.reload_in:
                 # Raises SessionError when the switch does not say the reload is scheduled: the push is then
                 # not sent (nothing has been changed yet), and the caller reads the broken-off push.

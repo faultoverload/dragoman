@@ -163,6 +163,23 @@ The order of a push is fixed (`agent/cisco12.py`, `push()`):
 2. **The guard** (`agent/cisco12_guard.py`). A config that would take the management path away is **refused**, not
    pushed.
 3. **The drift check.** A change made to the switch by hand is not pushed over without `CISCO12_OVERRIDE=1`.
+3b. **The saved-config check.** The dead-man timer reloads the switch into its **startup** config, so a change made by
+   hand and not saved would be thrown away with it, and the drift check below only sees what the agent manages. So
+   before the timer is armed or a line is sent, the agent reads `show running-config` and `show startup-config` in the
+   same session and compares them (the banner, the byte count, the change stamps, `ntp clock-period`, bare `!`
+   lines and the switch's own self-signed HTTPS certificate are left out; `cisco12_cli.difference`). A difference
+   **refuses the push**, and so does a config it cannot read; nothing is armed and nothing is sent. The log says
+   `the running config is not saved: N lines differ`, with the first words of the lines (never the lines: they can
+   hold secrets). The way out is `write memory` (keeps the hand change as the new revert point) or undoing it.
+   **The agent's own unsaved pushes** (`CISCO12_SAVE=0`, the staged rollout below) do not block the next push: the
+   agent keeps a fingerprint (SHA-256 of the normalised running config; `cisco12-running.sha256` in the state
+   directory, mode 0600, no config in it) of what it left after each confirmed push, and while the running config is
+   still that one the differences are its own. Anything changed since, by anyone, gives another fingerprint and
+   blocks; if the fingerprint cannot be taken after a push the old one is removed. `CISCO12_OVERRIDE=1` does **not**
+   lift this check: the override is about pushing over a drift, this is about not throwing away what nobody saved.
+   **PROVEN-IN-LAB (2026-12-30):** both commands run through the agent's own session on the real 3750G and compare as
+   identical (0 differing lines). **Not proven:** a refusal on the real switch (that needs an unsaved change on it);
+   it is tested against the emulator only.
 4. **The dead-man switch** (`reload in`, `CISCO12_RELOAD_IN`). The switch is told to reload itself if the agent
    cannot reach it after the push; the timer is undone (`reload cancel`) once the read back confirmed the switch
    runs the new config. **On by default** (`CISCO12_RELOAD_IN=10`; `0` turns it off on purpose). IOS 12.2 asks two
@@ -517,8 +534,9 @@ push never reloads the switch.
 ### Stage 4 — the trunks (last, and by hand)
 
 `Gi1/0/23` and `Gi1/0/24` are protected by the guard and are **never** changed by a push. If their VLAN list has to
-change, it is changed **at the console**, one trunk at a time, with the other trunk still carrying VLAN 10 — and
-the agent's drift check will then report the hand change and refuse to push over it until `CISCO12_OVERRIDE=1`.
+change, it is changed **at the console**, one trunk at a time, with the other trunk still carrying VLAN 10, and
+**saved** (`write memory`): an unsaved hand change blocks every push (the saved-config check, above), because the
+dead-man timer would throw it away. The agent's drift check will then report the hand change and refuse to push over it until `CISCO12_OVERRIDE=1`.
 That is the intended behaviour: the operator says so.
 
 ### Stage 5 — save

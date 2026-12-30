@@ -13,6 +13,8 @@ The 3750G of this project speaks only the SSH algorithms of its age. They are ad
 """
 
 import asyncio
+import difflib
+import hashlib
 import re
 
 # IOS 12.2 on the 3750G offers diffie-hellman-group1-sha1, ssh-rsa and the CBC ciphers. Behind the current
@@ -241,6 +243,90 @@ async def schedule_reload(sess, minutes, timeout=None):
         raise SessionError("the switch did not say the reload is scheduled", seen[-300:])
     sess.raw = sess.buf = ""
     return seen
+
+
+# --- running config against startup config ----------------------------------------------------------------------
+# The dead-man timer (`reload in N`) reloads the switch into its STARTUP config, and the rollback only takes back the
+# lines a push wrote. A change made by hand and not saved would be thrown away by either, so a push starts only when
+# the running config is the startup config. (The EdgeRouter backend makes the same rule: agent/edgeos_apply.py.)
+
+# Lines that differ only because of when each text was made: the banner, the byte count, the change stamps, the clock.
+HEADER = re.compile(r"^(Building configuration|Current configuration|Using \d+ out of|! Last configuration change|"
+                    r"! NVRAM config last updated|! No configuration change since|ntp clock-period)", re.I)
+
+# The switch makes its own HTTPS certificate on first use and shows it in the running config (21 lines) while the
+# startup config holds only its first line (found on the real 3750G, 2026-12-30). A reload makes it again: it is not
+# configuration a revert would lose, so it is left out of the comparison. Everything else still counts.
+SELF_SIGNED = re.compile(r"^crypto pki certificate chain TP-self-signed-", re.I)
+
+
+class NotSaved(Exception):
+    """The running config is not the startup config, or the two could not be compared: nothing may be pushed.
+
+    `lines` is the difference as ('+'|'-', line) pairs, and empty when the comparison could not be made; `reason`
+    says which. The lines may hold secrets: only their number and first words are ever logged.
+    """
+
+    def __init__(self, reason, lines=()):
+        super().__init__(reason)
+        self.reason, self.lines = reason, list(lines)
+
+
+def normalise(text):
+    """A config as a list of lines, without what differs between two texts of the same config."""
+    out, skipping = [], False
+    for line in (line.rstrip() for line in clean(text).splitlines()):
+        if SELF_SIGNED.match(line):
+            skipping = True
+            continue
+        if skipping and line.startswith(" "):
+            continue
+        skipping = False
+        if line and not HEADER.match(line) and line.strip() != "!":      # a bare "!" is a separator, not configuration
+            out.append(line)
+    return out
+
+
+def fingerprint(text):
+    """A fingerprint of a config as normalise() sees it: enough to tell whether it is the same config again. It is
+    kept on disk, so it is a hash and not the config, which can hold secrets."""
+    return hashlib.sha256("\n".join(normalise(text)).encode()).hexdigest()
+
+
+def difference(running, startup):
+    """The lines that are in one config and not in the other, as ('+'|'-', line): '+' only in the running config."""
+    out = []
+    for line in difflib.unified_diff(normalise(startup), normalise(running), lineterm="", n=0):
+        if line[:1] in "+-" and not line.startswith(("+++", "---")):
+            out.append((line[0], line[1:]))
+    return out
+
+
+async def unsaved_lines(sess, known=None):
+    """What the running config has that the startup config does not, and the reverse. Read only.
+
+    Returns (lines, own). `lines` is what blocks a push: the difference between the two configs. `own` is the number
+    of differing lines that are NOT a block because the running config is exactly the one this agent left after its
+    last confirmed push (`known`, a fingerprint): with CISCO12_SAVE=0 the agent's own pushes wait unsaved for a
+    week of staged changes, and a hand change is what the check is for. A change made by hand after the agent's
+    last push gives another fingerprint, and then every differing line blocks.
+
+    Raises NotSaved when either config cannot be read: with nothing to compare, nothing is known about what a revert
+    would throw away, so the caller must not push.
+    """
+    texts = []
+    for command in ("show running-config", "show startup-config"):
+        try:
+            r = await sess.run(command)
+        except (OSError, ValueError, TimeoutError, SessionError) as exc:
+            raise NotSaved(f"`{command}` could not be read ({type(exc).__name__})") from None
+        if r.errors():
+            raise NotSaved(f"`{command}` was refused by the switch ({'; '.join(r.errors())[:80]})")
+        texts.append(r.output)
+    lines = difference(*texts)
+    if lines and known and fingerprint(texts[0]) == known:
+        return [], len(lines)
+    return lines, 0
 
 
 async def confirm(sess, timeout=None):
