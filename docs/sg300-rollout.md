@@ -435,10 +435,9 @@ adopted again.
 
 - **Nothing here has been run against the real switch.** Every command has been checked against the recorded output
   of an SG300-10PP on firmware 1.4.11.4 and against the project's emulator, and nothing else.
-- **The watchdog commands are ASSUMED-SYNTAX.** `reload in N`, `reload cancel` and `reload` are taken from Cisco's
-  own *300 Series Command Line Interface Guide*, not measured on this firmware. **If `reload in` does not work on
-  the switch, the watchdog does not work**, and the agent says so in the log ("a lock-out would need a console").
-  The `?` probes that would settle it are in `tests/fixtures/sg300/help/`. **Run them before stage 3.**
+- **The watchdog arms and cancels on the real switch** (2026-12-30, `tools/sg300-reload-test.py arm`; see
+  `docs/sg300.md`, "The watchdog on the real switch"). **Not yet run: the reload itself.** `reload` (the bare form,
+  the controller's Restart) is still ASSUMED-SYNTAX.
 - **The commands of stages 5's items 6 to 9 are ASSUMED-SYNTAX** (speed, duplex, storm control, isolation,
   spanning tree, aggregation). A change the switch refuses stops the push, and a change the switch takes but the
   agent cannot confirm is undone. Both are safe; neither is a change you can rely on.

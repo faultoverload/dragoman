@@ -819,8 +819,8 @@ class Sg300Backend(PolledBackend):
         This is what makes a lock-out recoverable without a console: the startup config was not written, so
         a reload brings back the settings the switch had before the push, with the management address on it.
 
-        `reload in <minutes>` is ASSUMED-SYNTAX on firmware 1.4.11.4 (Cisco's "300 Series Command Line
-        Interface Guide" documents it from release 1.3.5 on). When the switch refuses it, the push goes on
+        `reload in <minutes>` is PROVEN-IN-LAB on firmware 1.4.11.4 (armed and cancelled on the real switch,
+        2026-12-30; the reload itself was not run). When the switch refuses it, the push goes on
         without the watchdog and says so: the revert point is then the startup config alone, and a lock-out
         needs a console.
         """

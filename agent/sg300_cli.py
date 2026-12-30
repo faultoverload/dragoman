@@ -1602,8 +1602,9 @@ def config_reload(minutes=5):
     "Do you want to continue? (y/n) [Y]" and the agent answers "y".
 
     Cisco's "300 Series Command Line Interface Guide" (release 1.3.5 and later, section "reload") documents
-    `reload [[in [hhh:mm|mmm] | at hh:mm [day month]] | cancel]`. On firmware 1.4.11.4 it is ASSUMED-SYNTAX:
-    see tests/fixtures/sg300/syntax.json and the help probes in tests/fixtures/sg300/help/.
+    `reload [[in [hhh:mm|mmm] | at hh:mm [day month]] | cancel]`. PROVEN-IN-LAB on firmware 1.4.11.4 (2026-12-30): the
+    help lists `at`, `cancel` and `in`, `in` takes `<1-999>` minutes, and the question is `Do you want to continue ?
+    (Y/N)[N]`: see docs/sg300.md, "The watchdog on the real switch", and tests/fixtures/sg300/help/.
     """
     return [f"reload in {int(minutes)}"]
 

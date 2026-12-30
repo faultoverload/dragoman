@@ -2,7 +2,7 @@
   "_comment": [
     "The proof status of every command the SG300 write path sends.",
     "",
-    "PROVEN-IN-LAB   the switch itself was asked and answered it. Nothing here is PROVEN-IN-LAB yet:",
+    "PROVEN-IN-LAB   the switch itself was asked and answered it. Only the reload and startup-config entries are PROVEN-IN-LAB so far (2026-12-30):",
     "                no switch has run the agent (docs/sg300.md).",
     "EMULATED        the command is answered by tests/emulator/sg300.py, which is built from the recorded",
     "                output of a real SG300-10PP on firmware 1.4.11.4 (tests/fixtures/sg300/).",
@@ -80,8 +80,9 @@
     "write memory": "ASSUMED-SYNTAX",
     "copy running-config startup-config": "EMULATED",
     "copy startup-config running-config": "EMULATED",
-    "reload in N": "ASSUMED-SYNTAX",
-    "reload cancel": "ASSUMED-SYNTAX",
-    "show reload": "ASSUMED-SYNTAX"
+    "reload in N": "PROVEN-IN-LAB",
+    "reload cancel": "PROVEN-IN-LAB",
+    "show reload": "PROVEN-IN-LAB",
+    "show startup-config": "PROVEN-IN-LAB"
   }
 }

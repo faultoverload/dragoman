@@ -94,9 +94,10 @@ ASKED = {
     "copy running-config startup-config": "Destination filename [startup-config]?",
 }
 
-# The question the switch asks about a reload, whatever the number of minutes is: the switch asks it
-# before it arms the watchdog, and the agent answers "y".
-RELOAD_ASKED = "Do you want to continue? (y/n) [Y]"
+# The question the switch asks about a reload: read off the real SG300-10PP (firmware 1.4.11.4, 2026-12-30). It asks
+# it before it arms the watchdog, the default is N, and the agent answers "Y".
+RELOAD_ASKED = ("This command will reset the whole system and disconnect your current session. Reload is scheduled "
+                "for 00:41:04 EST(UTC-5) Wed Dec 30 2026 (in {minutes} minutes). Do you want to continue ?  (Y/N)[N]")
 
 # The prompt of the switch: its host name and the sign of the level.
 PROMPT = "switcha005c0"
@@ -281,7 +282,7 @@ class Sg300:
                 # The switch asks a question and waits for the answer: the save, the copy, the reload.
                 if cmd in ASKED or cmd.startswith("reload in"):
                     self._question = cmd
-                    p.stdout.write((ASKED[cmd] if cmd in ASKED else RELOAD_ASKED) + "\r\n")
+                    p.stdout.write((ASKED[cmd] if cmd in ASKED else RELOAD_ASKED.format(minutes=cmd.split()[-1])) + "\r\n")
                     asking = "answer"
                     continue
                 if cmd == "login":
@@ -334,6 +335,8 @@ class Sg300:
                         p.stdout.write(f"{INVALID}\r\n{PROMPT}{sign}")
                         continue
                     self._reload(cmd)
+                    if "cancel" in cmd:
+                        p.stdout.write("Reload cancelled.\r\n")
                     p.stdout.write(f"{PROMPT}{sign}")
                     continue
                 if cmd.startswith("show "):
@@ -386,11 +389,11 @@ class Sg300:
         if cmd == "show startup-config":
             return self.startup.replace("\n", "\r\n")
         if cmd == "show reload":
-            # Read off the real SG300-10PP (firmware 1.4.11.4, 2026-12-30) when nothing is scheduled. The wording
-            # of a scheduled one is NOT captured yet: this is a stand-in, and the tool reads anything but
-            # "not configured" as scheduled.
+            # Read off the real SG300-10PP (firmware 1.4.11.4, 2026-12-30), both when nothing is scheduled and when
+            # a reload is.
             if self.reloads:
-                return f"Reload scheduled in {self.reloads[-1]} minutes\r\n"
+                return (f"Reload is scheduled for 00:41:04 EST(UTC-5) Wed Dec 30 2026 "
+                        f"(in {self.reloads[-1]} minutes).\r\n")
             return "Scheduled-reload is not configured.\r\n"
         name = ANSWERS.get(cmd)
         if name is None:

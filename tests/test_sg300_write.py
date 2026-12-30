@@ -203,8 +203,12 @@ class Proof(unittest.TestCase):
     def test_the_commands_that_are_assumed(self):
         self.assertEqual(sg300_write.status("switchport protected-port"), sg300_write.ASSUMED)
         self.assertEqual(sg300_write.status("speed 100"), sg300_write.ASSUMED)
-        self.assertEqual(sg300_write.status("reload in 5"), sg300_write.ASSUMED)
         self.assertEqual(sg300_write.status("write memory"), sg300_write.ASSUMED)
+
+    def test_the_watchdog_commands_are_proven_on_the_real_switch(self):
+        # tools/sg300-reload-test.py, 2026-12-30: armed, seen in `show reload`, cancelled. The reload itself was not run.
+        for command in ("reload in 5", "reload cancel", "show reload", "show startup-config"):
+            self.assertEqual(sg300_write.status(command), sg300_write.PROVEN, command)
 
     def test_a_command_that_is_not_named_is_assumed(self):
         # The agent does not send a command it cannot name, so an unknown one is unproven.
