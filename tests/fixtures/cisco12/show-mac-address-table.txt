@@ -1,0 +1,64 @@
+$ show mac address-table
+          Mac Address Table
+-------------------------------------------
+
+Vlan    Mac Address       Type        Ports
+----    -----------       --------    -----
+ All    0100.0c.8c0e24    STATIC      CPU
+ All    0100.0c.3c0c8a    STATIC      CPU
+ All    0180.c2.91b4d1    STATIC      CPU
+ All    0180.c2.a7fda0    STATIC      CPU
+ All    0180.c2.f9200e    STATIC      CPU
+ All    0180.c2.86e0fa    STATIC      CPU
+ All    0180.c2.77c588    STATIC      CPU
+ All    0180.c2.da5fd7    STATIC      CPU
+ All    0180.c2.7c5d02    STATIC      CPU
+ All    0180.c2.ad621a    STATIC      CPU
+ All    0180.c2.db8f54    STATIC      CPU
+ All    0180.c2.5c9553    STATIC      CPU
+ All    0180.c2.7e7bc8    STATIC      CPU
+ All    0180.c2.1d3ce5    STATIC      CPU
+ All    0180.c2.7d9842    STATIC      CPU
+ All    0180.c2.5eff45    STATIC      CPU
+ All    0180.c2.641388    STATIC      CPU
+ All    0180.c2.d8a639    STATIC      CPU
+ All    0180.c2.f836f4    STATIC      CPU
+ All    ffff.ff.e2dbf8    STATIC      CPU
+  20    0200.00.000006    DYNAMIC     Gi1/0/23
+  20    0200.00.000004    DYNAMIC     Gi1/0/23
+  20    0200.00.000008    DYNAMIC     Gi1/0/15
+  20    0200.00.00000d    DYNAMIC     Gi1/0/23
+  20    0200.00.00000e    DYNAMIC     Gi1/0/7
+  20    0200.00.00000f    DYNAMIC     Gi1/0/9
+  20    0200.00.000011    DYNAMIC     Gi1/0/23
+  20    0200.00.000012    DYNAMIC     Gi1/0/23
+  20    0200.00.000013    DYNAMIC     Gi1/0/23
+  20    0200.00.000014    DYNAMIC     Gi1/0/15
+  20    0200.00.000016    DYNAMIC     Gi1/0/23
+  20    0200.00.000017    DYNAMIC     Gi1/0/23
+  20    0200.00.000018    DYNAMIC     Gi1/0/24
+  20    0200.00.00001a    DYNAMIC     Gi1/0/23
+  20    0200.00.000019    DYNAMIC     Gi1/0/23
+  20    0200.00.00001d    DYNAMIC     Gi1/0/15
+  20    0200.00.00001e    DYNAMIC     Gi1/0/23
+  20    0200.00.00001f    DYNAMIC     Gi1/0/23
+  20    0200.00.000023    DYNAMIC     Gi1/0/23
+  20    0200.00.000024    DYNAMIC     Gi1/0/23
+  20    0200.00.000021    DYNAMIC     Gi1/0/23
+  20    0200.00.000025    DYNAMIC     Gi1/0/23
+  20    0200.00.000022    DYNAMIC     Gi1/0/23
+  20    0200.00.000026    DYNAMIC     Gi1/0/23
+  20    0200.00.000027    DYNAMIC     Gi1/0/23
+  20    0200.00.000028    DYNAMIC     Gi1/0/23
+  20    0200.00.00002b    DYNAMIC     Gi1/0/23
+  20    0200.00.00002a    DYNAMIC     Gi1/0/23
+  20    0200.00.000029    DYNAMIC     Gi1/0/23
+  20    0200.00.00002c    DYNAMIC     Gi1/0/23
+  20    0200.00.00002d    DYNAMIC     Gi1/0/23
+  10    0200.00.00000a    DYNAMIC     Gi1/0/23
+  10    0200.00.000009    DYNAMIC     Gi1/0/23
+  10    0200.00.000010    DYNAMIC     Gi1/0/14
+  10    0200.00.000015    DYNAMIC     Gi1/0/23
+  10    0200.00.000018    DYNAMIC     Gi1/0/24
+  10    0200.00.00001c    DYNAMIC     Gi1/0/1
+Total Mac Addresses for this criterion: 57

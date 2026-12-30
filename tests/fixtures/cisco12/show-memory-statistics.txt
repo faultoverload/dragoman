@@ -1,0 +1,5 @@
+$ show memory statistics
+                Head    Total(b)     Used(b)     Free(b)   Lowest(b)  Largest(b)
+Processor    406A260    71109792    32002164    39107628    37354216    16768896
+      I/O    6400000    12582912     8687076     3895836     3859508     3893808
+Driver te    2C00000     1048576          44     1048532     1048532     1048532

@@ -1,0 +1,27 @@
+$ show errdisable detect
+ErrDisable Reason            Detection    Mode
+-----------------            ---------    ----
+arp-inspection               Enabled      port
+bpduguard                    Enabled      port
+channel-misconfig (STP)      Enabled      port
+community-limit              Enabled      port
+dhcp-rate-limit              Enabled      port
+dtp-flap                     Enabled      port
+gbic-invalid                 Enabled      port
+inline-power                 Enabled      port
+invalid-policy               Enabled      port
+l2ptguard                    Enabled      port
+link-flap                    Enabled      port
+loopback                     Enabled      port
+lsgroup                      Enabled      port
+mac-limit                    Enabled      port
+pagp-flap                    Enabled      port
+port-mode-failure            Enabled      port
+pppoe-ia-rate-limit          Enabled      port
+psecure-violation            Enabled      port/vlan
+security-violation           Enabled      port
+sfp-config-mismatch          Enabled      port
+small-frame                  Enabled      port
+storm-control                Enabled      port
+udld                         Enabled      port
+vmps                         Enabled      port

@@ -10,7 +10,8 @@ CLASSES = {"cisco": ("cisco", "CiscoBackend"), "routeros": ("routeros", "RouterO
            "sg350": ("sg350", "SG350Backend"), "edgeswitch": ("edgeswitch", "EdgeSwitchBackend"), "engenius": ("engenius", "EnGeniusBackend"),
            "mobilityexpress": ("mobilityexpress", "MobilityExpressBackend"),
            "sg300": ("sg300", "Sg300Backend"),
-           "edgeos": ("edgeos", "EdgeOSBackend")}
+           "edgeos": ("edgeos", "EdgeOSBackend"),
+           "cisco12": ("cisco12", "Cisco12Backend")}
 
 
 def make(kind, state_dir, mac=None):

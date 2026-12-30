@@ -1,0 +1,11 @@
+$ show ip dhcp binding
+Bindings from all pools not associated with VRF:
+IP address          Client-ID/	 	    Lease expiration        Type
+		    Hardware address/
+		    User name
+192.0.2.6            0102.00.000000.0b       Infinite                Manual
+192.0.2.25           0102.00.000000.0c       Infinite                Manual
+198.51.100.10           0102.00.000000.20       Infinite                Manual
+198.51.100.30           0102.00.000000.01       Infinite                Manual
+198.51.100.40           0200.00.00002c          Infinite                Manual
+203.0.113.5            0102.00.000000.1b       Infinite                Manual
