@@ -383,6 +383,15 @@ class Sg300:
         # push has to see them, or the agent thinks the switch took nothing and undoes the change.
         if cmd == "show running-config":
             return self.running.replace("\n", "\r\n")
+        if cmd == "show startup-config":
+            return self.startup.replace("\n", "\r\n")
+        if cmd == "show reload":
+            # Read off the real SG300-10PP (firmware 1.4.11.4, 2026-12-30) when nothing is scheduled. The wording
+            # of a scheduled one is NOT captured yet: this is a stand-in, and the tool reads anything but
+            # "not configured" as scheduled.
+            if self.reloads:
+                return f"Reload scheduled in {self.reloads[-1]} minutes\r\n"
+            return "Scheduled-reload is not configured.\r\n"
         name = ANSWERS.get(cmd)
         if name is None:
             for key, value in ANSWERS.items():
