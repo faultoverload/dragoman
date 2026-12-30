@@ -812,12 +812,18 @@ class ScriptRunTest(unittest.TestCase):
                      f'  confirm) rm -f {self.job};;\n'
                      f'esac\nexit 0\n')
         with open(f"{d}/opwrap", "w") as fh:
-            fh.write(f'#!/bin/bash\ncat {d}/running\n')
-        for name in ("cfgwrap", "mgmt", "opwrap"):
+            # `show configuration` as the router prints it: the secrets are asterisks, so it never equals the saved file
+            fh.write(f'#!/bin/bash\necho "masked: $@"\n')
+        with open(f"{d}/cliapi", "w") as fh:
+            # cli-shell-api: only `showConfig --show-active-only --show-show-defaults` prints the running configuration
+            fh.write(f'#!/bin/bash\n[ "$*" = "showConfig --show-active-only --show-show-defaults" ] || exit 3\n'
+                     f'cat {d}/running\n')
+        for name in ("cfgwrap", "mgmt", "opwrap", "cliapi"):
             os.chmod(f"{d}/{name}", 0o755)
         self.patches = [mock.patch.object(apply_, "WRAPPER", f"{d}/cfgwrap"),
                         mock.patch.object(apply_, "CONFIG_MGMT", f"{d}/mgmt"),
                         mock.patch.object(apply_, "OP_WRAPPER", f"{d}/opwrap"),
+                        mock.patch.object(apply_, "CLI_API", f"{d}/cliapi"),
                         mock.patch.object(apply_, "CONFIRM_JOB", self.job),
                         mock.patch.object(apply_, "BOOT_CONFIG", self.boot)]
         for p in self.patches:
@@ -895,6 +901,15 @@ class ScriptRunTest(unittest.TestCase):
         saved = "/* header */\nfirewall {\n    name X {\n    }\n}  \n\n/* Warning: footer */\n"
         running = "firewall {\n    name X {\n    }\n}\n"
         self.assertEqual(self._precheck(saved, running), 0)
+
+    def test_the_running_configuration_is_read_unmasked_with_its_defaults(self):
+        # Found on the real router: `show configuration` prints the keys and password hashes as asterisks and leaves
+        # out `protocol-version v2`, so a saved file could never equal it and every push was refused. The fake
+        # cli-shell-api answers only to the one command line that reads the configuration whole.
+        saved = "ssh {\n    protocol-version v2\n}\nuser x {\n    encrypted-password $6$abc$def\n}\n"
+        self.assertEqual(self._precheck(saved, saved), 0)
+        self.assertEqual(self._precheck(saved, saved.replace("$6$abc$def", "****************")),
+                         apply_.EXIT_NOT_SAVED)
 
     def test_a_push_does_not_start_over_an_unsaved_difference(self):
         # The router's revert is a reboot into the SAVED configuration: it would throw the difference away.

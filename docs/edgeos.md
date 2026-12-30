@@ -327,9 +327,13 @@ So the revert is **a reboot into the saved configuration**, not an in-place undo
 a boot, and anything that was changed and not saved before the push is lost with the pushed change. The agent is built
 around that:
 
-- **It does not start over an unsaved difference.** A precheck (read-only) compares `/config/config.boot` with
-  `show configuration`, comment lines and blank lines left out, and refuses the push when they differ: save the running
-  configuration first (`save`, in configure mode, on the console). It also refuses while `/var/run/confirm.job` exists.
+- **It does not start over an unsaved difference.** A precheck (read-only) compares `/config/config.boot` with the
+  running configuration, comment lines and blank lines left out, and refuses the push when they differ: save the
+  running configuration first (`save`, in configure mode, on the console). It also refuses while
+  `/var/run/confirm.job` exists. The running side is read with `cli-shell-api showConfig --show-active-only
+  --show-show-defaults`, not `show configuration`: that prints the SSH keys and the password hashes as asterisks
+  and leaves out `protocol-version v2`, so it can never equal the file (found 2026-12-30: the first precheck
+  refused a router that had just been saved). With the `cli-shell-api` form the two are identical line for line.
   On the real router the two differed at the time of writing, so **the first push needs one manual `save`**.
 - **It arms before it commits**, so there is no moment in which the change is live and nothing would undo it, and it
   checks that the job file exists afterwards (the script answers "Another confirm is pending" with a status of 0 when it

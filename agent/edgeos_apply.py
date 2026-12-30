@@ -158,13 +158,14 @@ def precheck_script():
     arm when the saved configuration IS the running one: otherwise the revert would also throw away whatever
     was changed and not saved before. It also refuses while another revert is scheduled.
 
-    The two are compared as the router prints them, without the comments and the blank lines.
+    The two are compared as the router prints them, without the comments and the blank lines. The running side is
+    read with `cli-shell-api showConfig` (see CLI_API): `show configuration` masks the secrets the file holds.
     """
     return _script([
         f"[ ! -e {CONFIRM_JOB} ] || {{ echo 'a revert is already scheduled on the router'; exit {EXIT_PENDING}; }}",
         "norm() { grep -v '^/\\*' | sed 's/[[:space:]]*$//' | grep -v '^$'; }",
         f"saved=$(norm < {BOOT_CONFIG}) || exit {EXIT_NOT_SAVED}",
-        f"running=$({OP_WRAPPER} show configuration | norm) || exit {EXIT_NOT_SAVED}",
+        f"running=$({CLI_API} showConfig --show-active-only --show-show-defaults | norm) || exit {EXIT_NOT_SAVED}",
         '[ -n "$running" ] || { echo "the running configuration could not be read"; exit %d; }' % EXIT_NOT_SAVED,
         '[ "$saved" = "$running" ] || { echo "the saved configuration differs from the running one"; '
         f"exit {EXIT_NOT_SAVED}; }}",
@@ -246,6 +247,12 @@ def delete_command(path):
 
 # The operational-mode wrapper: `show` and `ping` are its commands, not the shell's.
 OP_WRAPPER = "/opt/vyatta/bin/vyatta-op-cmd-wrapper"
+# The router's own configuration reader. `show configuration` hides the SSH keys and the password hashes behind
+# asterisks (even for an admin), so it can never equal the saved file; `showConfig --show-active-only` prints the
+# running configuration as it is, and `--show-show-defaults` adds the nodes the file holds and `show` leaves out
+# (`protocol-version v2`). Read on the real router (2026-12-30): with both, the saved file and the running
+# configuration are identical, line for line.
+CLI_API = "/bin/cli-shell-api"
 # The shell the transaction script is fed to, as the group the configuration files must belong to.
 SCRIPT_SHELL = f'sg {CONFIG_GROUP} -c "bash -s"'
 
