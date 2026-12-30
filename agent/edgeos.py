@@ -418,6 +418,11 @@ def if_table(reading, rates=None):
     traffic": the rate is only known from the second reading on.
     """
     rates = rates or {}
+    # The UXG's names for the physical ports. The port table already uses them; the controller reads the WAN's
+    # address from the entry named by the inform's `uplink` (the UXG's eth1), so that entry has to be the
+    # EdgeRouter's WAN (its eth0) and not its LAN. A VLAN interface (eth1.20) keeps the router's own name, as it
+    # does in the network_table.
+    uxg_name = {edgeos_name: uxg for edgeos_name, uxg, _role, _idx in PORTS}
     out = []
     for name, info in sorted(reading["detail"].items()):
         addresses = [a for a in info["addresses"] if "/" in a]
@@ -425,7 +430,8 @@ def if_table(reading, rates=None):
         ipv6 = [a for a in addresses if ":" in a]
         speed = reading["physical"].get(name, {}).get("speed", 0)
         entry = {
-            "name": name,
+            "name": uxg_name.get(name, name),
+            "ifname": name,
             "mac": info.get("mac") or "00:00:00:00:00:00",
             "up": bool(info.get("state") == "up" and info.get("link")),
             "full_duplex": reading["physical"].get(name, {}).get("full", True),

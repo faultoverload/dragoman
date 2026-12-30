@@ -254,6 +254,30 @@ class Payload(unittest.TestCase):
         self.assertFalse(table[2]["up"])       # eth2 is admin down
         self.assertEqual(table[2]["speed"], 10)
 
+    def test_the_if_table_uses_the_uxg_names_like_the_port_table(self):
+        # The controller takes the gateway's WAN address from the if_table entry that the inform's `uplink` names.
+        # The port table numbers the ports the UXG's way (the EdgeRouter's eth0 is the UXG's eth1); the if_table has
+        # to as well. Before, the entry called eth1 was the EdgeRouter's LAN, so the controller believed the WAN was
+        # 10.0.1.1 and refused a LAN network that contains it (api.err.WanIpOverlapped, production controller,
+        # 2026-12-30).
+        table = {e["name"]: e for e in self.payload["if_table"]}
+        wan = table[self.payload["uplink"]]
+        self.assertEqual(wan["ifname"], "eth0")                       # the EdgeRouter's own WAN interface
+        self.assertNotEqual(wan.get("ip"), "10.0.1.1")                # not the LAN address
+        lan = table["eth0"]
+        self.assertEqual((lan["ifname"], lan["ip"], lan["netmask"]), ("eth1", "10.0.1.1", "255.255.255.224"))
+        self.assertEqual(table["eth2"]["ifname"], "eth2")             # the third port is the same on both
+        # Every entry says which EdgeRouter interface it is, and the two names agree with the port table's.
+        ports = {p["name"]: p["ifname"] for p in self.payload["port_table"]}
+        for name, entry in table.items():
+            self.assertIn("ifname", entry)
+            if name in ports:
+                self.assertEqual(entry["ifname"], ports[name], name)
+        # The VLAN interfaces keep the router's own names, as the network_table does (they are not ports).
+        self.assertTrue({"eth1.20", "eth1.30", "eth1.40"} <= set(table))
+        # No two entries share a name: the controller keys on it.
+        self.assertEqual(len(table), len(self.payload["if_table"]))
+
     def test_the_lan_port_carries_the_clients(self):
         # The LAN is the UXG's port 1 (its eth0), which is the EdgeRouter's eth1.
         lan = self.payload["port_table"][0]

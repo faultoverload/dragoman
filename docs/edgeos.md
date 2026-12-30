@@ -85,6 +85,14 @@ the WAN, where a USG has `eth0` as the WAN. The EdgeRouter's own `eth0` is its W
 agent must present the EdgeRouter's `eth0` as the UXG's `eth1` and the EdgeRouter's `eth1` as the UXG's `eth0`.
 This is a mapping the agent makes; the numbers are the UXG's, not the EdgeRouter's.
 
+**PROVEN-IN-LAB (production controller, Network 10.6.111, 2026-12-30):** the mapping has to hold in the `if_table` too,
+not only in the `port_table`. The controller fills the gateway's `uplink` object and `last_wan_ip` from the `if_table`
+entry that the inform's `uplink` (`eth1`) names. With the `if_table` in the router's own names that entry was the
+EdgeRouter's LAN, so the controller took `10.0.1.1` for the WAN address and refused a LAN network that contains it
+(`api.err.WanIpOverlapped` on `PUT rest/networkconf`, which blocked setting the site's Default network to the real LAN,
+`10.0.1.1/27`). With the two ports named the UXG's way, `uplink`, `wan1` and `last_wan_ip` are the router's real WAN,
+and the same `PUT` is accepted.
+
 ### What the controller expects in the inform
 
 The inform is the same TNBU packet every UniFi device sends (`agent/inform.py`; the packet layout is in
@@ -149,7 +157,7 @@ meaning comes from the prior art or the protocol notes and this device has not b
 | `port_table[].rx_multicast` | `show interfaces detail` -> the `mcast` column | measured |
 | `port_table[].rx_bytes-r`, `tx_bytes-r` | worked out from the counters between two informs | measured (the agent's own arithmetic) |
 | `port_table[].mac_table` | `show arp` (the complete entries) and `show dhcp leases` | measured |
-| `if_table[]` | the same counters and addresses as the port table, per interface | measured |
+| `if_table[]` | the same counters and addresses as the port table, per interface. The two ports are named the UXG's way (`name` `eth1` is the EdgeRouter's `eth0`, the WAN; `eth0` is its `eth1`, the LAN) and `ifname` is the router's own name; a VLAN interface keeps the router's name. The controller reads the gateway's WAN address from the entry that the inform's `uplink` (`eth1`) names | measured |
 | `network_table[]` | `show interfaces detail` + the VLAN id from `/proc/net/dev` (the interface's own name); the capture's `ip -d link` confirms the ids | measured |
 
 ### VLANs and networks

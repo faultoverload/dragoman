@@ -266,8 +266,12 @@ class Payload(unittest.TestCase):
         payload = edgeos.gateway_payload(other, {"adopted": True, "now": 1798128000},
                                          "10.0.1.6", "http://10.0.1.6:8080/inform",
                                          rates={"eth0": {"rx_bps": 500.0, "tx_bps": 0.0}})
-        interfaces = {i["name"]: i for i in payload["if_table"]}
+        # The rate was measured on the EdgeRouter's eth0 (its WAN), which the if_table calls the UXG's eth1: look the
+        # entry up by the router's own name, which is what `ifname` carries.
+        interfaces = {i["ifname"]: i for i in payload["if_table"]}
         self.assertEqual(interfaces["eth0"]["rx_bps"], 500.0)
+        self.assertEqual(interfaces["eth0"]["name"], "eth1")
+        self.assertEqual(interfaces["eth1"]["rx_bps"], 0)           # the LAN had none
         networks = {n["name"]: n for n in payload["network_table"]}
         self.assertEqual(networks["eth0"]["stats"]["rx_bps"], 500.0)
 
