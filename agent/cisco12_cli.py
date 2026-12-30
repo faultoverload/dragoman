@@ -219,9 +219,10 @@ async def schedule_reload(sess, minutes, timeout=None):
     IOS asks, in this order: "System configuration has been modified. Save? [yes/no]:" (when the running
     config differs from the startup config) and then "Proceed with reload? [confirm]". The first is answered
     **no**: a "yes" would write the running config to the startup config, and the startup config is the
-    revert point. The second is answered with Enter, which is how IOS is told to go on. The prompts are
-    ASSUMED-FROM-DOCUMENTATION: they were not captured on this switch, so a switch that asks something else
-    makes this raise and the push is not sent.
+    revert point. The second is answered with Enter, which is how IOS is told to go on. The second question and the
+    "Reload scheduled for ... (in N minutes)" line were CAPTURED on the real switch (2026-12-30); the first did not
+    appear on that run (the config was unchanged but for the switch's own certificate) and stays
+    ASSUMED-FROM-DOCUMENTATION. A switch that asks something else makes this raise and the push is not sent.
     """
     sess.proc.stdin.write(f"reload in {minutes}\n")
     seen = ""

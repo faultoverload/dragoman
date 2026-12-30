@@ -105,3 +105,12 @@ class ReloadToolTest(unittest.TestCase):
         startup = "Using 5821 out of 524288 bytes\n!\n! Last configuration change at 10:00:00 UTC Mon Jan 1 2026\nhostname a\n"
         self.assertEqual(tool.difference(running, startup), [])
         self.assertEqual(tool.difference(running + "vtp mode off\n", startup), [("+", "vtp mode off")])
+
+    def test_the_switchs_own_self_signed_certificate_is_not_a_difference_and_a_real_change_still_is(self):
+        # Found on the real 3750G: running holds the generated certificate (21 lines), startup its first line.
+        running = ("hostname a\n!\ncrypto pki certificate chain TP-self-signed-1\n certificate self-signed 01\n"
+                   "  30820248 308201B1\n  quit\n!\nvtp mode off\n")
+        startup = "hostname a\n!\ncrypto pki certificate chain TP-self-signed-1\n certificate self-signed 01\n!\nvtp mode off\n"
+        self.assertEqual(tool.difference(running, startup), [])
+        self.assertEqual(tool.difference(running.replace("vtp mode off", "vtp mode server"), startup),
+                         [("-", "vtp mode off"), ("+", "vtp mode server")])

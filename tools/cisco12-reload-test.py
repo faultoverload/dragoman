@@ -6,7 +6,8 @@ Run it from the checkout, with the serial console attached. It uses the agent's 
 `reload in` were taken from Cisco's documentation and were never captured on this switch: this prints them.
 
   arm    1. refuses if a reload is already scheduled (`show reload`);
-         2. refuses if the running config differs from the startup config: the revert of a push is a reload into
+         2. refuses if the running config differs from the startup config (the switch's own self-signed certificate
+            block is left out of the comparison): the revert of a push is a reload into
             the STARTUP config, which would throw the difference away. Save it on the console first (`write memory`;
             the agent never saves). Only the number of differing lines and their first words are printed: the
             configs hold password hashes;
@@ -44,9 +45,24 @@ HEADER = re.compile(r"^(Building configuration|Current configuration|Using \d+ o
                     r"! NVRAM config last updated|! No configuration change since|ntp clock-period)", re.I)
 
 
+# The switch makes its own HTTPS certificate on first use and shows it in the running config (21 lines) while the
+# startup config holds only its first line (found on the real 3750G, 2026-12-30). A reload makes it again: it is not
+# configuration a revert would lose, so it is left out of the comparison. Everything else still counts.
+SELF_SIGNED = re.compile(r"^crypto pki certificate chain TP-self-signed-", re.I)
+
+
 def normalise(text):
-    lines = (line.rstrip() for line in cli.clean(text).splitlines())
-    return [line for line in lines if line and not HEADER.match(line)]
+    out, skipping = [], False
+    for line in (line.rstrip() for line in cli.clean(text).splitlines()):
+        if SELF_SIGNED.match(line):
+            skipping = True
+            continue
+        if skipping and line.startswith(" "):
+            continue
+        skipping = False
+        if line and not HEADER.match(line):
+            out.append(line)
+    return out
 
 
 def difference(running, startup):

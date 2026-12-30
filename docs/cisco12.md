@@ -168,9 +168,17 @@ The order of a push is fixed (`agent/cisco12.py`, `push()`):
    runs the new config. **On by default** (`CISCO12_RELOAD_IN=10`; `0` turns it off on purpose). IOS 12.2 asks two
    questions after `reload in`: "System configuration has been modified. Save? [yes/no]" (answered **no**: a yes
    writes the running config over the startup config, which is the revert point) and "Proceed with reload?
-   [confirm]" (answered with Enter). Those prompts are **ASSUMED from Cisco's documentation, not captured on this
-   switch**. A switch that does not say "Reload scheduled" makes the push **not sent at all**; the agent never
-   pushes without the timer it was told to arm. The timer is also taken off after a rollback **only when** the
+   [confirm]" (answered with Enter). **Captured on the real switch, 2026-12-30** (`tools/cisco12-reload-test.py arm`):
+   `reload in 5` printed `Reload scheduled for 00:35:15 EST Wed Dec 30 2026 (in 5 minutes) by hermes on vty0
+   (10.0.1.6)` and `Proceed with reload? [confirm]`; Enter scheduled it, `show reload` showed the countdown, and
+   `reload cancel` (which prints nothing the session reads: the "SHUTDOWN ABORTED" banner is asynchronous) left
+   `show reload` at "No reload is scheduled." The save question did **not** appear on that run, because the only
+   difference between the running and the startup config was the switch's own self-signed certificate: **still
+   unproven: that the question appears when the config really was changed, and that the "no" answer keeps the
+   startup config.** The reload itself (the switch really reloading into its startup config, and how long that
+   takes) has not been run. A switch that does not say "Reload scheduled" makes the push **not sent at all**; the
+   agent never pushes without the timer it was told to arm. The timer is also taken off after a rollback **only
+   when** the
    switch was read back and runs what it ran before the push; otherwise it stays armed and the switch reloads
    itself (a few minutes of outage, in place of a half-pushed config).
 5. **The config**, in one `configure terminal` session.
