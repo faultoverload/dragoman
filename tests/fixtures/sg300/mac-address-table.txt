@@ -1,0 +1,47 @@
+$ show mac address-table
+Flags: I - Internal usage VLAN
+Aging time is 300 sec
+
+    Vlan          Mac Address         Port       Type    
+------------ --------------------- ---------- ---------- 
+     1         02:00:00:00:00:02      gi7      dynamic   
+     1         02:00:00:00:00:07       0         self    
+     1         02:00:00:00:00:0b      gi7      dynamic   
+     1         02:00:00:00:00:10      gi2      dynamic   
+     1         02:00:00:00:00:13      gi7      dynamic   
+     1         02:00:00:00:00:16      gi7      dynamic   
+     20        02:00:00:00:00:02      gi7      dynamic   
+     20        02:00:00:00:00:03      gi7      dynamic   
+     20        02:00:00:00:00:04      gi2      dynamic   
+     20        02:00:00:00:00:05      gi2      dynamic   
+     20        02:00:00:00:00:06      gi7      dynamic   
+     20        02:00:00:00:00:09      gi2      dynamic   
+     20        02:00:00:00:00:0a      gi7      dynamic   
+     20        02:00:00:00:00:0c      gi2      dynamic   
+     20        02:00:00:00:00:0d      gi2      dynamic   
+     20        02:00:00:00:00:0e      gi2      dynamic   
+     20        02:00:00:00:00:0f      gi7      dynamic   
+     20        02:00:00:00:00:11      gi2      dynamic   
+     20        02:00:00:00:00:12      gi2      dynamic   
+     20        02:00:00:00:00:13      gi7      dynamic   
+     20        02:00:00:00:00:15      gi2      dynamic   
+     20        02:00:00:00:00:14      gi2      dynamic   
+     20        02:00:00:00:00:17      gi7      dynamic   
+     20        02:00:00:00:00:18      gi2      dynamic   
+     20        02:00:00:00:00:19      gi2      dynamic   
+     20        02:00:00:00:00:1c      gi2      dynamic   
+     20        02:00:00:00:00:1e      gi2      dynamic   
+     20        02:00:00:00:00:1d      gi2      dynamic   
+     20        02:00:00:00:00:1b      gi2      dynamic   
+     20        02:00:00:00:00:1a      gi2      dynamic   
+     20        02:00:00:00:00:1f      gi2      dynamic   
+     20        02:00:00:00:00:20      gi2      dynamic   
+     20        02:00:00:00:00:21      gi2      dynamic   
+     20        02:00:00:00:00:22      gi2      dynamic   
+     20        02:00:00:00:00:23      gi2      dynamic   
+     20        02:00:00:00:00:24      gi2      dynamic   
+     20        02:00:00:00:00:25      gi2      dynamic   
+     20        02:00:00:00:00:26      gi2      dynamic   
+     30        02:00:00:00:00:02      gi7      dynamic   
+     30        02:00:00:00:00:01      gi7      dynamic   
+     40        02:00:00:00:00:02      gi7      dynamic   

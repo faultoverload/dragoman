@@ -1,0 +1,31 @@
+$ show snmp
+SNMP is disabled.
+
+
+SNMP traps Source IPv4 interface: 
+SNMP informs Source IPv4 interface: 
+SNMP traps Source IPv6 interface: 
+SNMP informs Source IPv6 interface: 
+
+  Community-String    Community-Access    View name     IP address      Mask     
+-------------------- ------------------ -------------- ------------ ------------ 
+ 
+ Community-String   Group name     IP address          Mask       Version  Type  
+------------------ ------------ ---------------- ---------------- ------- ------ 
+ 
+Traps are enabled.
+Authentication-failure trap is enabled.
+
+Version 1,2 notifications
+ Target Address    Type    Community   Version   Udp   Filter   To    Retries  
+                                                 Port  name     Sec            
+---------------- -------- ----------- ---------- ----- ------- ----- --------- 
+
+
+Version 3 notifications
+ Target Address    Type    Username   Security Udp   Filter   To    Retries  
+                                      Level    Port  name     Sec            
+---------------- -------- ----------- -------- ----- ------- ----- --------- 
+ 
+System Contact: 
+System Location: 
