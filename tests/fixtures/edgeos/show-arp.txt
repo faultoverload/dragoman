@@ -213,7 +213,7 @@ Address                  HWtype  HWaddress           Flags Mask            Iface
 198.18.3.126                       (incomplete)                              eth1.30
 198.18.2.52                        (incomplete)                              eth1.20
 198.18.3.21                        (incomplete)                              eth1.30
-<PUBLIC-IP>             ether   02:00:00:00:00:37   C                     eth0
+203.0.113.1              ether   02:00:00:00:00:37   C                     eth0
 198.18.3.94                        (incomplete)                              eth1.30
 198.18.2.125                       (incomplete)                              eth1.20
 198.18.2.20                ether   02:00:00:00:00:33   C                     eth1.20

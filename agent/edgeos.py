@@ -26,10 +26,13 @@ import edgeos_live as live
 import edgeos_parse as parse
 import pin
 from backend import Backend
+from polled import STALE_MAX
 
 log = logging.getLogger("dragoman.edgeos")
 
 SSH_TIMEOUT = 30          # seconds for the connection and the login
+COMMAND_TIMEOUT = 30      # seconds one command, or one file, may take before the read is given up
+READ_TIMEOUT = 120        # seconds a whole reading may take: the connection, every command, every file
 READ_EVERY = 30           # seconds between readings
 MAX_OUTPUT = 4 * 1024 * 1024    # characters of one command
 
@@ -158,18 +161,24 @@ class Cli:
         return None
 
     async def run(self, command):
-        """The output of one read-only command. Raises CommandRefused for anything not on the allow-list."""
+        """The output of one read-only command. Raises CommandRefused for anything not on the allow-list, and
+        TimeoutError when the router does not answer within COMMAND_TIMEOUT: a command that hangs must not stop
+        the informs."""
         check_command(command)
-        out = await self.conn.run(f"{OP_WRAPPER} {command}", check=False, encoding="utf-8", errors="replace")
+        out = await asyncio.wait_for(
+            self.conn.run(f"{OP_WRAPPER} {command}", check=False, encoding="utf-8", errors="replace"),
+            COMMAND_TIMEOUT)
         text = out.stdout or ""
         if len(text) > MAX_OUTPUT:
             raise EdgeError(f"{command}: endless output")
         return text
 
     async def read_file(self, path):
-        """The content of one file in /proc or /sys."""
+        """The content of one file in /proc or /sys. TimeoutError when the router does not answer within
+        COMMAND_TIMEOUT."""
         check_file(path)
-        out = await self.conn.run(f"cat {path}", check=False, encoding="utf-8", errors="replace")
+        out = await asyncio.wait_for(self.conn.run(f"cat {path}", check=False, encoding="utf-8", errors="replace"),
+                                     COMMAND_TIMEOUT)
         return out.stdout or ""
 
 
@@ -197,6 +206,8 @@ class EdgeOS:
         for path in ALLOWED_FILES:
             try:
                 files[path] = await self.session.read_file(path)
+            except TimeoutError:           # a router that stops answering is a failed read, not an empty file
+                raise
             except Exception as exc:       # a file that is not there (no thermal zone) is not a failure
                 log.debug("edgeos: %s not read (%s)", path, exc)
                 files[path] = ""
@@ -262,16 +273,28 @@ def build(answers, files):
     }
 
 
+WAN_PORTS = tuple(name for name, _uxg, role, _idx in PORTS if role == "wan")
+
+
+def on_wan(iface):
+    """Whether `iface` is the WAN port, or a VLAN interface of it (eth0, eth0.100). What the router's ARP table
+    holds there is the provider's equipment, not a client of the router."""
+    return iface.split(".")[0] in WAN_PORTS
+
+
 def _clients(reading):
     """The clients the router knows about: {mac: {ip, vlan, name, source}}.
 
     Two sources, merged: the DHCP leases (which say who asked for an address, and until when) and the ARP
-    table (which says who is on which interface right now). A MAC in both takes the lease's address.
+    table (which says who is on which interface right now). A MAC in both takes the lease's address. The ARP
+    entries of the WAN port are left out: the provider's gateway is not a client on the LAN.
     """
     clients = {}
     for lease in reading["leases"]:
         clients[lease["mac"]] = {"ip": lease["ip"], "vlan": None, "name": lease["name"], "source": "dhcp"}
     for iface, entries in reading["arp"].items():
+        if on_wan(iface):
+            continue
         vlan = reading["vlans"].get(iface)
         for entry in entries:
             mac = entry["mac"]
@@ -672,6 +695,8 @@ class EdgeOSBackend(Backend):
     # own console. No switch feature is claimed: this backend changes nothing the controller's switch
     # features would act on, so the controller is offered nothing it could not act on.
     features = frozenset({"device-ssh"})
+    _failing_since = 0       # when the reads began to fail; 0 while they work
+    _warned = False          # whether the log has said that the agent stopped informing
 
     def __init__(self, state_dir, mac=None):
         self.host = os.environ["EDGEOS_HOST"]
@@ -714,7 +739,7 @@ class EdgeOSBackend(Backend):
     def read(self):
         """The reading, taken now. Raises OSError or EdgeError when the router does not answer."""
         try:
-            answers, files = asyncio.run(self._ask())
+            answers, files = asyncio.run(asyncio.wait_for(self._ask(), READ_TIMEOUT))
         except asyncssh.Error as exc:
             raise ConnectionError(str(exc) or type(exc).__name__) from None
         except (OSError, TimeoutError) as exc:
@@ -730,12 +755,21 @@ class EdgeOSBackend(Backend):
         try:
             self._reading = self.read()
             self._error = None
+            if self._failing_since:
+                log.info("edgeos: reads of %s work again after %d s", self.host, int(now - self._failing_since))
+            self._failing_since, self._warned = 0, False
             # The throughput, from this reading and the one before it.
             self._rates.apply(self._reading, now)
         except Exception as exc:
-            self._error = str(exc)
-            log.info("edgeos: reading of %s failed (%s); the last one is kept", self.host, exc)
-
+            self._error = str(exc) or type(exc).__name__
+            self._failing_since = self._failing_since or now
+            if now - self._failing_since < STALE_MAX:
+                log.info("edgeos: reading of %s failed (%s); the last one is kept", self.host, self._error)
+            elif not self._warned:
+                self._warned = True
+                log.info("WARNING: reads of %s have failed for %d s (%s): not informing until one works, so the "
+                         "controller shows the router disconnected", self.host, int(now - self._failing_since),
+                         self._error)
 
     def table(self):
         """The port table, in the shape the agent expects of a switch: one dict per UniFi port.
@@ -800,8 +834,17 @@ class EdgeOSBackend(Backend):
                 "has_temperature": temperature is not None,
                 "overheating": False}
 
+    def offline(self):
+        """True while the router has been unreachable for so long that its last reading would be a lie: the agent
+        then stops informing, and the controller shows the gateway disconnected, as it would a real one. The same
+        rule as polled.PolledBackend.offline(): the last reading is reported for STALE_MAX seconds, and never when
+        there was no good one."""
+        return bool(self._failing_since) and (not self._reading or time.time() - self._failing_since >= STALE_MAX)
+
     def problem(self):
         """Why the agent cannot do its job right now, or None."""
+        if self.offline():
+            return f"{self.host} unreachable for {int(time.time() - self._failing_since)} s: not informing"
         return self._error
 
     # --- the adoption flow ---------------------------------------------------------------------------------------

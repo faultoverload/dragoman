@@ -160,7 +160,10 @@ def arp_clients(reading):
     """
     out = {}
     vlans = reading.get("vlans") or {}
+    import edgeos
     for iface, entries in sorted((reading.get("arp") or {}).items()):
+        if edgeos.on_wan(iface):      # the provider's gateway is not a client
+            continue
         for entry in entries:
             network = iface
             out.setdefault(network, []).append({

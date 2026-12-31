@@ -10,7 +10,9 @@ the promise that this module cannot send a command that changes the router.
 
 import asyncio
 import os
+import time
 import unittest
+from unittest import mock
 
 import tests.util  # noqa: F401  (puts agent/ on the path)
 
@@ -19,6 +21,7 @@ import edgeos_live
 import edgeos_parse as parse
 from tests.emulator import edgeos as emulator
 from tests.emulator.edgeos import Recorded
+from tests.test_edgeos_adopt import backend
 
 HERE = os.path.join(os.path.dirname(__file__), "fixtures", "edgeos")
 
@@ -206,10 +209,9 @@ class Reading(unittest.TestCase):
     def test_the_clients_come_from_the_leases_and_the_arp_table(self):
         got, _ = reading()
         clients = edgeos._clients(got)
-        # Every lease is a client.
-        self.assertEqual(len(clients), len(got["leases"]) + len({e["mac"] for v in got["arp"].values()
-                                                                 for e in v}
-                                                               - {l["mac"] for l in got["leases"]}))
+        # Every lease is a client, and so is every ARP entry that is not on the WAN port.
+        lan_arp = {e["mac"] for iface, v in got["arp"].items() if not edgeos.on_wan(iface) for e in v}
+        self.assertEqual(len(clients), len(got["leases"]) + len(lan_arp - {l["mac"] for l in got["leases"]}))
         # A leased client knows its VLAN from the network its address is in.
         by_mac = {l["mac"]: l for l in got["leases"]}
         for mac, client in clients.items():
@@ -639,3 +641,154 @@ class Garbled(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WanNeighbours(unittest.TestCase):
+    """The provider's gateway answers ARP on the WAN port. It is not a client of the router."""
+
+    GATEWAY = "02:00:00:00:00:37"      # the fixture's `203.0.113.1` on eth0
+
+    def test_the_fixture_has_a_neighbour_on_the_wan_port(self):
+        got, _ = reading()
+        self.assertEqual([(e["ip"], e["mac"]) for e in got["arp"]["eth0"]], [("203.0.113.1", self.GATEWAY)])
+
+    def test_it_is_not_a_client(self):
+        got, _ = reading()
+        self.assertNotIn(self.GATEWAY, edgeos._clients(got))
+
+    def test_it_is_not_in_the_port_table_or_the_networks(self):
+        got, _ = reading()
+        clients = edgeos._clients(got)
+        for entry in edgeos.port_table(got, clients):
+            self.assertNotIn(self.GATEWAY, [m["mac"] if isinstance(m, dict) else m for m in entry.get("mac_table", [])])
+        counts = edgeos_live.client_counts(got)
+        self.assertEqual(counts["eth0"]["clients"], 0)
+        self.assertEqual(sum(c["clients"] for c in counts.values()), len(clients))
+        self.assertNotIn("eth0", edgeos_live.arp_clients(got))
+
+    def test_a_vlan_interface_of_the_wan_port_counts_as_the_wan(self):
+        for iface in ("eth0", "eth0.100"):
+            self.assertTrue(edgeos.on_wan(iface), iface)
+        for iface in ("eth1", "eth1.20", "eth2", "eth10", "eth00"):
+            self.assertFalse(edgeos.on_wan(iface), iface)
+
+    def test_a_client_on_the_lan_is_still_one(self):
+        got, _ = reading()
+        self.assertIn("02:00:00:00:00:17", edgeos._clients(got))     # 198.18.1.20 on eth1
+
+
+class Timeouts(unittest.TestCase):
+    """One command that hangs must not stop the informs."""
+
+    class Hung:
+        """An SSH connection whose commands never answer."""
+
+        async def run(self, command, **kw):
+            await asyncio.sleep(3600)
+
+    def test_a_command_that_hangs_is_given_up(self):
+        async def go():
+            async with edgeos.Cli(self.Hung()) as cli:
+                with self.assertRaises(TimeoutError):
+                    await cli.run("show version")
+                with self.assertRaises(TimeoutError):
+                    await cli.read_file("/proc/loadavg")
+        with mock.patch.object(edgeos, "COMMAND_TIMEOUT", 0.05):
+            asyncio.run(asyncio.wait_for(go(), 5))      # without the limit this fails in 5 s, not never
+
+    def test_a_file_that_hangs_fails_the_read_and_is_not_left_empty(self):
+        """A file that is missing is no failure (no thermal zone); a router that stopped answering is."""
+
+        class Session(Recorded):
+            async def read_file(self, path):
+                raise TimeoutError(path)
+
+        with self.assertRaises(TimeoutError):
+            asyncio.run(edgeos.EdgeOS(Session()).read())
+
+    def test_a_missing_file_is_still_no_failure(self):
+        class Session(Recorded):
+            async def read_file(self, path):
+                raise FileNotFoundError(path)
+
+        answers, files = asyncio.run(edgeos.EdgeOS(Session()).read())
+        self.assertEqual(set(files.values()), {""})
+
+    def test_a_whole_reading_is_bounded_too(self):
+        """Fifteen commands that each answer just in time would still hold the loop for minutes."""
+        backend = edgeos.EdgeOSBackend.__new__(edgeos.EdgeOSBackend)
+
+        async def hang():
+            await asyncio.sleep(3)           # long enough to tell: the limit below is 0.05 s
+
+        backend._ask = hang
+        started = time.monotonic()
+        with mock.patch.object(edgeos, "READ_TIMEOUT", 0.05):
+            with self.assertRaises(ConnectionError):
+                backend.read()
+        self.assertLess(time.monotonic() - started, 2)
+
+
+class Unreachable(unittest.TestCase):
+    """A router that stops answering is shown offline, not online with its last reading for ever."""
+
+    def failing(self, b):
+        def read():
+            raise ConnectionError("Connection lost")
+        b.read = read
+
+    def tick_at(self, b, when):
+        b._last = 0.0
+        with mock.patch.object(edgeos.time, "time", return_value=when):
+            b.tick()
+            return b.offline(), b.problem()
+
+    def test_the_last_reading_is_kept_for_a_while(self):
+        b = backend()
+        self.tick_at(b, 1000.0)
+        self.assertIsNotNone(b._reading)
+        self.failing(b)
+        offline, _problem = self.tick_at(b, 2000.0)
+        self.assertFalse(offline)
+        offline, _problem = self.tick_at(b, 2000.0 + edgeos.STALE_MAX - 1)
+        self.assertFalse(offline)
+        self.assertIsNotNone(b._reading)
+
+    def test_then_the_agent_stops_informing(self):
+        b = backend()
+        self.tick_at(b, 1000.0)
+        self.failing(b)
+        self.tick_at(b, 2000.0)
+        offline, problem = self.tick_at(b, 2000.0 + edgeos.STALE_MAX)
+        self.assertTrue(offline)
+        self.assertIn("unreachable for", problem)
+        self.assertIn("not informing", problem)
+
+    def test_with_no_good_reading_at_all_it_is_offline_at_once(self):
+        b = backend()
+        self.failing(b)
+        offline, _problem = self.tick_at(b, 1000.0)
+        self.assertTrue(offline)
+
+    def test_a_working_read_brings_it_back(self):
+        b = backend()
+        good = b.read
+        self.tick_at(b, 1000.0)
+        self.failing(b)
+        self.tick_at(b, 2000.0)
+        offline, _problem = self.tick_at(b, 2000.0 + edgeos.STALE_MAX)
+        self.assertTrue(offline)
+        b.read = good
+        offline, problem = self.tick_at(b, 3000.0 + edgeos.STALE_MAX)
+        self.assertFalse(offline)
+        self.assertIsNone(problem)
+
+    def test_the_warning_is_logged_once(self):
+        b = backend()
+        self.tick_at(b, 1000.0)
+        self.failing(b)
+        self.tick_at(b, 2000.0)
+        with self.assertLogs("dragoman.edgeos", "INFO") as logged:
+            self.tick_at(b, 2000.0 + edgeos.STALE_MAX)
+            self.tick_at(b, 2000.0 + edgeos.STALE_MAX + 30)
+        self.assertEqual(sum("not informing until one works" in line for line in logged.output), 1)

@@ -207,11 +207,18 @@ shell; the first version of this backend asked an interactive shell to run it, a
 router). `tests/emulator/edgeos.py` replays the captured
 transcripts byte-for-byte, so the parsers are tested against the real device's output without the device.
 
+**When the router does not answer.** One command, or one file, may take 30 s (`COMMAND_TIMEOUT`) and a whole read 120 s
+(`READ_TIMEOUT`), so a command that hangs cannot stop the informs. A read that fails keeps the last reading for ten
+minutes (`polled.STALE_MAX`, as for the switch backends); after that, or at once when there never was a good read, the
+agent stops informing, so the controller shows the gateway as disconnected instead of online with a reading from an
+hour ago. The first read that works brings it back. A file that is missing (the EdgeRouter Lite has no thermal zone) is
+not a failure; a file that times out is.
+
 | In the controller | From |
 |---|---|
 | The three ports: up, speed, duplex, counters | `show interfaces detail`, `show interfaces ethernet ethN physical` |
 | The networks: the WAN, the LAN and the three VLANs | `show interfaces detail` (the VLAN ids come from `/proc/net/dev`) |
-| The clients: from the DHCP leases and the ARP table | `show dhcp leases`, `show arp` |
+| The clients: from the DHCP leases and the ARP table. The ARP entries of the WAN port (`eth0`, and a VLAN interface of it) are left out: that is the provider's gateway, not a client | `show dhcp leases`, `show arp` |
 | The routes | `show ip route` |
 | The uptime, the memory and the load average | `show system uptime`, `show system memory` |
 | The DHCP leases, with their expiration | `show dhcp leases` |
