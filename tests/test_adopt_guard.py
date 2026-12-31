@@ -9,6 +9,7 @@ import tests.util  # noqa: F401  (puts agent/ on the path)
 import cisco
 import edgeswitch
 import fastiron
+import dellos6
 import horaco
 import junos
 import netgear_nsdp
@@ -32,6 +33,7 @@ WRITING = {
 READING = {
     "EDGESWITCH": (edgeswitch.EdgeSwitchBackend, LOGIN),
     "FASTIRON": (fastiron.FastIronBackend, LOGIN),
+    "DELLOS6": (dellos6.DellOs6Backend, LOGIN),
     "HORACO": (horaco.HoracoBackend, LOGIN),
     "SG350": (sg350.SG350Backend, LOGIN),
     "SNMP": (snmp.SnmpBackend, {"HOST": "192.0.2.9", "COMMUNITY": "c"}),

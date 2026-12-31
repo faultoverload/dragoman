@@ -9,7 +9,7 @@ import horaco_more
 import settings
 
 COLUMNS = {"Catalyst": "cisco", "RouterOS": "routeros", "SwOS Lite": "swos", "SwOS": "swos_full", "TP-Link": "tplink", "Zyxel": "zyxel", "Horaco": "horaco", "Juniper": "junos",
-           "EdgeSwitch": "edgeswitch", "ICX": "fastiron", "RTLPlayground": "rtlplayground", "SG350": "sg350",
+           "EdgeSwitch": "edgeswitch", "Dell": "dellos6", "ICX": "fastiron", "RTLPlayground": "rtlplayground", "SG350": "sg350",
            "Netgear NSDP": "netgear_nsdp"}
 # Switches the snmp backend changes only when a setting of their own is on.
 OPTIONS = {"Older Catalysts": "catalyst", "GS348T": "gs348t", "Aruba 1930": "aruba1930"}

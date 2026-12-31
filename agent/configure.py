@@ -45,6 +45,7 @@ SWITCHES = (("MikroTik on RouterOS 7", "routeros", "routeros", {}),
             ("Cisco Catalyst 3850 or 3650, on IOS XE", "cisco", "cisco", {"CISCO_SAVE": "0"}),
             ("Juniper EX or QFX with the newer command line (ELS)", "junos", "junos", {}),
             ("Cisco SG350, SG550 and the like", "sg350", "sg350", {"SG350_SAVE": "0"}),
+            ("Dell N-Series on DNOS 6 (N1500, N2000, N3000)", "dellos6", "dellos6", {"DELLOS6_SAVE": "0"}),
             ("Any other with SNMP, only shown (TP-Link Omada, Netgear, older Catalysts)", "snmp", "snmp", {}))
 # The setting with the list of ports, for the switches where it can be put right by hand.
 PORTS = {**discover.LISTED, "routeros": "ROUTEROS_PORTS"}

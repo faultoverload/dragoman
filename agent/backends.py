@@ -7,7 +7,7 @@ CLASSES = {"cisco": ("cisco", "CiscoBackend"), "routeros": ("routeros", "RouterO
            "netgear_web": ("netgear_web", "NetgearWebBackend"), "netgear_nsdp": ("netgear_nsdp", "NetgearNsdpBackend"),
            "horaco": ("horaco", "HoracoBackend"), "rtlplayground": ("rtlplayground", "RtlPlaygroundBackend"), "junos": ("junos", "JunosBackend"),
            "fastiron": ("fastiron", "FastIronBackend"), "sg200": ("sg200", "SG200Backend"), "linuxbridge": ("linuxbridge", "LinuxBridgeBackend"),
-           "sg350": ("sg350", "SG350Backend"), "edgeswitch": ("edgeswitch", "EdgeSwitchBackend"), "engenius": ("engenius", "EnGeniusBackend"),
+           "sg350": ("sg350", "SG350Backend"), "edgeswitch": ("edgeswitch", "EdgeSwitchBackend"), "dellos6": ("dellos6", "DellOs6Backend"), "engenius": ("engenius", "EnGeniusBackend"),
            "mobilityexpress": ("mobilityexpress", "MobilityExpressBackend"),
            "sg300": ("sg300", "Sg300Backend"),
            "edgeos": ("edgeos", "EdgeOSBackend"),

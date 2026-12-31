@@ -99,7 +99,7 @@ In `agent/`, each module says at its top what it does:
 
 `docs/backends.md` is the checklist. The agent around the backend (inform, adoption, capability claims) stays the
 same, so a backend is mostly translators plus a way to read the switch's state. **Any other switch is welcome** (Aruba,
-Arista, Dell and so on). A backend may start on a virtual switch, or read-only, as long as its doc says so
+Arista and so on). A backend may start on a virtual switch, or read-only, as long as its doc says so
 at the top. These exist and need somebody with the hardware:
 
 - **MikroTik RouterOS 7** exists, and has changed no more than one port's VLAN on a physical one (`docs/routeros.md`): reports from real
@@ -121,6 +121,8 @@ at the top. These exist and need somebody with the hardware:
   read-only report from a real one comes first.
 - **Ubiquiti EdgeSwitch** (`docs/edgeswitch.md`): VLANs and most port settings work on one ES-16-XG. Reports from other models come first,
   then spanning tree, link aggregation and PoE (`EDGESWITCH_POE`).
+- **Dell N-Series** (`docs/dellos6.md`) has run on one N2048P, with changes on unused ports. Reports from other models come first, then link aggregation,
+  spanning tree, access lists and routing with real traffic.
 - **RTLPlayground** (`docs/rtlplayground.md`): showing has run on three real switches, and changing on one, a GoodTop GT-ST018M: an unused
   port off and on, its untagged VLAN and a tagged one. Reports of PoE, port names and changes on other models come next.
 - **TP-Link Omada and Netgear** are shown read-only over SNMP (`docs/snmp.md`), so far on two Netgear GS348T. That model can be

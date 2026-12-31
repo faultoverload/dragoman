@@ -24,7 +24,7 @@ import polled
 import settings
 
 LATE = 120          # seconds without a sign of life from the agent
-PORTS = {"routeros": 443, "cisco": 443, "junos": 22, "fastiron": 22, "edgeswitch": 22, "sg350": 22}       # the others: 80; SNMP and NSDP have no connection
+PORTS = {"routeros": 443, "cisco": 443, "junos": 22, "fastiron": 22, "edgeswitch": 22, "sg350": 22, "dellos6": 22}       # the others: 80; SNMP and NSDP have no connection
 DOCS = configure.DOCS
 WHY = {errno.ECONNREFUSED: "something is at that address, but it refuses the connection", errno.EHOSTUNREACH: "nothing is at that address",
        errno.ENETUNREACH: "this computer has no way to that network"}

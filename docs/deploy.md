@@ -12,7 +12,7 @@ repository's GitHub container registry for every `v*` tag (`.github/workflows/ci
 the folder, fill in the files, `docker compose up -d`, check the log for the commands the agent would send (it starts
 with `CISCO_APPLY=0`), then adopt each device in the controller. For another switch, start from its settings file in the same
 folder: `mikrotik.env`, `mikrotik-swos.env`, `mikrotik-swos-full.env`, `tplink.env`, `zyxel.env`, `horaco.env`, `rtlplayground.env`, `juniper.env`,
-`icx.env`, `edgeswitch.env`, `sg350.env`, `sg300.env`, `snmp.env`, `netgear_nsdp.env`, `edgerouter.env`, `netgear_web.env` or `mobilityexpress.env`. With `sg200.env`, [make and mount its login file](sg200.md) instead of putting a password in an env file.
+`icx.env`, `edgeswitch.env`, `dellos6.env`, `sg350.env`, `sg300.env`, `snmp.env`, `netgear_nsdp.env`, `edgerouter.env`, `netgear_web.env` or `mobilityexpress.env`. With `sg200.env`, [make and mount its login file](sg200.md) instead of putting a password in an env file.
 
 ## Setting up by hand
 
@@ -129,7 +129,7 @@ Wherever the agent listens on 22 itself, the container needs
 the host's own.
 
 A real-hardware backend also needs a route to the switch's management address (`CISCO_HOST`: HTTPS for RESTCONF and
-SSH for the CLI; `ROUTEROS_HOST`: HTTPS; `SWOS_HOST`, `TPLINK_HOST`, `ZYXEL_HOST`, `NETGEAR_WEB_HOST`, `HORACO_HOST` and `RTLP_HOST`: HTTP; `JUNOS_HOST`, `FASTIRON_HOST` and `EDGESWITCH_HOST`: SSH;
+SSH for the CLI; `ROUTEROS_HOST`: HTTPS; `SWOS_HOST`, `TPLINK_HOST`, `ZYXEL_HOST`, `NETGEAR_WEB_HOST`, `HORACO_HOST` and `RTLP_HOST`: HTTP; `JUNOS_HOST`, `FASTIRON_HOST`, `EDGESWITCH_HOST` and `DELLOS6_HOST`: SSH;
 `SNMP_HOST`: UDP 161) and, with `CONTROLLER_URL`, HTTPS to the controller's API. Manage a Catalyst out of band, through
 its management port (GigabitEthernet0/0 in Mgmt-vrf, as `cisco/base-config.txt` sets it): nothing the agent writes is
 on that path. Managed in band (through an SVI), the agent does not offer routing on it and keeps SSH and HTTPS to
@@ -143,8 +143,8 @@ to the settings file. Never put them in `compose.yaml`, the image or a build arg
 
 | Setting | What |
 |---|---|
-| `CISCO_PW`, `CISCO12_PW`, `ROUTEROS_PW`, `SWOS_PW`, `TPLINK_PW`, `ZYXEL_PW`, `NETGEAR_WEB_PW`, `HORACO_PW`, `RTLP_PW`, `JUNOS_PW`, `FASTIRON_PW`, `EDGESWITCH_PW` | the switch's login |
-| `FASTIRON_ENABLE_PW`, `EDGESWITCH_ENABLE_PW` | an ICX's or an EdgeSwitch's `enable` password, if it asks for one |
+| `CISCO_PW`, `CISCO12_PW`, `ROUTEROS_PW`, `SWOS_PW`, `TPLINK_PW`, `ZYXEL_PW`, `NETGEAR_WEB_PW`, `HORACO_PW`, `RTLP_PW`, `JUNOS_PW`, `FASTIRON_PW`, `EDGESWITCH_PW`, `DELLOS6_PW` | the switch's login |
+| `FASTIRON_ENABLE_PW`, `EDGESWITCH_ENABLE_PW`, `DELLOS6_ENABLE_PW` | an ICX's, an EdgeSwitch's or a Dell's `enable` password, if it asks for one |
 | `SG300_PW` | the 300 series' login (the SSH session asks for the user name and the password inside it) |
 | `SG300_ENABLE_PW` | the 300 series' privileged password, when the login it takes is not already privileged |
 | `SNMP_COMMUNITY` | the switch's read-only SNMP community |
@@ -174,7 +174,7 @@ container; it does not have to be created again. The file is optional, and setti
 form that is the same for every switch. `SWITCH_TYPE=tplink` with `SWITCH_HOST` is `DEVICE_BACKEND=tplink` with `TPLINK_HOST`. A blank one counts
 as not set. `SWITCH_TYPE=file` says that `DEVICE_BACKEND` is in the file. One that differs from the switch's own setting is an error, and so is one the switch does not have (a Zyxel GS1200 has
 no user name). They work for `cisco`, `routeros`, `swos`, `swos_full`, `tplink`, `zyxel`, `netgear_nsdp`, `netgear_web`, `horaco`, `rtlplayground`,
-`junos`, `fastiron`, `edgeswitch`, `sg350` and `snmp`; the others log in another way and need their own settings.
+`junos`, `fastiron`, `edgeswitch`, `dellos6`, `sg350` and `snmp`; the others log in another way and need their own settings.
 
 ## Settings
 
@@ -199,7 +199,7 @@ the two differ or when the code reads a variable that is not in it.
 |---|---|---|---|
 | `INFORM_URL` | `http://controller:8080/inform` | all | The controller's inform URL, `http://<controller>:8080/inform`. |
 | `STATE_DIR` | `/state` | all | Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000). |
-| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst on IOS-XE, `docs/cisco.md`), `cisco12` (a Catalyst on classic IOS 12.2 over SSH, `docs/cisco12.md`), `routeros` (a MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), `swos_full` (a MikroTik on full SwOS, `docs/swos_full.md`), `homeplug` (a read-only powerline pair, `docs/homeplug.md`), `tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `zyxel` (a Zyxel GS1200, `docs/zyxel.md`), `netgear_web` (a Netgear GS308Ev4, `docs/netgear_web.md`), `horaco` (a Horaco or the same switch under another brand, `docs/horaco.md`), `rtlplayground` (an RTL8372 or RTL8373 switch on RTLPlayground, `docs/rtlplayground.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, `docs/fastiron.md`), `edgeswitch` (a Ubiquiti EdgeSwitch, `docs/edgeswitch.md`), `sg200` (an eight-port Cisco SG200, read-only, `docs/sg200.md`), `sg350` (a Cisco of the 350 and 550 series, `docs/sg350.md`), `sg300` (a Cisco 300 series on firmware 1.x over SSH, read-only, `docs/sg300.md`), `linuxbridge` (a Linux bridge, read-only, `docs/linuxbridge.md`), `snmp` (TP-Link Omada, Netgear and others, read-only but for the GS348T and older Catalysts, `docs/snmp.md`), `netgear_nsdp` (a Netgear ProSAFE Plus over NSDP, `docs/netgear-nsdp.md`) or `mobilityexpress` (an access point of a Cisco Mobility Express, `docs/mobilityexpress.md`), `edgeos` (an EdgeRouter, presented to the controller as a UniFi gateway, read-only, `docs/edgeos.md`). |
+| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst on IOS-XE, `docs/cisco.md`), `cisco12` (a Catalyst on classic IOS 12.2 over SSH, `docs/cisco12.md`), `routeros` (a MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), `swos_full` (a MikroTik on full SwOS, `docs/swos_full.md`), `homeplug` (a read-only powerline pair, `docs/homeplug.md`), `tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `zyxel` (a Zyxel GS1200, `docs/zyxel.md`), `netgear_web` (a Netgear GS308Ev4, `docs/netgear_web.md`), `horaco` (a Horaco or the same switch under another brand, `docs/horaco.md`), `rtlplayground` (an RTL8372 or RTL8373 switch on RTLPlayground, `docs/rtlplayground.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, `docs/fastiron.md`), `edgeswitch` (a Ubiquiti EdgeSwitch, `docs/edgeswitch.md`), `dellos6` (a Dell N-Series, `docs/dellos6.md`), `sg200` (an eight-port Cisco SG200, read-only, `docs/sg200.md`), `sg350` (a Cisco of the 350 and 550 series, `docs/sg350.md`), `sg300` (a Cisco 300 series on firmware 1.x over SSH, read-only, `docs/sg300.md`), `linuxbridge` (a Linux bridge, read-only, `docs/linuxbridge.md`), `snmp` (TP-Link Omada, Netgear and others, read-only but for the GS348T and older Catalysts, `docs/snmp.md`), `netgear_nsdp` (a Netgear ProSAFE Plus over NSDP, `docs/netgear-nsdp.md`) or `mobilityexpress` (an access point of a Cisco Mobility Express, `docs/mobilityexpress.md`), `edgeos` (an EdgeRouter, presented to the controller as a UniFi gateway, read-only, `docs/edgeos.md`). |
 | `SWITCH_TYPE` | unset | most | Instead of `DEVICE_BACKEND`, with the four below: general names for the chosen switch's own settings ("Settings in a file", above). |
 | `SWITCH_HOST` | unset | most | For its `..._HOST`. |
 | `SWITCH_USER` | unset | most | For its `..._USER`. |
@@ -213,7 +213,7 @@ the two differ or when the code reads a variable that is not in it.
 | `DEVICE_HOSTNAME` | `lab-sw01` | all | Initial device name, until the controller names it. |
 | `DEVICE_IP` | unset | all | The address to report when the controller cannot reach the container's own (bridge networking); publish the adoption SSH port there (`docs/deploy.md`, "Networking"). |
 | `DEVICE_SSH_PORT` | `22` | all | The port of the agent's SSH server, which a controller's SSH adoption reaches on port 22 of `DEVICE_IP`. Below 1024 the container needs `net.ipv4.ip_unprivileged_port_start=0`. |
-| `DEVICE_FEATURES_OFF` | unset | all | Features the backend honours but must not claim, a comma list of `capabilities.FEATURES` names: the controller then offers and sends nothing for them, and the switch's own setting is left alone. The Catalyst can withhold `lldp-med`, `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing`, `acl-ip` and `igmp-snooping` (with `igmp-snooping-advanced`) (`docs/cisco.md`, "Withheld features"); the MikroTik, ICX and EdgeSwitch `igmp-snooping`; a Horaco `lacp`, `isolation`, `storm-control`, `egress-rate-limit` and `igmp-snooping`; the others nothing. |
+| `DEVICE_FEATURES_OFF` | unset | all | Features the backend honours but must not claim, a comma list of `capabilities.FEATURES` names: the controller then offers and sends nothing for them, and the switch's own setting is left alone. The Catalyst can withhold `lldp-med`, `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing`, `acl-ip` and `igmp-snooping` (with `igmp-snooping-advanced`) (`docs/cisco.md`, "Withheld features"); the MikroTik, ICX and EdgeSwitch `igmp-snooping`; a Horaco `lacp`, `isolation`, `storm-control`, `egress-rate-limit` and `igmp-snooping`; a Dell those of `docs/dellos6.md`, "What it sets"; the others nothing. |
 | `FIRST_PUSH` | `hold` | all but sim | `hold`: the controller's first config after an adoption is applied only once it matches the switch; `apply`: as it comes (`docs/seed.md`). |
 | `DEVICE_FORGET_ON_REJECT` | `0` | all | `0`: a run of empty-body HTTP 400s on the adopted key (a Forget whose setdefault never arrived) is only logged; `1` puts the agent back on the default key, pending. Anyone who can answer the informs can send such 400s and then adopt the agent, so set `1` only on a network you trust (`docs/protocol.md`, "Lifecycle"). |
 | `DEVICE_CONSOLE` | `0` | all | `1` turns on the SSH console (the backend's CLI for a login with the site's device credentials). The controller's debug console does not use it (`docs/protocol.md`, "Device SSH"). |
@@ -363,6 +363,21 @@ the two differ or when the code reads a variable that is not in it.
 | `FASTIRON_READ_ONLY` | `0` | fastiron | `1` only shows the switch: the controller is offered no VLANs, and its config is compared and logged. |
 | `FASTIRON_POE` | `0` | fastiron | `1` shows PoE (`show inline power`). UniFi then also offers PoE Off and Power Cycle, which do nothing without `FASTIRON_APPLY=1` (`docs/fastiron.md`, "PoE"). |
 | `FASTIRON_REPIN` | `0` | fastiron | `1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it afterwards. |
+| `DELLOS6_HOST` | required | dellos6 | The switch's management address. |
+| `DELLOS6_PORT` | `22` | dellos6 | Its SSH port. |
+| `DELLOS6_USER` | required | dellos6 | Its login (`docs/dellos6.md`). |
+| `DELLOS6_PW` | required | dellos6 | Its password. Keep it in an env file. |
+| `DELLOS6_ENABLE_PW` | unset | dellos6 | The `enable` password, if the switch asks for one. Keep it in an env file. |
+| `DELLOS6_PORTS` | `auto` | dellos6 | `auto` (every port, in the switch's order) or ports, UniFi port 1 first, e.g. `Gi1/0/1-48,Te1/0/1-2`. |
+| `DELLOS6_UPLINK` | unset | dellos6 | UniFi port number of the uplink, required with `DELLOS6_APPLY=1`: its link, its untagged VLAN and the VLANs it carries are never taken away. |
+| `DELLOS6_PROTECT` | unset | dellos6 | Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole. |
+| `DELLOS6_APPLY` | `0` | dellos6 | `1` applies the translated config; `0` only logs what it would send. |
+| `DELLOS6_SAVE` | `1` | dellos6 | `0` never saves a change on the switch: turning it off and on undoes everything the agent did. |
+| `DELLOS6_READ_ONLY` | `0` | dellos6 | `1` only shows the switch: the controller is offered no VLANs, and its config is compared and logged. |
+| `DELLOS6_POE` | `0` | dellos6 | `1` shows PoE and lets the controller switch it on and off (`docs/dellos6.md`, "PoE"). |
+| `DELLOS6_STP` | `0` | dellos6 | `1` lets the controller set spanning tree, edge ports and BPDU guard (`docs/dellos6.md`, "Spanning tree"). |
+| `DELLOS6_ALLOW_REBOOT` | `0` | dellos6 | `1` lets the controller's Restart restart the switch. It comes back with the settings it saved last. |
+| `DELLOS6_REPIN` | `0` | dellos6 | `1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it afterwards. |
 | `LINUXBRIDGE_HOST` | required | linuxbridge | The bridge host's address or name. |
 | `LINUXBRIDGE_PORT` | `22` | linuxbridge | Its SSH port. |
 | `LINUXBRIDGE_USER` | required | linuxbridge | The account with a forced snapshot command. |

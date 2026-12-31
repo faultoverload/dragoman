@@ -20,7 +20,6 @@ import edgeswitch_plan as plan
 import polled
 import portcfg
 from cisco_lagmirror import annotate
-from cisco_num import ascii_int
 from clishell import CliError
 from cliwrite import CliWriteBackend
 
@@ -48,7 +47,7 @@ OPTICS_INFO, OPTICS = "show fiber-ports optics-info all", "show fiber-ports opti
 STORM, CPU = "show storm-control all", "show process cpu"
 SNOOP, SNOOP_VLAN = "show igmpsnooping", "show igmpsnooping {}"
 SNOOP_MAX = 64                       # VLANs: each is asked for on its own, every minute
-KINDS = {"bcast": "broadcast", "mcast": "multicast", "ucast": "unicast"}
+RATE_MAX = 33554431                   # packets per second of storm control
 KEY_WAIT = 3                         # seconds to see whether an answer of one key was enough
 SHAPE = "show interfaces cos-queue"   # of one port
 RUNNING = "show running-config interface"   # of one: 1.12.2 says "Protected Port: False" of an isolated port, too
@@ -355,7 +354,7 @@ def storms(text):
         if not re.fullmatch(PORT, r.get("intf", "")) or not {"bcast mode", "bcast level"} <= set(r):
             continue
         on = set()
-        for ours, name in KINDS.items():
+        for ours, name in portcfg.STORM.items():
             m = re.match(r"(\d+)(?:\.\d+)? *(%|percent)?", r.get(f"{ours} level", ""))
             if m and r.get(f"{ours} mode", "").lower().startswith("enable"):
                 on.add(f"{name} {'level' if m[2] else 'rate'} {m[1]}")
@@ -757,7 +756,7 @@ class EdgeSwitchBackend(CliWriteBackend):
         bridge priority. A port without a name in UniFi keeps the switch's."""
         if self.read_only:
             return want._replace(ports={i: p._replace(edge="auto", guard=False) for i, p in want.ports.items()}, priority=None)
-        whole, fitted, asked, storm = self._now.get(plan.BRIDGE), {}, self._asked_poe(notes), self._asked_storm(notes)
+        whole, fitted, asked, storm = self._now.get(plan.BRIDGE), {}, self._asked_poe(notes), portcfg.asked_storm(self._cfg, len(self.ports), RATE_MAX, notes)
         queriers = sorted(v for v, q in want.snoop or () if q)
         if queriers:
             notes.append(f"VLANs {queriers}: the switch is not made an IGMP querier")
@@ -855,24 +854,6 @@ class EdgeSwitchBackend(CliWriteBackend):
                 notes.append(f"port {i}: {words} is NOT set, as this is the uplink and it could cut the agent off: set it on the switch")
                 p = p._replace(**{field: has})
         return p
-
-    def _asked_storm(self, notes):
-        """{UniFi port: its storm control} as the controller's config has it."""
-        kv = dict(line.strip().split("=", 1) for line in (self._cfg or "").split("\n") if "=" in line)
-        out = {}
-        for i in range(1, len(self.ports) + 1):
-            said = {k: kv.get(f"switch.port.{i}.stormctrl.{k}") for k in ("status", "type", *KINDS)}
-            if said["status"] != "enabled":
-                continue
-            unit, on = said["type"], set()
-            for key, name in KINDS.items():
-                value = ascii_int(said[key], 0, 100 if unit == "level" else 33554431)
-                if said[key] and (value is None or unit not in ("level", "rate")):
-                    notes.append(f"port {i}: storm control {key} {unit} {said[key]!r} is not one the switch has; left out")
-                elif said[key]:
-                    on.add(f"{name} {unit} {value}")
-            out[i] = frozenset(on)
-        return out
 
     # --- the controller's buttons -------------------------------------------------------------------------------
     def clear_counters(self, port):

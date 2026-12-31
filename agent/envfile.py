@@ -18,7 +18,7 @@ NAME = "switch.env"
 # SWITCH_TYPE -> the prefix of its settings. The others log in another way and keep to their own names.
 PREFIX = {"cisco": "CISCO", "routeros": "ROUTEROS", "swos": "SWOS", "swos_full": "SWOS", "tplink": "TPLINK", "zyxel": "ZYXEL",
           "netgear_nsdp": "NETGEAR_NSDP", "netgear_web": "NETGEAR_WEB", "horaco": "HORACO", "rtlplayground": "RTLP",
-          "junos": "JUNOS", "fastiron": "FASTIRON", "edgeswitch": "EDGESWITCH", "sg350": "SG350", "snmp": "SNMP"}
+          "junos": "JUNOS", "fastiron": "FASTIRON", "edgeswitch": "EDGESWITCH", "dellos6": "DELLOS6", "sg350": "SG350", "snmp": "SNMP"}
 
 
 def parse(text):

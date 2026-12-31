@@ -1,5 +1,5 @@
 """Writing over a switch's command line, for the backends whose switch runs a change at once and forgets it at a restart until it
-is saved (docs/backends.md): EdgeSwitch and FastIron.
+is saved (docs/backends.md): EdgeSwitch, FastIron, SG350 and Dell.
 
 A change is written down (the journal), typed in one login and read back over a new one. It is saved only when it is right;
 otherwise it is taken back. A change that was cut off, by a lost connection or a restart of the agent, is finished or taken back
@@ -44,11 +44,13 @@ def same(a, b):
 
 def digest(want):
     """A short name for a config, to know it again after a restart."""
-    ports = [[i, *(v if v == portcfg.ALL else sorted(v) if isinstance(v, frozenset) else v for v in p)]
+    ports = [[i, *(v if v == portcfg.ALL else sorted(v) if isinstance(v, frozenset) else v for v in (p if p.secure else p[:-1]))]
              for i, p in sorted(want.ports.items())]
     whole = [sorted(want.vlans), want.priority, sorted(want.snoop or ())]
     if not want.stp:            # only then: a config that failed under an earlier version keeps its name
         whole.append("no spanning tree")
+    if want.extra:
+        whole.append(sorted(want.extra))
     return hashlib.sha256(json.dumps([ports, whole]).encode()).hexdigest()[:16]
 
 
@@ -125,9 +127,20 @@ class CliWriteBackend(CliBackend):
         lag = [i for i, p in portcfg.parse(self._cfg or "", len(self.ports))[0].ports.items() if p.lag]
         if lag and "lacp" not in self.features:
             out.append(f"ports {lag} would be in a link aggregation, which the agent does not set")
-        if self.plan.digest(want) == self._note.get("failed"):
+        if self._failed_before(want, live):
             out.append("this config failed on the switch before. Change it in UniFi to try again")
         return out
+
+    def _failed_before(self, want, live):
+        return self.plan.digest(want) == self._note.get("failed")
+
+    def _left_out(self, refused):
+        """A word of the commands that must not follow this refused one on the same interface while a change is taken back, or None."""
+        return None
+
+    def _disturbed(self, before, goal):
+        """Ports whose State is the same in both, but that the change took something from on the way."""
+        return set()
 
     def _plan(self, want, live):
         """(the ports' states to reach, the VLANs to make)."""
@@ -146,18 +159,25 @@ class CliWriteBackend(CliBackend):
             log.info("translator: dry run: would send %s", command)
 
     async def _type(self, commands, timeout, lenient=False):
-        said = ""
+        said, skip = "", None
         async with self._login(self.writer) as cli:
             cli.timeout = timeout
             for c in commands:
+                skip = None if c == "exit" else skip
+                if skip and skip in c:
+                    log.info("  not sent: %s", c)
+                    continue
                 log.info("  %s", c)
                 try:
                     said = (await cli.run(c)).strip()
                 except CliError as exc:
                     # What follows a refused `interface` would be typed in the wrong mode, where it may mean the whole switch.
-                    if not lenient or c.startswith(("configure", "interface", "vlan ")):
+                    if not lenient or c.startswith(("configure", "interface", "vlan ", "mac access-list", "ip access-list", "class", "policy-map", "radius server",
+                                                          "no mac access-list", "no ip access-list", "ip dhcp pool",
+                                                          "dot1x ", "no dot1x ", "authentication enable", "no authentication enable")):
                         raise
                     log.info("  %s", exc)
+                    skip = self._left_out(c) or skip
                     continue
                 if said:             # most commands say nothing; what it does say is not known to be an error
                     log.info("  the switch: %s", " / ".join(said.split("\n"))[:300])
@@ -203,7 +223,7 @@ class CliWriteBackend(CliBackend):
             self._cut_names.update(names_)
             log.info("translator: %s stored the names of ports %s differently; left so", self.host, [i for i, _ in names_])
             left = []
-        if not left:
+        if not left and not (why and not self.plan.same(self._now, to)):     # `left` does not show all that a cut-off change leaves
             self._write_note(**OVER, failed=None, unsaved=True)
             return True
         log.info("translator: NOT CONFIRMED on %s (%s); taking the change back", self.host,
@@ -248,7 +268,7 @@ class CliWriteBackend(CliBackend):
         live, now, made = self.read_config(), self._now, set(self._note["made"])
         was, sent = self.plan.load(self._note["before"]), self.plan.load(self._note["goal"])
         before, goal = self._readable(was), self._readable(sent)
-        touched = {p for p in before if before[p] != goal[p]}
+        touched = {p for p in before if before[p] != goal[p]} | self._disturbed(before, goal)
         to = {p: self._back(before[p], s) if p in touched else s for p, s in now.items()}
         gone = self._gone(live, was, sent, to, made)
         if gone:

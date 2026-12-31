@@ -43,7 +43,7 @@ A switch read over SNMP is only shown, so there is nothing to copy.
 
 ## Which switches
 
-Cisco Catalyst 3850 and 3650, Juniper EX and QFX (ELS), MikroTik (RouterOS 7, SwOS, SwOS Lite), TP-Link Easy Smart, Zyxel GS1200, Netgear GS308Ev4, Horaco and the like, RTLPlayground, EdgeSwitch, Brocade and Ruckus ICX,
+Cisco Catalyst 3850 and 3650, Juniper EX and QFX (ELS), MikroTik (RouterOS 7, SwOS, SwOS Lite), TP-Link Easy Smart, Zyxel GS1200, Netgear GS308Ev4, Horaco and the like, RTLPlayground, EdgeSwitch, Brocade and Ruckus ICX, Dell N-Series,
 Cisco 350 and 550 series, and others that are only shown over SNMP.
 
 **Not yet:** Netgear ProSAFE Plus over NSDP (it depends on the container's network),

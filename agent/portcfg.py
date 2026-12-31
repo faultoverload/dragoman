@@ -14,6 +14,7 @@ import seed
 
 ALL = seed.ALL   # a trunk that carries every VLAN
 VLAN_MAX = 4094
+STORM = {"bcast": "broadcast", "mcast": "multicast", "ucast": "unicast"}     # as UniFi and as switches call them
 
 
 class Port(NamedTuple):
@@ -33,6 +34,7 @@ class Port(NamedTuple):
     speed: Optional[tuple] = None         # (Mbit/s, full duplex) it is held to; None: negotiated
     egress: int = 0                       # egress limit in kbit/s; 0: none
     mirror: Optional[int] = None          # the port whose traffic is copied to this one
+    secure: Optional[frozenset] = None    # the only clients it takes, in the backend's words; None: any, or not the agent's
 
 
 class Config(NamedTuple):
@@ -43,6 +45,7 @@ class Config(NamedTuple):
     igmp: Optional[bool] = None           # IGMP snooping on; None: not known, or not the agent's
     other: tuple = ()                     # device-wide states on the switch that a push would change, in words
     tree: Optional[bool] = None           # `stp`, from a backend that also switches spanning tree off
+    extra: Optional[frozenset] = None     # other device-wide settings that are on, in words; None: not the agent's
     snoop: Optional[frozenset] = None     # (VLAN id, querier) of the VLANs with IGMP snooping; None: not known per VLAN
 
 
@@ -118,6 +121,25 @@ def parse(text, count):
     natives = {p.native for p in ports.values() if p.native}
     return Config(ports, frozenset(v for v, _ in vlans.values()) | natives,
                   kv.get("switch.stp.status") == "enabled", priority, bool(snooping), snoop=frozenset(snooping)), notes
+
+
+def asked_storm(text, count, most, notes):
+    """{UniFi port: its storm control, as Port has it} of a system_cfg; `most` packets per second the switch takes."""
+    kv = dict(line.strip().split("=", 1) for line in (text or "").split("\n") if "=" in line)
+    out = {}
+    for i in range(1, count + 1):
+        said = {k: kv.get(f"switch.port.{i}.stormctrl.{k}") for k in ("status", "type", *STORM)}
+        if said["status"] != "enabled":
+            continue
+        unit, on = said["type"], set()
+        for key, name in STORM.items():
+            value = ascii_int(said[key], 0, 100 if unit == "level" else most)
+            if said[key] and (value is None or unit not in ("level", "rate")):
+                notes.append(f"port {i}: storm control {key} {unit} {said[key]!r} is not one the switch has; left out")
+            elif said[key]:
+                on.add(f"{name} {unit} {value}")
+        out[i] = frozenset(on)
+    return out
 
 
 def _unmoved(want, features, notes):
@@ -211,6 +233,9 @@ def diff(want, live):
         def said(vlans):
             return ", ".join(f"{v}{' as querier' if q else ''}" for v, q in sorted(vlans)) or "none"
         out.append(("switch", f"IGMP snooping in VLANs {said(live.snoop)}, wanted {said(want.snoop)}", False))
+    if None not in (want.extra, live.extra):
+        out += [("switch", f"{x}: on, wanted off", False) for x in sorted(live.extra - want.extra)]
+        out += [("switch", f"{x}: off, wanted on", False) for x in sorted(want.extra - live.extra)]
     for idx, w in want.ports.items():
         have = live.ports.get(idx)
         if have is None:
@@ -228,6 +253,8 @@ def diff(want, live):
                 out.append((idx, f"tagged VLANs {_vlans(a)}, wanted {_vlans(b)}", safe or off))
             elif field == "odd":
                 out.append((idx, a, off))
+            elif field == "secure":
+                out.append((idx, f"only for {', '.join(sorted(a or ())) or 'any client'}, wanted {', '.join(sorted(b or ())) or 'any client'}", off))
             elif field == "storm":
                 out.append((idx, f"storm control {', '.join(sorted(a or ())) or 'off'}, wanted {', '.join(sorted(b or ())) or 'off'}", off))
             else:
@@ -239,7 +266,7 @@ def diff(want, live):
 KINDS = {"enabled": "port on or off", "name": "port name", "native": "VLANs of a port", "tagged": "VLANs of a port",
          "edge": "spanning tree on a port", "guard": "spanning tree on a port", "stp": "spanning tree on a port",
          "lag": "link aggregation", "loop": "loop protection", "isolated": "port isolation", "storm": "storm control", "poe": "PoE",
-         "speed": "port speed", "egress": "egress limit", "mirror": "port mirroring"}
+         "speed": "port speed", "egress": "egress limit", "mirror": "port mirroring", "secure": "port security"}
 
 
 def kinds(want, live, linked):
@@ -251,6 +278,8 @@ def kinds(want, live, linked):
         out.add("spanning tree of the switch")
     if None not in (want.igmp, live.igmp) and want.igmp != live.igmp or None not in (want.snoop, live.snoop) and want.snoop != live.snoop:
         out.add("IGMP snooping")
+    if None not in (want.extra, live.extra) and want.extra != live.extra:
+        out.add("a setting of the whole switch")
     for idx, w in want.ports.items():
         have = live.ports.get(idx)
         for field, words in KINDS.items() if have else ():

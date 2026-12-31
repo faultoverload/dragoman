@@ -1,5 +1,5 @@
-"""A switch read over its SSH command line: the session, and a polled backend on it, for FastIron and EdgeSwitch
-(docs/backends.md). It sends nothing but the commands a backend's Cli allows.
+"""A switch read over its SSH command line: the session, and a polled backend on it, for FastIron, EdgeSwitch,
+SG350 and Dell (docs/backends.md). It sends nothing but the commands a backend's Cli allows.
 """
 
 import asyncio

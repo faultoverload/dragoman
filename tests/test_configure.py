@@ -115,7 +115,7 @@ class Talking(Case):
         self.assertEqual(set(self.owned), {(1000, 1000)})
 
     def test_every_answer_can_be_given_again(self):
-        code, out = self.talk(["0", "15", "1", "bad address!", "192.0.2.10", "y", "", "me", "y", "", "", "9", "x", "5", "192.0.2.300", "192.0.2.3", "n", "192.0.2.2", "n", "192.0.2.1"],
+        code, out = self.talk(["0", "16", "1", "bad address!", "192.0.2.10", "y", "", "me", "y", "", "", "9", "x", "5", "192.0.2.300", "192.0.2.3", "n", "192.0.2.2", "n", "192.0.2.1"],
                               passwords=["", " x", "wrong", SECRET], certificate=[OSError("refused"), "certificate sha256 ab"],
                               said=[discover.Stop("the switch refused the login (ROUTEROS_USER, ROUTEROS_PW)"), answers()],
                               unifi=[OSError("no route"), False, True])

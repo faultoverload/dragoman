@@ -23,7 +23,7 @@ import portcfg
 
 EX_CONFIG = 78   # sysexits.h: configuration error
 # A variable with one of these prefixes that is not in SPEC is a typo or a leftover, never ignored silently.
-PREFIXES = ("DEVICE_", "SWITCH_", "PLC_", "CISCO_", "CISCO12_", "ROUTEROS_", "SWOS_", "TPLINK_", "ZYXEL_", "HORACO_", "RTLP_", "JUNOS_", "FASTIRON_", "EDGESWITCH_", "SG200_", "SG300_", "SG350_", "SNMP_", "EDGEOS_", "GS348T_", "CATALYST_", "ARUBA1930_", "EPC_", "NETGEAR_", "MOBILITYEXPRESS_", "LINUXBRIDGE_", "CONTROLLER_", "HEARTBEAT_")
+PREFIXES = ("DEVICE_", "SWITCH_", "PLC_", "CISCO_", "CISCO12_", "ROUTEROS_", "SWOS_", "TPLINK_", "ZYXEL_", "HORACO_", "RTLP_", "JUNOS_", "FASTIRON_", "EDGESWITCH_", "DELLOS6_", "SG200_", "SG300_", "SG350_", "SNMP_", "EDGEOS_", "GS348T_", "CATALYST_", "ARUBA1930_", "EPC_", "NETGEAR_", "MOBILITYEXPRESS_", "LINUXBRIDGE_", "CONTROLLER_", "HEARTBEAT_")
 
 
 class Setting(NamedTuple):
@@ -206,6 +206,11 @@ def edgeswitch_list(v):
         edgeswitch.expand(v)
 
 
+def dellos6_list(v):
+    if v != "auto":
+        portcfg.expand_ports(v)
+
+
 def sg350_list(v):
     if v != "auto":
         import sg350
@@ -226,7 +231,7 @@ SPEC = [
     Setting("STATE_DIR", "/state", "all", None,
             "Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the "
             "switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000)."),
-    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "cisco12", "routeros", "swos", "swos_full", "tplink", "zyxel", "netgear_web", "horaco", "rtlplayground", "junos", "fastiron", "edgeswitch", "sg350", "sg300", "snmp", "engenius", "sg200", "netgear_nsdp", "edgeos",
+    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "cisco12", "routeros", "swos", "swos_full", "tplink", "zyxel", "netgear_web", "horaco", "rtlplayground", "junos", "fastiron", "edgeswitch", "dellos6", "sg350", "sg300", "snmp", "engenius", "sg200", "netgear_nsdp", "edgeos",
                                              "mobilityexpress", "linuxbridge", "homeplug"),
             "`sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst on IOS-XE, `docs/cisco.md`), `cisco12` (a Catalyst on classic IOS 12.2 over SSH, `docs/cisco12.md`), `routeros` (a "
             "MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), "
@@ -236,7 +241,7 @@ SPEC = [
             "`netgear_web` (a Netgear GS308Ev4, `docs/netgear_web.md`), `horaco` (a Horaco or the same switch under another brand, "
             "`docs/horaco.md`), `rtlplayground` (an RTL8372 or RTL8373 switch on RTLPlayground, `docs/rtlplayground.md`), "
             "`junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, `docs/fastiron.md`), "
-            "`edgeswitch` (a Ubiquiti EdgeSwitch, `docs/edgeswitch.md`), `sg200` (an eight-port Cisco SG200, read-only, "
+            "`edgeswitch` (a Ubiquiti EdgeSwitch, `docs/edgeswitch.md`), `dellos6` (a Dell N-Series, `docs/dellos6.md`), `sg200` (an eight-port Cisco SG200, read-only, "
             "`docs/sg200.md`), `sg350` (a Cisco of the 350 and 550 series, "
             "`docs/sg350.md`), `sg300` (a Cisco 300 series on firmware 1.x over SSH, read-only, `docs/sg300.md`), `linuxbridge` (a Linux bridge, read-only, `docs/linuxbridge.md`), `snmp` (TP-Link Omada, Netgear "
             "and others, read-only but for the GS348T and older Catalysts, `docs/snmp.md`), `netgear_nsdp` (a Netgear "
@@ -276,7 +281,7 @@ SPEC = [
             "Catalyst can withhold `lldp-med`, `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing`, "
             "`acl-ip` and `igmp-snooping` (with `igmp-snooping-advanced`) (`docs/cisco.md`, \"Withheld features\"); the "
             "MikroTik, ICX and EdgeSwitch `igmp-snooping`; a Horaco `lacp`, `isolation`, `storm-control`, `egress-rate-limit` "
-            "and `igmp-snooping`; the others nothing.",
+            "and `igmp-snooping`; a Dell those of `docs/dellos6.md`, \"What it sets\"; the others nothing.",
             empty_ok=True),
     Setting("FIRST_PUSH", "hold", "real", choice("hold", "apply"),
             "`hold`: the controller's first config after an adoption is applied only once it matches the switch; "
@@ -598,6 +603,34 @@ SPEC = [
     Setting("FASTIRON_REPIN", "0", "fastiron", flag,
             "`1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it "
             "afterwards."),
+    # Dell N-Series backend
+    Setting("DELLOS6_HOST", None, "dellos6", host, "The switch's management address.", required=True),
+    Setting("DELLOS6_PORT", "22", "dellos6", integer(1, 65535), "Its SSH port."),
+    Setting("DELLOS6_USER", None, "dellos6", None, "Its login (`docs/dellos6.md`).", required=True),
+    Setting("DELLOS6_PW", None, "dellos6", None, "Its password. Keep it in an env file.", secret=True, required=True),
+    Setting("DELLOS6_ENABLE_PW", None, "dellos6", None,
+            "The `enable` password, if the switch asks for one. Keep it in an env file.", secret=True, empty_ok=True),
+    Setting("DELLOS6_PORTS", "auto", "dellos6", dellos6_list,
+            "`auto` (every port, in the switch's order) or ports, UniFi port 1 first, e.g. `Gi1/0/1-48,Te1/0/1-2`."),
+    Setting("DELLOS6_UPLINK", None, "dellos6", integer(0),
+            "UniFi port number of the uplink, required with `DELLOS6_APPLY=1`: its link, its untagged VLAN and the VLANs it "
+            "carries are never taken away.", empty_ok=True),
+    Setting("DELLOS6_PROTECT", None, "dellos6", port_numbers,
+            "Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole.",
+            empty_ok=True),
+    Setting("DELLOS6_APPLY", "0", "dellos6", flag, "`1` applies the translated config; `0` only logs what it would send."),
+    Setting("DELLOS6_SAVE", "1", "dellos6", flag,
+            "`0` never saves a change on the switch: turning it off and on undoes everything the agent did."),
+    Setting("DELLOS6_READ_ONLY", "0", "dellos6", flag,
+            "`1` only shows the switch: the controller is offered no VLANs, and its config is compared and logged."),
+    Setting("DELLOS6_POE", "0", "dellos6", flag,
+            "`1` shows PoE and lets the controller switch it on and off (`docs/dellos6.md`, \"PoE\")."),
+    Setting("DELLOS6_STP", "0", "dellos6", flag,
+            "`1` lets the controller set spanning tree, edge ports and BPDU guard (`docs/dellos6.md`, \"Spanning tree\")."),
+    Setting("DELLOS6_ALLOW_REBOOT", "0", "dellos6", flag,
+            "`1` lets the controller's Restart restart the switch. It comes back with the settings it saved last."),
+    Setting("DELLOS6_REPIN", "0", "dellos6", flag,
+            "`1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it afterwards."),
     # Linux bridge backend
     Setting("LINUXBRIDGE_HOST", None, "linuxbridge", host, "The bridge host's address or name.", required=True),
     Setting("LINUXBRIDGE_PORT", "22", "linuxbridge", integer(1, 65535), "Its SSH port."),
@@ -832,7 +865,7 @@ SPEC = [
 
 BY_NAME = {s.name: s for s in SPEC}
 SCOPES = {"all": "all", "general": "most", "real": "all but sim", "sim": "sim", "cisco": "cisco", "routeros": "routeros",
-          "swos": "swos", "swos_full": "swos_full", "swos_any": "swos, swos_full", "tplink": "tplink", "zyxel": "zyxel", "netgear_web": "netgear_web", "horaco": "horaco", "rtlplayground": "rtlplayground", "junos": "junos", "fastiron": "fastiron", "edgeswitch": "edgeswitch", "sg350": "sg350",
+          "swos": "swos", "swos_full": "swos_full", "swos_any": "swos, swos_full", "tplink": "tplink", "zyxel": "zyxel", "netgear_web": "netgear_web", "horaco": "horaco", "rtlplayground": "rtlplayground", "junos": "junos", "fastiron": "fastiron", "edgeswitch": "edgeswitch", "dellos6": "dellos6", "sg350": "sg350",
           "sg200": "sg200", "sg300": "sg300", "netgear_nsdp": "netgear_nsdp", "snmp": "snmp", "cisco12": "cisco12", "edgeos": "edgeos", "engenius": "engenius",
           "mobilityexpress": "mobilityexpress", "linuxbridge": "linuxbridge", "homeplug": "homeplug", "image": "health check"}
 
@@ -850,6 +883,9 @@ OPTIONAL = {
     "fastiron": frozenset({"igmp-snooping"}),
     "edgeswitch": frozenset({"igmp-snooping"}),
     "horaco": frozenset({"lacp", "isolation", "storm-control", "egress-rate-limit", "igmp-snooping"}),
+    "dellos6": frozenset({"acl-mac", "igmp-snooping", "igmp-snooping-advanced", "l3-routing", "lacp", "isolation", "storm-control", "storm-control-percent", "port-speed", "egress-rate-limit", "mirror",
+                          "loop-protection", "port-security", "dhcp-snooping", "acl-ip",
+                          "lldp-med", "jumbo", "dot1x", "qos-profile"}),
 }
 
 
@@ -979,7 +1015,7 @@ def validate(env):
             errors.append("EPC_TLS_PIN=1: not possible with an http:// EPC_URL, which has no certificate to pin")
         else:
             warnings.append("EPC_URL: http:// sends the EPC login in clear text; use https:// if the EPC controller has it")
-    for name in ("EDGESWITCH", "FASTIRON", "SG350"):
+    for name in ("EDGESWITCH", "FASTIRON", "SG350", "DELLOS6"):
         if backend == name.lower() and env.get(f"{name}_APPLY") == "1":
             if not int(env.get(f"{name}_UPLINK") or 0):
                 errors.append(f"{name}_UPLINK: required with {name}_APPLY=1 (nothing on the switch undoes a change that cuts "
@@ -1001,7 +1037,7 @@ def validate(env):
                 errors.append(f"{name}: expected an address of the neighbouring switch")
         if not env.get("SG200_UPLINK_MAC") and (env.get("SG200_UPLINK_SOURCE") or env.get("SG200_UPLINK_VLAN")):
             errors.append("SG200_UPLINK_SOURCE and SG200_UPLINK_VLAN need SG200_UPLINK_MAC and SG200_UPLINK_PORT")
-    if backend in ("routeros", "swos", "swos_full", "tplink", "zyxel", "netgear_web", "horaco", "rtlplayground", "junos", "fastiron", "edgeswitch", "sg200", "sg350", "snmp", "netgear_nsdp", "mobilityexpress", "linuxbridge", "edgeos"):
+    if backend in ("routeros", "swos", "swos_full", "tplink", "zyxel", "netgear_web", "horaco", "rtlplayground", "junos", "fastiron", "edgeswitch", "dellos6", "sg200", "sg350", "snmp", "netgear_nsdp", "mobilityexpress", "linuxbridge", "edgeos"):
         can = OPTIONAL.get(backend, frozenset())
         off = sorted({f for f in env.get("DEVICE_FEATURES_OFF", "").split(",") if f} - can)
         if off:
