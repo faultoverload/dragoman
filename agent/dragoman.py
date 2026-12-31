@@ -54,7 +54,7 @@ from redact import redact, redact_text
 
 INFORM_URL = os.environ.get("INFORM_URL", "http://controller:8080/inform")
 STATE_DIR = os.environ.get("STATE_DIR", "/state")
-MAC = os.environ.get("DEVICE_MAC", "02:00:00:00:01:01").lower()     # locally administered, "NIC"
+MAC = os.environ.get("DEVICE_MAC", "02:4e:49:43:00:01").lower()     # locally administered, "NIC"
 MODEL = os.environ.get("DEVICE_MODEL", "US24PRO")
 MODEL_DISPLAY = os.environ.get("DEVICE_MODEL_DISPLAY", "USW-Pro-24-PoE")
 VERSION = os.environ.get("DEVICE_VERSION", "8.0.8.17876")
