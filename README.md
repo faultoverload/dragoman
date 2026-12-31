@@ -27,6 +27,7 @@ don't rely on it. Where **Change it** says No, UniFi still lets you change a set
 | **Cisco** Catalyst 3650 | Early | Early | [cisco](docs/cisco.md#catalyst-3650) |
 | **Cisco** Catalyst 2960, 3560, 3750 (classic IOS) | Yes | Early, as an option | [snmp](docs/snmp.md#classic-ios), [changing it](docs/catalyst-snmp.md) |
 | **Cisco** SG200-08, SG200-08P | Early | No | [sg200](docs/sg200.md) |
+| **Cisco** SG300 series, firmware 1.x, over SSH, read-only *(next release)* | Yes | No | [sg300](docs/sg300.md) |
 | **Cisco** SG350, 350 and 550 series | Early | Early | [sg350](docs/sg350.md) |
 | **Cisco** Mobility Express access points | Yes | Early, radios only | [mobilityexpress](docs/mobilityexpress.md) |
 | **EnGenius** access points (Private Cloud) | Yes | No | [engenius](docs/engenius.md) |

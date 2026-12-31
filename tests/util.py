@@ -15,3 +15,13 @@ def fixture(name):
 def every_port(n):
     """A line for each of the ports 1 to n, as every system_cfg of a controller has: a port without any is one the model does not have."""
     return "\n".join(f"switch.port.{i}.opmode=switch" for i in range(1, n + 1)) + "\n"
+
+
+def no_ssh_gap():
+    """The SG300 backend leaves 3 s between connections to its switch (a real SG300 answers a faster one with text).
+    The tests talk to an emulator on 127.0.0.1, which has no such habit, and would pay the 3 s at every connect."""
+    import sg300
+    sg300.SSH_GAP = 0.0
+
+
+no_ssh_gap()

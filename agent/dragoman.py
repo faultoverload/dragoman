@@ -372,6 +372,27 @@ def with_environment(body, env):
     return body
 
 
+def model_identity(ports):
+    """(model code, display name, system id) the agent poses as.
+
+    A backend that has a model of its own (backend.Backend.model) is drawn as that model, unless the
+    operator has set DEVICE_MODEL, DEVICE_MODEL_DISPLAY or DEVICE_SYSID: the settings are then the
+    operator's own word and the backend does not overrule them. A backend with no model of its own uses the
+    agent's defaults (a USW Pro 24 PoE), as every backend did before.
+
+    A backend that is not one (a test's stand-in) has no model: the defaults are used then too.
+    """
+    model = getattr(ports, "model", None)
+    if not isinstance(model, (tuple, list)) or len(model) != 3 or not isinstance(model[0], str):
+        return MODEL, MODEL_DISPLAY, SYSID
+    code, display, sysid = model
+    # The operator's own settings win, one by one: the model code, the display name and the system id are
+    # three separate settings and the operator may set only one of them.
+    return (os.environ.get("DEVICE_MODEL", code),
+            os.environ.get("DEVICE_MODEL_DISPLAY", display),
+            int(os.environ.get("DEVICE_SYSID") or sysid))
+
+
 def stack_inform(body, ports):
     """Turn a simulated stack's inform into UniFi's stack format: one inform, a stack_table row per unit, and every
     port row's unit_id with port_idx from 1 on each unit (docs/protocol.md, "Stacking": an experiment). Unit 1 is the
@@ -410,11 +431,14 @@ def payload(state, ports, ip):
         percent["cpu"] = real["cpu"]
     adopted = state["adopted"]
     serial = MAC.replace(":", "").upper()
+    # The model the agent poses as: the backend's own when it has one and the operator has not set the
+    # settings, so a backend for a switch with its own shape draws that shape and not a 24-port default.
+    model, display, sysid = model_identity(ports)
     caps = caps_fields(ports)
     if "switch_caps" in caps:   # a real switch names what it cannot do, with a 0
         caps["switch_caps"] = {**dict.fromkeys(identity.NO_LIMITS, 0), **caps["switch_caps"]}
     body = with_environment({
-        "mac": MAC, "serial": serial, "model": MODEL, "model_display": MODEL_DISPLAY,
+        "mac": MAC, "serial": serial, "model": model, "model_display": display,
         "version": DEVICE.version(state),
         # The controller refuses a hostname in inform_url ("invalid inform_ip", HTTP 400): report an IP literal.
         "hostname": HOSTNAME, "ip": ip, "netmask": "255.255.255.0",
@@ -422,13 +446,13 @@ def payload(state, ports, ip):
         # State 2 once adopted, as in every real inform we have (docs/protocol.md, "Adoption").
         "default": not adopted, "state": 2 if adopted else 1, "discovery_response": False,
         **lifecycle.ConfigApply(state).report(),   # cfgversion (only what was applied), commit_errors
-        **identity.fields(MODEL),   # bootloader, board revision, manufacturer: a real one's, or a guess
+        **identity.fields(model),   # bootloader, board revision, manufacturer: a real one's, or a guess
         **identity.common(MAC, ip, now, uptime),
         **({"service_mac": ports.chassis} if ports.chassis not in (None, MAC) else {}),
         # With DEVICE_IP the container's own network is not the one the controller sees.
         **({} if os.environ.get("DEVICE_IP") else identity.network()),
         "satisfaction": device_satisfaction(table), "satisfaction_reason": 0,
-        **({"sysid": SYSID} if SYSID else {}),
+        **({"sysid": sysid} if sysid else {}),
         "uptime": uptime, "time": int(now), "time_ms": int((now % 1) * 1000),
         "inform_min_interval": 15, "uplink": "eth0", "isolated": False, "internet": True,
         "has_fan": True, "fan_level": 40, "has_temperature": True, "general_temperature": 41,
