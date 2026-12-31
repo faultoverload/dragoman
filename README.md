@@ -50,6 +50,7 @@ don't rely on it. Where **Change it** says No, UniFi still lets you change a set
 | **TP-Link** Easy Smart | Yes | Early | [tplink](docs/tplink.md) |
 | **TP-Link** Omada, JetStream | Early | No | [snmp](docs/snmp.md) |
 | **TP-Link** TL-SG108 (unmanaged), with an ESP32 wired to its board | Yes | Yes | [esp32](docs/esp32.md) |
+| **Ubiquiti** EdgeRouter Lite, EdgeOS, shown as a UniFi gateway *(next release)* | Early | No | [edgeos](docs/edgeos.md) |
 | **Ubiquiti** EdgeSwitch | Yes | Yes | [edgeswitch](docs/edgeswitch.md) |
 | **Zyxel** GS1200 | Yes | Early | [zyxel](docs/zyxel.md) |
 | **Any other** managed switch with SNMP | Early | No | [snmp](docs/snmp.md) |

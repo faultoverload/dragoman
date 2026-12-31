@@ -8,7 +8,8 @@ CLASSES = {"cisco": ("cisco", "CiscoBackend"), "routeros": ("routeros", "RouterO
            "horaco": ("horaco", "HoracoBackend"), "rtlplayground": ("rtlplayground", "RtlPlaygroundBackend"), "junos": ("junos", "JunosBackend"),
            "fastiron": ("fastiron", "FastIronBackend"), "sg200": ("sg200", "SG200Backend"), "linuxbridge": ("linuxbridge", "LinuxBridgeBackend"),
            "sg350": ("sg350", "SG350Backend"), "edgeswitch": ("edgeswitch", "EdgeSwitchBackend"), "engenius": ("engenius", "EnGeniusBackend"),
-           "mobilityexpress": ("mobilityexpress", "MobilityExpressBackend")}
+           "mobilityexpress": ("mobilityexpress", "MobilityExpressBackend"),
+           "edgeos": ("edgeos", "EdgeOSBackend")}
 
 
 def make(kind, state_dir, mac=None):

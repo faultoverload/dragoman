@@ -1,0 +1,6 @@
+$ meminfo
+MemTotal:         491552 kB
+MemFree:           59020 kB
+MemAvailable:     354500 kB
+Buffers:           71548 kB
+Cached:           172660 kB

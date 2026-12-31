@@ -1,0 +1,5 @@
+$ show dhcp statistics
+pool                           pool size  # leased   # avail
+----                           ---------  --------   -------
+LAN                                   66        16        50
+GuestLAN                              79         0        79

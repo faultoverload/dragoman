@@ -12,7 +12,7 @@ repository's GitHub container registry for every `v*` tag (`.github/workflows/ci
 the folder, fill in the files, `docker compose up -d`, check the log for the commands the agent would send (it starts
 with `CISCO_APPLY=0`), then adopt each device in the controller. For another switch, start from its settings file in the same
 folder: `mikrotik.env`, `mikrotik-swos.env`, `mikrotik-swos-full.env`, `tplink.env`, `zyxel.env`, `horaco.env`, `rtlplayground.env`, `juniper.env`,
-`icx.env`, `edgeswitch.env`, `sg350.env`, `snmp.env`, `netgear_nsdp.env`, `netgear_web.env` or `mobilityexpress.env`. With `sg200.env`, [make and mount its login file](sg200.md) instead of putting a password in an env file.
+`icx.env`, `edgeswitch.env`, `sg350.env`, `snmp.env`, `netgear_nsdp.env`, `edgerouter.env`, `netgear_web.env` or `mobilityexpress.env`. With `sg200.env`, [make and mount its login file](sg200.md) instead of putting a password in an env file.
 
 ## Setting up by hand
 
@@ -148,6 +148,10 @@ to the settings file. Never put them in `compose.yaml`, the image or a build arg
 | `SNMP_COMMUNITY` | the switch's read-only SNMP community |
 | `CONTROLLER_API_KEY` or `CONTROLLER_PASS` | the controller's API key or admin password (only with `CONTROLLER_URL`) |
 
+The EdgeRouter backend has **no password**: `EDGEOS_KEY` is the path of an SSH private key, and the agent sends
+a password never (`docs/edgeos.md`). The key is a file in the container, so it is mounted read-only rather than
+put in an env file.
+
 Anyone who can run `docker inspect` on the host sees a container's environment, so access to the Docker socket is
 access to these. In [`switch.env` in the state folder](#settings-in-a-file) they are not in the environment `docker inspect` shows. The agent never logs them, and the settings check never prints a secret's value, not even a wrong
 one.
@@ -193,7 +197,7 @@ the two differ or when the code reads a variable that is not in it.
 |---|---|---|---|
 | `INFORM_URL` | `http://controller:8080/inform` | all | The controller's inform URL, `http://<controller>:8080/inform`. |
 | `STATE_DIR` | `/state` | all | Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000). |
-| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), `swos_full` (a MikroTik on full SwOS, `docs/swos_full.md`), `homeplug` (a read-only powerline pair, `docs/homeplug.md`), `tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `zyxel` (a Zyxel GS1200, `docs/zyxel.md`), `netgear_web` (a Netgear GS308Ev4, `docs/netgear_web.md`), `horaco` (a Horaco or the same switch under another brand, `docs/horaco.md`), `rtlplayground` (an RTL8372 or RTL8373 switch on RTLPlayground, `docs/rtlplayground.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, `docs/fastiron.md`), `edgeswitch` (a Ubiquiti EdgeSwitch, `docs/edgeswitch.md`), `sg200` (an eight-port Cisco SG200, read-only, `docs/sg200.md`), `sg350` (a Cisco of the 350 and 550 series, `docs/sg350.md`), `linuxbridge` (a Linux bridge, read-only, `docs/linuxbridge.md`), `snmp` (TP-Link Omada, Netgear and others, read-only but for the GS348T and older Catalysts, `docs/snmp.md`), `netgear_nsdp` (a Netgear ProSAFE Plus over NSDP, `docs/netgear-nsdp.md`) or `mobilityexpress` (an access point of a Cisco Mobility Express, `docs/mobilityexpress.md`). |
+| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), `swos_full` (a MikroTik on full SwOS, `docs/swos_full.md`), `homeplug` (a read-only powerline pair, `docs/homeplug.md`), `tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `zyxel` (a Zyxel GS1200, `docs/zyxel.md`), `netgear_web` (a Netgear GS308Ev4, `docs/netgear_web.md`), `horaco` (a Horaco or the same switch under another brand, `docs/horaco.md`), `rtlplayground` (an RTL8372 or RTL8373 switch on RTLPlayground, `docs/rtlplayground.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, `docs/fastiron.md`), `edgeswitch` (a Ubiquiti EdgeSwitch, `docs/edgeswitch.md`), `sg200` (an eight-port Cisco SG200, read-only, `docs/sg200.md`), `sg350` (a Cisco of the 350 and 550 series, `docs/sg350.md`), `linuxbridge` (a Linux bridge, read-only, `docs/linuxbridge.md`), `snmp` (TP-Link Omada, Netgear and others, read-only but for the GS348T and older Catalysts, `docs/snmp.md`), `netgear_nsdp` (a Netgear ProSAFE Plus over NSDP, `docs/netgear-nsdp.md`) or `mobilityexpress` (an access point of a Cisco Mobility Express, `docs/mobilityexpress.md`), `edgeos` (an EdgeRouter, presented to the controller as a UniFi gateway, read-only, `docs/edgeos.md`). |
 | `SWITCH_TYPE` | unset | most | Instead of `DEVICE_BACKEND`, with the four below: general names for the chosen switch's own settings ("Settings in a file", above). |
 | `SWITCH_HOST` | unset | most | For its `..._HOST`. |
 | `SWITCH_USER` | unset | most | For its `..._USER`. |
@@ -448,6 +452,13 @@ the two differ or when the code reads a variable that is not in it.
 | `MOBILITYEXPRESS_AP` | required | mobilityexpress | The access point this agent shows, by its name in `show ap summary`. Each one needs an agent of its own. |
 | `MOBILITYEXPRESS_APPLY` | `0` | mobilityexpress | `1` sets the channel, width and power of the access point's radios as the controller has them, and blinks its LED; `0` only logs what it would send. |
 | `MOBILITYEXPRESS_REPIN` | `0` | mobilityexpress | `1` replaces the pinned SSH host key with what the Mobility Express presents next, once per start; unset it afterwards. |
+| `EDGEOS_HOST` | required | edgeos | The router's management address. |
+| `EDGEOS_PORT` | `22` | edgeos | Its SSH port. |
+| `EDGEOS_USER` | required | edgeos | Its login. The router's own users are read from its configuration (`docs/edgeos.md`). |
+| `EDGEOS_KEY` | required | edgeos | The path of its SSH private key. Key authentication only: this backend never sends a password. |
+| `EDGEOS_HOSTNAME` | `edge-router` | edgeos | The hostname the controller is told. The EdgeOS hostname is not in the captures, so it is set here rather than read. |
+| `EDGEOS_FIRMWARE` | `4.0.0` | edgeos | The firmware version the controller is told, when the router's own version does not suit it. |
+| `EDGEOS_REPIN` | `0` | edgeos | `1` replaces the pinned SSH host key with what the router presents next, once per start; unset it afterwards. |
 <!-- env-table:end -->
 
 ## Health

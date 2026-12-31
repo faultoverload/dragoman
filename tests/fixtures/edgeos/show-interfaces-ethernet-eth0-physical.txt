@@ -1,0 +1,6 @@
+$ show interfaces ethernet eth0 physical
+Settings for eth0:
+   Auto-negotiation: on
+   Speed: 1000Mb/s
+   Duplex: Full
+   Link detected: yes
