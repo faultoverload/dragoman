@@ -138,6 +138,29 @@ class Parsing(unittest.TestCase):
         self.assertEqual(got, 277 * 86400 + 16 * 3600 + 29 * 60)
         self.assertEqual(parse.load_average(text("show-system-uptime.txt")), [0.08, 0.03, 0.01])
 
+    def test_uptime_in_every_shape_uptime_writes_it(self):
+        """`uptime(1)` writes `up 1 day, 32 min` (read off the real router) in the first hour after
+        each full day, and `up 5 min` in the first hour after a boot: with no hours and no colon. The parser knew only
+        `H:MM`, so the router's uptime was lost for that hour, and the gateway was reported with an uptime of 0."""
+        for line, want in (
+                (" 10:48:44 up 277 days, 16:29,  0 users,  load average: 0.08, 0.03, 0.01", 277 * 86400 + 16 * 3600 + 29 * 60),
+                (" 00:51:14 up 1 day, 32 min,  0 users,  load average: 0.72, 0.47, 0.42", 86400 + 32 * 60),
+                (" 00:51:14 up 1 day,  1:05,  0 users,  load average: 0.72, 0.47, 0.42", 86400 + 3600 + 5 * 60),
+                (" 00:51:14 up 2 days, 0 min,  0 users,  load average: 0.72, 0.47, 0.42", 2 * 86400),
+                (" 00:51:14 up 5 min,  0 users,  load average: 0.72, 0.47, 0.42", 300),
+                (" 00:51:14 up 1 min,  1 user,  load average: 0.72, 0.47, 0.42", 60),
+                (" 00:51:14 up  3:07,  0 users,  load average: 0.72, 0.47, 0.42", 3 * 3600 + 7 * 60),
+                (" 00:51:14 up 2 hours,  0 users,  load average: 0.72, 0.47, 0.42", 7200),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(parse.uptime("$ show system uptime\n" + line), want)
+        self.assertEqual(parse.load_average(" 00:51:14 up 1 day, 32 min,  0 users,  load average: 0.72, 0.47, 0.42"),
+                         [0.72, 0.47, 0.42])
+
+    def test_an_uptime_line_that_says_nothing_is_none(self):
+        self.assertIsNone(parse.uptime("$ show system uptime\nsomething else\n"))
+        self.assertIsNone(parse.uptime(""))
+
     def test_memory(self):
         got = parse.memory(text("show-system-memory.txt"))
         self.assertEqual(got, {"total": 491552, "used": 110408, "free": 59784, "available": 353872})
