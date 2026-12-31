@@ -34,25 +34,3 @@ The model's own limits (the counts the controller reads) are what the switch can
 MODEL = "US24PRO2"
 MODEL_DISPLAY = "USW-Pro-24"
 SYSID = 60215
-
-# The model's ports: 24 copper and 2 SFP+ cages. The copper ports are the switch's own GigabitEthernet
-# ports; the cages are the model's, and the switch has none (a 3750G-24T-S has no SFP cage).
-COPPER_PORTS = 24
-SFP_PORTS = 2
-
-# What a port of the model reports for its media and its caps, as a real USW Pro 24 does: the copper
-# ports are gigabit (media "GE", caps 1048623) and the cages are SFP+ (media "SFP+", caps 1048928).
-# These are the same numbers the Catalyst backend uses (agent/cisco.py), so the controller draws the
-# port the same way for both.
-GE_CAPS, SFP_CAPS = 1048623, 1048928
-
-# The model's port count as the controller sees it: the switch's own copper ports plus the model's
-# empty cages. The cages are reported down and disabled: there is nothing behind them.
-TOTAL_PORTS = COPPER_PORTS + SFP_PORTS
-
-
-def port_media(idx):
-    """(media, speed_caps) for UniFi port `idx` (1-based): the copper ports first, then the cages."""
-    if idx <= COPPER_PORTS:
-        return "GE", GE_CAPS
-    return "SFP+", SFP_CAPS

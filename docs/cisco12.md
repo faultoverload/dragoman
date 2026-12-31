@@ -79,7 +79,7 @@ against the real WS-C3750G-24T-S on 2026-12-24; the answers are in `tests/fixtur
 | port `rx_bytes`, `rx_packets`, `rx_multicast`, `rx_broadcast`, `tx_bytes`, `tx_packets`, `tx_multicast`, `tx_broadcast` | `show interfaces counters` | In and out octets and packet kinds. The output has several tables, one per kind, and the same port is in more than one of them |
 | port `rx_fcs_errors`, `rx_align_errors`, `rx_runts`, `rx_giants`, `rx_undersize`, `rx_single_collisions`, `rx_multi_collisions`, `rx_late_collisions`, `rx_excess_collisions`, `rx_carrier_sense`, `rx_errors` | `show interfaces counters errors` | The error table. A counter the switch does not report is left out of the inform, not filled with 0 |
 | port `tx_errors`, `tx_discards` | `show interfaces counters errors` | Same table |
-| port `mac_table`, `mac_table_count` | `show mac address-table` | The clients on the port. The switch gives no learn time, so the agent's tracker adds it (`docs/protocol.md`, "MAC table times") |
+| port `mac_table`, `mac_table_count` | `show mac address-table`, `show etherchannel summary` | The clients on the port; those behind a link aggregation are on its first port with a link. The switch gives no learn time, so the agent's tracker adds it (`docs/protocol.md`, "MAC table times") |
 | port `stp_role`, `stp_state`, `stp_pathcost` | `show spanning-tree` | The per-port block of the tree |
 | port `stp_edge_port` | `show spanning-tree` | The portfast state of the port. How a port is set up as an edge is not read back: the switch decides that itself, so it is left out of the comparison with the controller |
 | `uptime` | `show version` | "uptime is 39 weeks, 4 days, 16 hours, 18 minutes" |
@@ -96,12 +96,6 @@ against the real WS-C3750G-24T-S on 2026-12-24; the answers are in `tests/fixtur
 | `flowctrl_rx`, `flowctrl_tx` | none | Not sent: IOS 12.2's `show interfaces status` does not say whether flow control is on |
 | port `poe_mode`, `poe_enable`, `poe_good`, `poe_class` | none | Not sent: no PoE port exists on this switch, so the model claims no PoE |
 
-The facts that the inform has no field for are kept for the operator
-(`backend.facts()`): the trunks and their allowed VLANs, the per-port switchport settings, the err-disable
-reasons and their recovery, the storm control, the port security, the SPAN sessions, the SVIs and their
-addresses, the routes, the DHCP pools and bindings, the IP access lists, the etherchannels, the inventory and the
-spanning-tree mode.
-
 ### What is not filled, and why
 
 * **Temperature and fan.** `show env all` is invalid input on this image (the IPBASEK9 has no environment sensor
@@ -112,14 +106,14 @@ spanning-tree mode.
   neighbours do not describe.
 * **PoE.** The WS-C3750G-24T-S has no PoE: there is no PoE port, no PoE budget, and the read path does not ask
   for `show power inline` in the inform cycle. A 3750G-48-POE would answer it; that model was not measured here.
-* **Link aggregation.** `show etherchannel summary` reports 0 channels: this switch runs no port-channel. The
-  backend claims no LACP feature, so the controller sends none.
+* **Link aggregation.** `show etherchannel summary` reports 0 channels: this switch runs no port-channel, so
+  reading one is tested against text written after IOS's layout only. The backend claims no LACP feature, so the
+  controller sends none.
 * **Layer 3.** The switch is managed in band: its address is on an SVI and it is reachable only through the trunk
-  that carries that VLAN. The backend never claims layer 3 and never writes an address. So the routes, the SVIs and the DHCP pools are read for the operator but not sent to
-  the controller.
-* **Port security, storm control, IP access lists, SPAN sessions.** `show port-security` reports no secure port,
-  `show storm-control` no filter and `show ip access-lists` prints nothing: the features are off on this switch.
-  `show monitor` says there is no SPAN session. The features are not claimed, so the controller offers none.
+  that carries that VLAN. The backend never claims layer 3 and never writes an address, and it does not
+  read the routes, the SVIs or the DHCP pools.
+* **Port security, storm control, IP access lists, SPAN sessions.** Not read and not claimed, so the controller offers
+  none. The recorded switch has them all off.
 * **Counters the switch does not report.** A counter missing from the table is left out of the inform, not filled
   with 0, so the controller does not show a counter that was never read.
 * **The learn time of a MAC entry.** The switch does not report one: the agent's tracker adds it from what it has
@@ -133,26 +127,17 @@ fact of this image, not the end of the read. A read that the parser does not und
 that is not a table) is a failed read: the agent keeps the last good port table and says it is stale, and only
 stops informing when the reads have failed for ten minutes.
 
-### Layer 3: read, never written
+### Ports, VLANs and IOS's defaults
 
-The switch **routes the network**: five SVIs (Vlan1, Vlan10, Vlan20, Vlan30, Vlan40), five connected routes, a DHCP
-pool per VLAN, and `show ip dhcp binding` with the leases. All of it is read.
+IOS leaves a setting at its default out of the running config. So a port without an access or native VLAN line is on
+VLAN 1, a trunk without an allowed list carries every VLAN, and a port without a mode line is a trunk when
+`show interfaces status` says so. SFP ports, long allowed lists and link aggregations are not on the recorded switch:
+they are tested against text written after IOS's layout.
 
-None of it is written (the backend is read-only), and none of it is claimed to the controller:
+### Layer 3
 
-* **The management SVI (Vlan10) is never written.** Its address is the agent's own way in.
-* **No routed network, no static route, no DHCP server, no helper address.** The backend claims no `l3-routing`
-  feature, so `max_l3_intf` and `max_static_routes` are 0 and the controller offers no routing for this device.
-  A 3750G can do all of it — this is a **choice**, not a hardware limit: the agent does not touch the routing of a
-  switch that carries the network, and the network's routing is not the controller's business.
-* **The DHCP pools are read, not written.** The switch is the DHCP server for the VLANs it routes. The controller's
-  DHCP settings are for the UniFi gateway's own pool; pushing them here would put a second server on the same
-  segments.
-* **The SVIs are reported as facts** (`backend.facts()["ip_interfaces"]`), so the operator can see what the switch
-  routes for without the agent ever changing it.
-
-The reason in one line: **the agent reads the layer 3 of the switch and claims none of it, because the switch's
-layer 3 is the network's and the controller is not the network's router.**
+The recorded switch routes its network: five SVIs and a DHCP pool per VLAN. The agent neither reads nor claims any of
+it. The backend has no `l3-routing` feature, so the controller offers no routing for this device.
 
 ## Running it
 
@@ -170,8 +155,8 @@ defaults for the devices it does not know the faceplate of; this backend's switc
 `Backend.model` is `US24PRO2` / `USW-Pro-24` / `60215` (`agent/backend.py`, `agent/cisco12_model.py`). A setting you
 give wins over it, one by one.
 
-`docs/deploy.md` has the full table and the image, the state directory and the secrets. The login needs `show`
-commands only; a read-only account is enough.
+`docs/deploy.md` has the full table and the image, the state directory and the secrets. The login needs
+privilege 15: `show running-config` is not there without it, and the agent stops at a prompt that ends in `>`.
 
 ## The scratch controller
 

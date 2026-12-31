@@ -2,7 +2,7 @@
 
 The agent keeps speaking UniFi's inform protocol; this backend supplies the truth behind it:
   * read: port state, speed, duplex, counters, the MAC table, CDP neighbours, uptime, CPU, memory, the VLANs
-    and the trunk of every port, the DHCP pools and the routes, all parsed from the `show` output of
+    and the trunk of every port, all parsed from the `show` output of
     IOS 12.2 (cisco12_parse.py), over one SSH session per read;
   * write: none. This backend is read-only: the controller's config is compared with the switch's and logged, never
     sent (PolledBackend with `read_only`).
@@ -33,7 +33,6 @@ log = logging.getLogger("dragoman.cisco12")
 
 SSH_TIMEOUT, TIMEOUT = 30, 60     # seconds; a 3750G takes several for the key exchange alone
 READ_EVERY = 30
-MAX_OUTPUT = 8 * 1024 * 1024        # characters of one command
 
 # The commands the read path sends. `show` only: this backend never changes the switch to read it.
 #
@@ -44,25 +43,10 @@ MAX_OUTPUT = 8 * 1024 * 1024        # characters of one command
 #     neighbours.
 STATE = ("show interfaces status", "show interfaces counters", "show interfaces counters errors",
          "show mac address-table", "show cdp neighbors detail", "show lldp neighbors detail",
-         "show spanning-tree", "show spanning-tree summary", "show vlan brief", "show version",
-         "show processes cpu", "show memory statistics", "show env all", "show etherchannel summary",
-         "show interfaces trunk", "show interfaces switchport",
-         "show errdisable detect", "show errdisable recovery",
-         "show storm-control", "show port-security", "show monitor",
-         "show ip interface brief", "show ip route", "show ip dhcp pool", "show ip dhcp binding",
-         "show ip access-lists", "show inventory")
-# The commands the write path reads the switch's own configuration with.
-#
-# The last two are the guard's discovery: "show interfaces trunk" says which trunks carry the management
-# VLAN, and "show cdp neighbors detail" says which ports a device is behind (LLDP is off on this switch,
-# so CDP is the only source). Without them the guard would know nothing about the switch's own management
-# path and could not refuse a push that takes the agent off it.
-CONFIG = ("show running-config", "show interfaces status", "show spanning-tree", "show vlan brief",
-          "show interfaces trunk", "show cdp neighbors detail")
-
-
-class CliError(ValueError):
-    """The switch refused a command or answered something that is not its output."""
+         "show spanning-tree", "show version", "show processes cpu", "show memory statistics", "show env all",
+         "show etherchannel summary")
+# The commands the switch's own configuration is read with, to compare it with the controller's.
+CONFIG = ("show running-config", "show interfaces status", "show spanning-tree", "show vlan brief")
 
 
 def _vlan_set(text):
@@ -164,7 +148,7 @@ def rows(port_names, status, ctrs, errs, table, stp):
     return out
 
 
-def read_config(port_names, running, status, stp, vlans, priority=None):
+def read_config(port_names, running, status, vlans, priority=None):
     """The switch's own configuration as a portcfg.Config, read from its running config.
 
     A trunk with no "switchport trunk allowed vlan" line carries every VLAN: that is what IOS means by it, and
@@ -175,43 +159,42 @@ def read_config(port_names, running, status, stp, vlans, priority=None):
     "switchport trunk allowed vlan 20,30" for a trunk whose native VLAN is 20, so the native one is in the
     list and the tagged set is the list without it.
 
+    IOS leaves its defaults out of the running config: a port without an access or native VLAN line is on VLAN 1, and
+    a port with an empty block is a switch port with every setting at its default. An access VLAN line on a trunk is
+    a leftover and says nothing about the trunk. A port without a mode line negotiates; `status` ("show interfaces
+    status") says whether it is a trunk now.
+
     `priority` is the switch's own bridge priority, from "show spanning-tree": None when it is not known, and
     then the priority is left out of the comparison.
     """
     interfaces = parse.running_interfaces(running)
     out = {}
     for idx, long in enumerate(port_names, start=1):
-        lines = interfaces.get(long, [])
-        if not lines:
+        lines = interfaces.get(long)
+        if lines is None:
             out[idx] = portcfg.Port(odd="not found on the switch")
             continue
-        native, tagged, allowed, enabled, name, guard_ = None, set(), False, True, None, False
+        if "no switchport" in lines:
+            out[idx] = portcfg.Port(odd="a routed port")
+            continue
+        access, native, allowed, name = 1, 1, None, None
         for line in lines:
-            m = re.fullmatch(r"switchport access vlan (\d+)", line)
-            if m:
+            if m := re.fullmatch(r"switchport access vlan (\d+)", line):
+                access = int(m.group(1))
+            elif m := re.fullmatch(r"switchport trunk native vlan (\d+)", line):
                 native = int(m.group(1))
-            m = re.fullmatch(r"switchport trunk native vlan (\d+)", line)
-            if m:
-                native = int(m.group(1))
-            m = re.fullmatch(r"switchport trunk allowed vlan (\d[\d,\-]*)", line)
-            if m:
-                allowed = True
-                tagged |= _vlan_set(m.group(1))
-            if line == "shutdown":
-                enabled = False
-            m = re.fullmatch(r"description (.*)", line)
-            if m:
+            elif m := re.fullmatch(r"switchport trunk allowed vlan (?:add )?(none|\d[\d,\-]*)", line):   # "add": a long list goes on
+                allowed = (allowed or set()) | _vlan_set(m.group(1))
+            elif m := re.fullmatch(r"description (.*)", line):
                 name = portcfg.clean_name(m.group(1))
-            if line == "spanning-tree bpduguard enable":
-                guard_ = True
-        access = "switchport mode access" in lines
-        trunk = "switchport mode trunk" in lines
-        if trunk:
-            carried = frozenset(tagged - {native}) if allowed else portcfg.ALL
+        trunk = "switchport mode trunk" in lines or (
+            "switchport mode access" not in lines and status.get(parse.short_name(long), {}).get("vlan") == "trunk")
+        if not trunk:
+            native, tagged = access, frozenset()
         else:
-            carried = frozenset()
-        out[idx] = portcfg.Port(enabled=enabled, name=name, native=native, tagged=carried,
-                                guard=guard_, stp=True)
+            tagged = portcfg.ALL if allowed is None else frozenset(allowed - {native})
+        out[idx] = portcfg.Port(enabled="shutdown" not in lines, name=name, native=native, tagged=tagged,
+                                guard="spanning-tree bpduguard enable" in lines, stp=True)
     return portcfg.Config(out, frozenset(vlans), priority=priority)
 
 
@@ -243,12 +226,6 @@ class Cisco12Backend(PolledBackend):
         self.port = int(os.environ.get("CISCO12_PORT", "22"))
         self.user, self.password = os.environ["CISCO12_USER"], os.environ["CISCO12_PW"]
         self.switch = Switch(self.host, self.port, self.user, self.password, self.pins)
-        self._missing = set()
-        self._facts = {}
-
-
-    # --- the running config this agent left ----------------------------------------------------------------------
-
 
     # --- the read side -------------------------------------------------------------------------------------------
 
@@ -266,7 +243,15 @@ class Cisco12Backend(PolledBackend):
         ctrs = parse.counters(a["show interfaces counters"])
         errs = parse.counters(a["show interfaces counters errors"])
         table = parse.mac_table(a["show mac address-table"])
-        stp, protocol = parse.spanning_tree(a["show spanning-tree"])
+        stp, _ = parse.spanning_tree(a["show spanning-tree"])
+        # What is behind a link aggregation is shown on its first port with a link, and its spanning tree on each member.
+        for channel, members in parse.channels(a["show etherchannel summary"]).items():
+            shorts = [parse.short_name(m) for m in members]
+            first = next((p for p in shorts if status.get(p, {}).get("status") == "connected"), None)
+            if first:
+                table.setdefault(first, []).extend(table.get(parse.short_name(channel), []))
+            if channel in stp:
+                stp.update((m, stp[channel]) for m in members)
         up, _ = parse.version(a["show version"])
         # The MAC the switch gives its neighbours goes out as service_mac (backend.py, `chassis`). Without it the
         # controller knows the switch only by DEVICE_MAC, and a neighbour that names the real MAC matches another
@@ -276,7 +261,6 @@ class Cisco12Backend(PolledBackend):
         # CDP output of this switch names the neighbour by its MAC address, which the controller needs.
         neighbours = parse.lldp_neighbours(a["show lldp neighbors detail"], self.ports) or \
             parse.cdp_neighbours(a["show cdp neighbors detail"], self.ports)
-        self._facts = self._read_facts(a)
         system = {}
         if up is not None:
             system["uptime"] = up
@@ -292,57 +276,19 @@ class Cisco12Backend(PolledBackend):
         environment = parse.environment(a["show env all"])
         return rows(self.ports, status, ctrs, errs, table, stp), system, neighbours, environment
 
-    def _read_facts(self, answers):
-        """The facts about the switch that the inform does not carry, read once per read cycle.
-
-        They are kept for the operator and for later work: the trunks, the per-port switchport settings, the
-        err-disable reasons and their recovery, the storm control, the port security, the SPAN sessions, the
-        SVIs, the routes, the DHCP pools, the ACLs, the etherchannels and the inventory.
-        """
-        facts = {}
-        facts["trunks"] = parse.trunks(answers["show interfaces trunk"])
-        facts["switchports"] = parse.switchports(answers["show interfaces switchport"])
-        facts["errdisable_detect"] = parse.errdisable_detect(answers["show errdisable detect"])
-        facts["errdisable_recovery"], facts["errdisable_interval"] = \
-            parse.errdisable_recovery(answers["show errdisable recovery"])
-        facts["storm_control"] = parse.storm_control(answers["show storm-control"])
-        facts["port_security"] = parse.port_security(answers["show port-security"])
-        facts["monitor"] = parse.monitor_sessions(answers["show monitor"])
-        facts["ip_interfaces"] = parse.ip_interfaces(answers["show ip interface brief"])
-        facts["routes"] = parse.routes(answers["show ip route"])
-        facts["dhcp_pools"] = parse.dhcp_pools(answers["show ip dhcp pool"])
-        facts["dhcp_bindings"] = parse.dhcp_bindings(answers["show ip dhcp binding"])
-        facts["access_lists"] = parse.access_lists(answers["show ip access-lists"])
-        facts["channels"] = parse.channels(answers["show etherchannel summary"])
-        facts["inventory"] = parse.inventory(answers["show inventory"])
-        facts["stp_mode"], facts["stp_root_vlans"] = parse.stp_summary(answers["show spanning-tree summary"])
-        # LLDP is off on this switch ("% LLDP is not enabled"), so the CDP neighbours are the only ones there
-        # are. The fact is kept: a switch with LLDP off can never show a topology the controller draws.
-        facts["lldp"] = bool(parse.lldp_neighbours(answers["show lldp neighbors detail"], self.ports))
-        facts["cdp"] = bool(parse.cdp_neighbours(answers["show cdp neighbors detail"], self.ports))
-        return facts
-
-    def facts(self):
-        """The facts of the last read cycle. Empty when nothing has been read yet."""
-        return dict(self._facts)
-
     def read_config(self):
         a = self.switch.get(CONFIG)
         status = parse.interfaces_status(a["show interfaces status"])
         self._map(status)
         running = a["show running-config"]
-        stp, _ = parse.spanning_tree(a["show spanning-tree"])
         names, _ = parse.vlans(a["show vlan brief"])
         # The switch's own bridge priority, so that a priority the controller asks for is compared with the
         # one the switch runs and not left out of the comparison.
         priority = parse.stp_priority(a["show spanning-tree"])
-        self._live = read_config(self.ports, running, status, stp, names, priority)
-        return self._live
-
+        return read_config(self.ports, running, status, names, priority)
 
     def push(self, want, live):
         raise AssertionError("the cisco12 backend is read-only")
-
 
     def poe_budget(self):
         """0: the WS-C3750G-24T-S has no PoE (docs/cisco12.md, "PoE")."""
