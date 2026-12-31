@@ -104,6 +104,11 @@ An accepted batch can affect multiple ports, including previously idle ones.
   the saved configuration through the web UI if needed and align the controller before
   archiving the marker. Keep backups private and manage their retention locally.
 
-The shared writer was exercised against a simulated switch. The physical checks covered
-configuration reads and comparison only. Live batch changes, mirroring, failure recovery
-and throughput enforcement still need verification.
+On an unused TL-SG1024DE v2 port, the shared writer applied a native VLAN change,
+tagged membership, forced 10 Mb/s half duplex and an egress limit, then disabled the port
+and restored the original settings. An isolated agent used synthetic controller messages.
+Each step was saved and read back. All 24 ports matched the original managed configuration
+in two subsequent sessions. Binary exports were stable after restoration but differed from
+the pre-test backup in 20 bytes of unknown meaning. No full backup was imported.
+Multi-port writes, mirroring and failure recovery were simulated. Rate enforcement and
+end-to-end provisioning from a live controller remain unverified.
