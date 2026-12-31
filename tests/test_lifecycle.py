@@ -7,6 +7,7 @@ import os
 import stat
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import zlib
@@ -85,6 +86,13 @@ class Backend:
         return r
 
 
+def ConfigApplyClaimed():
+    """State after claim("v2"): cfgversion says v2, but only v1 was applied."""
+    c = lifecycle.ConfigApply({"cfgversion": "v1", "applied_cfg": "v1"})
+    c.claim("v2")
+    return c
+
+
 class CfgversionTest(AgentCase):
     def test_applied_config_is_reported(self):
         self.assertEqual(self.push("v2"), 2)
@@ -136,35 +144,62 @@ class CfgversionTest(AgentCase):
         self.push("v2", b)
         for _ in range(4):
             self.assertEqual(self.push("v2", b), 2)    # the controller repeats the config it has not seen confirmed
-        self.assertEqual((b.calls, self.state["cfgversion"]), (1, "v2"))
+        self.assertEqual((b.calls, self.state["cfgversion"], self.state["applied_cfg"]), (1, "v2", "v2"))
 
-    def test_back_to_the_applied_version_while_another_is_owed_drops_the_owed_one(self):
-        """v2 is refused (the device is still on v1), then the controller sends v1 again: v1 is not pushed again (it
-        is what the device has), and v2 is no longer owed, so the device stops reporting a commit error."""
-        b = Backend(False, True)
+    def test_back_to_the_applied_version_while_another_is_owed_applies_it_again(self):
+        """v2 is refused and some of its lines may be on the device: v1 is applied again to put them back."""
+        b = Backend(True, False, True)
         with mock.patch("time.time", return_value=1000.0):
+            self.assertEqual(self.push("v1", b), 2)     # v1 was applied once, here
             self.assertEqual(self.push("v2", b), 10)
-            self.assertEqual(self.state["pending_cfg"]["cfgversion"], "v2")
             self.assertEqual(self.push("v1", b), 2)
-        self.assertEqual(b.calls, 1)                   # only v2 was ever pushed
-        self.assertEqual(self.state["cfgversion"], "v1")
+        self.assertEqual(b.calls, 3)                    # v1, v2 (refused), v1 again
+        self.assertEqual((self.state["cfgversion"], self.state["applied_cfg"]), ("v1", "v1"))
         self.assertNotIn("pending_cfg", self.state)
         self.assertNotIn("commit_errors", self.inform())
 
-    def test_a_dropped_version_the_controller_wants_again_is_tried_at_once(self):
-        b = Backend(False, True)
-        with mock.patch("time.time", return_value=1000.0):
-            self.push("v2", b)
-            self.push("v1", b)                          # dropped: the controller went back
-            self.push("v2", b)                          # the controller wants v2 again: tried at once, not owed any pause
-        self.assertEqual((b.calls, self.state["cfgversion"]), (2, "v2"))
+    def test_a_version_that_was_only_claimed_is_still_applied(self):
+        """A mgmt_cfg without a config (adoption over inform) sets cfgversion; the system_cfg with the same version
+        must still be applied, not skipped as already applied."""
+        b = Backend(True)
+        dragoman.handle({"_type": "setparam", "cfgversion": "v2", "mgmt_cfg": "cfgversion=v2\n"}, self.state, b)
+        self.assertEqual(self.state["cfgversion"], "v2")
+        self.assertEqual(b.calls, 0)
+        self.assertEqual(self.push("v2", b), 2)
+        self.assertEqual(b.calls, 1)
+        self.assertEqual(self.state["applied_cfg"], "v2")
 
-    def test_due_is_false_for_the_applied_version_and_drops_another_that_is_owed(self):
-        c = lifecycle.ConfigApply({"cfgversion": "v1", "pending_cfg": {"cfgversion": "v2", "error": "x", "tries": 1,
-                                                                          "next_try": 9e9}})
+    def test_going_back_to_the_applied_version_restores_what_the_backend_works_towards(self):
+        """Refuse a port rename (v2), go back to v1, and let the drift check run for 20 minutes: the port keeps v1's
+        name. With v1 skipped, the backend still worked towards v2 and renamed the port at 600 s while the agent
+        reported v1."""
+        from tests.test_portcfg import Fake, cfg
+        from portcfg import Config, Port
+        v1 = Config({1: Port(tagged=frozenset({20, 30})), 2: Port(tagged=frozenset({20, 30}))}, None, True, 32768)
+        with mock.patch.dict(os.environ, {"FIRST_PUSH": "apply"}):
+            b = Fake(self.tmp.name, v1)
+        self.assertEqual(self.push("v1", b, cfg()), 2)
+        b.result = False
+        self.assertEqual(self.push("v2", b, cfg({1: {"name": "RENAMED"}})), 10)
+        self.assertEqual(b.pushed[-1].ports[1].name, "RENAMED")
+        b.live = b.live._replace(ports={**b.live.ports, 1: v1.ports[1]._replace(name="RENAMED")})   # a line of v2 went in
+        b.result = True
+        self.assertEqual(self.push("v1", b, cfg()), 2)
+        self.assertIsNone(b.live.ports[1].name)         # v1 again put it back
+        self.assertNotIn("pending_cfg", self.state)
+        for second in range(60, 1260, 60):
+            with mock.patch("time.time", return_value=time.time() + second):
+                b.tick()
+        self.assertIsNone(b.live.ports[1].name)
+
+    def test_due_is_false_only_for_a_version_applied_and_nothing_owed(self):
+        c = lifecycle.ConfigApply({"cfgversion": "v1", "applied_cfg": "v1"})
         self.assertFalse(c.due("v1"))
-        self.assertIsNone(c.pending)
         self.assertTrue(c.due("v2"))
+        c.done("v2", False, now=1000.0)
+        self.assertTrue(c.due("v1"))                    # v2 is owed: v1 goes on again
+        self.assertFalse(c.due("v2", now=1000.0))       # v2 waits for its pause
+        self.assertTrue(ConfigApplyClaimed().due("v2"))
 
     def test_pause_is_capped(self):
         c = lifecycle.ConfigApply({"cfgversion": "v1"})
