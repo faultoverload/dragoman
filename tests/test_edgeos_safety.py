@@ -28,6 +28,9 @@ import edgeos
 import edgeos_apply as apply_
 import edgeos_cfg as cfg_
 import edgeos_config as cfg
+import edgeos_own as own
+import edgeos_plan as plan_
+import edgeos_record as record_
 import edgeos_seed as seed
 import edgeos_translate as translate
 import tests.test_edgeos_write as write_tests
@@ -164,6 +167,33 @@ class FirewallTest(unittest.TestCase):
         wan_in = commands(translate.translate(parsed(data), FIREWALL), "firewall name WAN_IN")
         self.assertFalse([c for c in wan_in if "state invalid" in c])
 
+    def test_a_zero_is_a_condition_and_not_nothing(self):
+        # `dscp: 0` is "best effort traffic", `icmpType: 0` is an echo reply: written without it, the rule would
+        # accept every packet (every ICMP type), and a rule that is refused with 8 must be refused with 0.
+        for key in ("dscp", "icmpType", "mark", "tcpFlags"):
+            for value in (0, "0"):
+                with self.subTest(key=key, value=value):
+                    data = udapi()
+                    rule_set(data, "WAN_IN")["rules"][0][key] = value
+                    result = translate.translate(parsed(data), FIREWALL)
+                    self.assertEqual(result["changes"], [])
+                    self.assertEqual([item["feature"] for item in result["refused"]], ["firewall"])
+                    self.assertIn(key, result["refused"][0]["reason"])
+
+    def test_a_zero_inside_a_condition_is_one_too(self):
+        data = udapi()
+        rule_set(data, "WAN_IN")["rules"][0]["limit"] = {"burst": 0}
+        result = translate.translate(parsed(data), FIREWALL)
+        self.assertEqual(result["changes"], [])
+        self.assertIn("limit", result["refused"][0]["reason"])
+
+    def test_a_port_forward_with_a_zero_condition_is_refused_too(self):
+        data = udapi()
+        data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest(), dscp=0))
+        result = translate.translate(parsed(data), FORWARDS)
+        self.assertEqual(result["changes"], [])
+        self.assertIn("dscp", result["refused"][0]["reason"])
+
     def test_false_and_empty_values_are_not_conditions(self):
         data = udapi()
         rule = rule_set(data, "WAN_IN")["rules"][2]
@@ -189,8 +219,9 @@ class PortForwardTest(unittest.TestCase):
         self.assertEqual(result["refused"], [])
         names = [item["name"] for item in result["skipped"] if item["feature"] == "port_forwards"]
         self.assertEqual(names, ["Redirect TCP/UDP traffic to port 53", "Redirect TCP/UDP traffic to port 80"])
-        self.assertIn("br0", result["skipped"][0]["reason"])
-        self.assertIn("not on a WAN interface", result["skipped"][0]["reason"])
+        forwards = [item for item in result["skipped"] if item["feature"] == "port_forwards"]
+        self.assertIn("br0", forwards[0]["reason"])
+        self.assertIn("not on a WAN interface", forwards[0]["reason"])
 
     def test_a_rule_with_no_interface_is_not_a_forward_from_the_wan_either(self):
         data = udapi()
@@ -250,7 +281,7 @@ def to_configuration(commands_):
         node = tree
         while words:
             word = words.pop(0)
-            if word in ("name", "rule"):
+            if word in ("name", "rule", "route", "interface-route", "next-hop", "next-hop-interface") and words:
                 node = node.setdefault(f"{word} {words.pop(0)}", {})
             elif len(words) == 1:
                 node[word] = words.pop(0)
@@ -271,39 +302,275 @@ def to_configuration(commands_):
     return "\n".join(render(tree)) + "\n"
 
 
+def record_of(text, directory):
+    """The record after a confirmed push of `text`: what the agent has on the router, as the router has it."""
+    record = record_.Record(directory)
+    objects = [o for o in plan_.router_objects(seed.seed(text))
+               if o["kind"] == "static_route" or own.owns(o["number"], o["description"], o["kind"])]
+    record.replace(list(plan_.FEATURE), objects)
+    return record
+
+
+ALL_FEATURES = {"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_FIREWALL": "1", "EDGEOS_FEATURE_PORT_FORWARDS": "1",
+                "EDGEOS_FEATURE_NAT": "1", "EDGEOS_FEATURE_STATIC_ROUTES": "1"}
+
+
 class NoDriftTest(unittest.TestCase):
-    """A rule the agent wrote is not a difference the next time it pushes the same config."""
+    """An object the agent wrote is not a difference the next time it pushes the same config."""
 
-    def check(self, env, data):
-        result = translate.translate(parsed(data), env)
-        self.assertEqual(result["refused"], [])
-        text = to_configuration(translate.commands_of(result["changes"]))
-        backend = edgeos.EdgeOSBackend.__new__(edgeos.EdgeOSBackend)
-        backend.read_config = lambda: seed.seed(text)
-        owned = backend._owned_objects()
-        self.assertEqual(len(owned), len(result["changes"]), text)
-        return translate.diff(result["changes"], owned)
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
 
-    def test_an_unchanged_firewall_has_no_drift(self):
+    def written(self, env, data):
+        """The router after a push of `data`: its configuration text, and the translator's first result."""
+        first = translate.translate(parsed(data), env)
+        self.assertEqual(first["refused"], [])
+        return to_configuration(translate.commands_of(first["changes"])), first
+
+    def again(self, env, data, text, record=None):
+        return translate.translate(parsed(data), env, running=seed.seed(text), record=record)
+
+    def test_an_unchanged_firewall_is_not_sent_and_is_not_drift(self):
         data = udapi()
         rule_set(data, "WAN_IN")["rules"][2].update({"protocol": "tcp", "destination": {"port": "8000-8010"},
                                                      "source": {"address": "198.18.1.0/27", "port": "1024"}})
-        self.assertEqual(self.check(FIREWALL, data), [])
+        text, first = self.written(FIREWALL, data)
+        result = self.again(FIREWALL, data, text, record_of(text, self.tmp.name))
+        self.assertEqual((result["changes"], result["deletes"], result["drift"]), ([], [], []))
+        self.assertEqual(len(result["unchanged"]), len(first["changes"]))
 
-    def test_an_unchanged_port_forward_has_no_drift_and_no_key_error(self):
+    def test_an_unchanged_port_forward_is_not_sent_and_raises_no_key_error(self):
         data = udapi()
         data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest()))
-        self.assertEqual(self.check(FORWARDS, data), [])
+        text, first = self.written(FORWARDS, data)
+        result = self.again(FORWARDS, data, text, record_of(text, self.tmp.name))
+        self.assertEqual((result["changes"], result["deletes"], result["drift"]), ([], [], []))
+        self.assertEqual(len(result["unchanged"]), 1)
+
+    def test_an_unchanged_firewall_has_no_drift_even_without_a_record(self):
+        text, first = self.written(FIREWALL, udapi())
+        result = self.again(FIREWALL, udapi(), text)
+        self.assertEqual((result["changes"], result["drift"]), ([], []))
+
+    def test_every_object_the_translator_writes_reads_back_as_what_it_asked_for(self):
+        # The round trip of the whole write path: the commands, as the router's configuration, read by the seed, in the
+        # shape the translator compares with. A field the reader does not give back would show as drift on every push.
+        data = udapi()
+        data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest()))
+        data["routes/static"] = [{"destination": "198.19.0.0/24", "nextHop": "198.18.1.2", "distance": 5},
+                                 {"destination": "198.19.1.0/24", "interface": "eth1"}]
+        text, first = self.written(ALL_FEATURES, data)
+        kinds = {plan_.kind_of(c) for c in first["changes"]}
+        self.assertEqual(kinds, {"firewall_rule", "nat_rule", "port_forward", "static_route"})
+        result = self.again(ALL_FEATURES, data, text, record_of(text, self.tmp.name))
+        self.assertEqual((result["changes"], result["deletes"], result["drift"], result["refused"]), ([], [], [], []))
+        self.assertEqual(len(result["unchanged"]), len(first["changes"]))
 
     def test_a_forward_that_was_changed_by_hand_is_drift(self):
         data = udapi()
         data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest()))
-        result = translate.translate(parsed(data), FORWARDS)
-        text = to_configuration(translate.commands_of(result["changes"])).replace("32400", "32401", 1)
-        backend = edgeos.EdgeOSBackend.__new__(edgeos.EdgeOSBackend)
-        backend.read_config = lambda: seed.seed(text)
-        differences = translate.diff(result["changes"], backend._owned_objects())
-        self.assertEqual([d["change"] for d in differences], ["changed"])
+        text, first = self.written(FORWARDS, data)
+        record = record_of(text, self.tmp.name)
+        result = self.again(FORWARDS, data, text.replace("32400", "32401", 1), record)
+        self.assertEqual([d["change"] for d in result["drift"]], ["changed"])
+        self.assertIn("not what the agent wrote last", result["drift"][0]["why"])
+
+    def test_a_forward_the_controller_changed_is_written_over_and_is_not_drift(self):
+        # The case from the review: the target port is changed in UniFi, and the router still has what the agent wrote.
+        data = udapi()
+        data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest()))
+        text, first = self.written(FORWARDS, data)
+        record = record_of(text, self.tmp.name)
+        data["firewall/nat"][-1]["translation"]["port"] = "32410"
+        result = self.again(FORWARDS, data, text, record)
+        self.assertEqual(result["drift"], [])
+        self.assertEqual(len(result["changes"]), 1)
+        commands_ = result["changes"][0].commands
+        self.assertEqual(commands_[0], "delete port-forward rule 5200")
+        self.assertIn("set port-forward rule 5200 forward-to port '32410'", commands_)
+        self.assertEqual(len(result["replaced"]), 1)
+
+    def test_without_a_record_the_same_change_holds_the_push(self):
+        data = udapi()
+        data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest()))
+        text, first = self.written(FORWARDS, data)
+        data["firewall/nat"][-1]["translation"]["port"] = "32410"
+        result = self.again(FORWARDS, data, text)
+        self.assertEqual(len(result["drift"]), 1)
+        self.assertIn("no record", result["drift"][0]["why"])
+
+    def test_a_forward_deleted_in_the_controller_is_deleted_on_the_router(self):
+        data = udapi()
+        data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest()))
+        text, first = self.written(FORWARDS, data)
+        record = record_of(text, self.tmp.name)
+        data["firewall/nat"].pop()
+        result = self.again(FORWARDS, data, text, record)
+        self.assertEqual(result["changes"], [])
+        self.assertEqual([(d["kind"], d["number"]) for d in result["deletes"]], [("port_forward", "5200")])
+        self.assertEqual(result["deletes"][0]["path"], ("port-forward", ("rule", "5200")))
+
+    def test_a_forward_deleted_in_the_middle_shifts_the_ones_after_it_and_deletes_the_last(self):
+        data = udapi()
+        for index, port in enumerate(("80", "443", "8080")):
+            data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest(), id=30 + index, description=f"web {port}",
+                                                                    destination={"port": port},
+                                                                    translation={"address": "192.0.2.7", "port": port}))
+        text, first = self.written(FORWARDS, data)
+        record = record_of(text, self.tmp.name)
+        del data["firewall/nat"][-2]                      # the "443" forward
+        result = self.again(FORWARDS, data, text, record)
+        self.assertEqual(result["drift"], [])
+        self.assertEqual([c.number for c in result["changes"]], ["5201"])
+        self.assertEqual([d["number"] for d in result["deletes"]], ["5202"])
+
+    def test_nothing_is_deleted_from_a_feature_that_was_refused(self):
+        data = udapi()
+        data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest()))
+        text, first = self.written(FORWARDS, data)
+        record = record_of(text, self.tmp.name)
+        data["firewall/nat"][-1]["source"] = {"address": "203.0.113.0/24"}      # a source limit: the feature is refused
+        result = self.again(FORWARDS, data, text, record)
+        self.assertEqual(result["deletes"], [])
+        self.assertEqual([item["feature"] for item in result["refused"]], ["port_forwards"])
+
+    def test_nothing_is_deleted_when_the_controllers_config_has_no_such_section(self):
+        data = udapi()
+        data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest()))
+        text, first = self.written(FORWARDS, data)
+        record = record_of(text, self.tmp.name)
+        del data["firewall/nat"]
+        result = self.again(FORWARDS, data, text, record)
+        self.assertEqual(result["deletes"], [])
+
+    def test_a_feature_that_is_off_is_not_deleted_from(self):
+        data = udapi()
+        data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest()))
+        text, first = self.written(FORWARDS, data)
+        data["firewall/nat"].pop()
+        result = self.again({"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_FIREWALL": "1"}, data, text, record_of(text, self.tmp.name))
+        self.assertEqual(result["deletes"], [])
+
+    def test_an_object_the_operator_made_in_the_agents_range_is_never_deleted(self):
+        data = udapi()
+        text, first = self.written(FORWARDS, data)
+        text += "port-forward {\n    rule 5201 {\n        description hand\n        protocol tcp\n        original-port 1\n    }\n}\n"
+        result = self.again(FORWARDS, data, text, record_of(text, self.tmp.name))
+        self.assertEqual(result["deletes"], [])
+
+    def test_an_object_that_was_changed_by_hand_is_not_deleted_either(self):
+        data = udapi()
+        data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest()))
+        text, first = self.written(FORWARDS, data)
+        record = record_of(text, self.tmp.name)
+        data["firewall/nat"].pop()
+        result = self.again(FORWARDS, data, text.replace("32400", "32401", 1), record)
+        self.assertEqual(result["deletes"], [])
+        self.assertEqual(len(result["drift"]), 1)
+        self.assertIn("no longer has it", result["drift"][0]["why"])
+
+    def test_the_same_number_in_two_rule_sets_is_two_objects(self):
+        # WAN_IN and WAN_LOCAL both number from 5000: a change by hand in WAN_IN is seen, wherever WAN_LOCAL is listed.
+        text, first = self.written(FIREWALL, udapi())
+        record = record_of(text, self.tmp.name)
+        hand = text.replace("rule 5001 {\n            action drop", "rule 5001 {\n            action accept", 1)
+        self.assertNotEqual(hand, text)
+        result = self.again(FIREWALL, udapi(), hand, record)
+        self.assertEqual([(d["kind"], d["scope"], d["number"]) for d in result["drift"]],
+                         [("firewall_rule", "WAN_IN", "5001")])
+        # and the same change in WAN_LOCAL is another object
+        local = text.replace("name WAN_LOCAL {\n        rule 5000 {\n            action accept",
+                             "name WAN_LOCAL {\n        rule 5000 {\n            action drop", 1)
+        self.assertNotEqual(local, text)
+        result = self.again(FIREWALL, udapi(), local, record)
+        self.assertEqual([(d["scope"], d["number"]) for d in result["drift"]], [("WAN_LOCAL", "5000")])
+
+    def test_a_firewall_rule_the_controller_dropped_a_condition_of_is_replaced_whole(self):
+        data = udapi()
+        rule = next(r for r in rule_set(data, "WAN_IN")["rules"] if r.get("description") == "[WAN_IN]Block All Other Traffic")
+        rule.update({"protocol": "tcp", "destination": {"port": "8000-8010"}})
+        text, first = self.written(FIREWALL, data)
+        record = record_of(text, self.tmp.name)
+        rule.update({"protocol": "all", "destination": {}})
+        result = self.again(FIREWALL, data, text, record)
+        self.assertEqual(result["drift"], [])
+        self.assertEqual(len(result["changes"]), 1)
+        self.assertEqual(result["changes"][0].commands[0], "delete firewall name WAN_IN rule 5002")
+        self.assertFalse([c for c in result["changes"][0].commands if "destination port" in c])
+
+
+class StaticRouteOwnershipTest(unittest.TestCase):
+    """A static route has no tag: the record is what says which routes are the agent's."""
+
+    ROUTES = [{"destination": "198.19.0.0/24", "nextHop": "198.18.1.2", "distance": 5}]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = {"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_STATIC_ROUTES": "1"}
+
+    def data(self, routes):
+        data = udapi()
+        data["routes/static"] = copy.deepcopy(routes)
+        return data
+
+    def router(self, routes):
+        first = translate.translate(parsed(self.data(routes)), self.env)
+        self.assertEqual(first["refused"], [])
+        return to_configuration(translate.commands_of(first["changes"]))
+
+    def again(self, routes, text, record=None):
+        return translate.translate(parsed(self.data(routes)), self.env, running=seed.seed(text), record=record)
+
+    def test_a_route_the_router_has_and_the_record_does_not_is_the_routers_own(self):
+        text = self.router(self.ROUTES)
+        result = self.again(self.ROUTES, text)                  # no record: the agent cannot show it wrote it
+        self.assertEqual(result["changes"], [])
+        self.assertEqual([(item["feature"], item["kind"]) for item in result["refused"]], [("static_routes", "foreign")])
+        self.assertIn("did not write", result["refused"][0]["reason"])
+        self.assertEqual(result["deletes"], [])
+
+    def test_a_route_that_is_not_wanted_and_is_not_in_the_record_is_never_deleted(self):
+        text = self.router(self.ROUTES)
+        result = self.again([], text, record_of(text, self.tmp.name) if False else record_.Record(self.tmp.name))
+        self.assertEqual(result["deletes"], [])
+
+    def test_a_route_in_the_record_that_is_unchanged_is_not_sent(self):
+        text = self.router(self.ROUTES)
+        result = self.again(self.ROUTES, text, record_of(text, self.tmp.name))
+        self.assertEqual((result["changes"], result["deletes"], result["drift"], result["refused"]), ([], [], [], []))
+
+    def test_a_route_the_controller_changed_is_replaced(self):
+        text = self.router(self.ROUTES)
+        record = record_of(text, self.tmp.name)
+        result = self.again([{**self.ROUTES[0], "nextHop": "198.18.1.3"}], text, record)
+        self.assertEqual(result["drift"], [])
+        commands_ = result["changes"][0].commands
+        self.assertEqual(commands_[0], "delete protocols static route 198.19.0.0/24")
+        self.assertIn("next-hop '198.18.1.3'", commands_[1])
+
+    def test_a_route_the_controller_dropped_is_deleted(self):
+        text = self.router(self.ROUTES)
+        result = self.again([], text, record_of(text, self.tmp.name))
+        self.assertEqual([d["path"] for d in result["deletes"]], [("protocols", "static", ("route", "198.19.0.0/24"))])
+
+    def test_a_route_changed_by_hand_is_drift_and_is_not_deleted(self):
+        text = self.router(self.ROUTES)
+        record = record_of(text, self.tmp.name)
+        result = self.again([], text.replace("198.18.1.2", "198.18.1.9"), record)
+        self.assertEqual(result["deletes"], [])
+        self.assertEqual(len(result["drift"]), 1)
+
+    def test_the_default_route_is_never_deleted_whatever_the_record_says(self):
+        first = translate.translate(parsed(self.data(self.ROUTES)), self.env)
+        text = to_configuration(translate.commands_of(first["changes"])
+                                + ["set protocols static route 0.0.0.0/0 next-hop 198.18.1.254"])
+        record = record_of(text, self.tmp.name)
+        self.assertTrue(record.has("static_route", "", "0.0.0.0/0"))
+        result = self.again([], text, record)
+        self.assertEqual([d["number"] for d in result["deletes"]], ["198.19.0.0/24"])
+        self.assertEqual([item["kind"] for item in result["refused"]], ["lock-out"])
 
 
 class BeforeTheChangeTest(unittest.TestCase):
@@ -317,7 +584,7 @@ class BeforeTheChangeTest(unittest.TestCase):
         "ping -c 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
         "host -W 5": ("a.root-servers.net has address 198.41.0.4", "", 0),
     }
-    CHANGE = [translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]
+    CHANGE = [write_tests.ALLOWED]
 
     def test_a_gateway_that_does_not_answer_means_nothing_is_armed(self):
         asked = []
@@ -327,7 +594,7 @@ class BeforeTheChangeTest(unittest.TestCase):
             asyncio.run(applier.apply(self.CHANGE))
         self.assertIn("before it", str(caught.exception))
         self.assertIn("198.18.1.254", str(caught.exception))
-        self.assertFalse([c for c in asked if "commit-confirm" in c or "set a b c" in c], asked)
+        self.assertFalse([c for c in asked if "commit-confirm" in c or "port-forward rule 5200" in c], asked)
 
     def test_a_resolver_that_does_not_answer_means_nothing_is_armed(self):
         asked = []
@@ -367,21 +634,19 @@ class BeforeTheChangeTest(unittest.TestCase):
                 apply_.Applier(None, dns_name=bad)
 
 
-class AfterARevertTest(unittest.TestCase):
-    """A change the router reverted is not sent again."""
+class PushFixture(unittest.TestCase):
+    """A backend with its files in a temporary state directory and an applier that says what it is told to."""
 
     class Backend(edgeos.EdgeOSBackend):
+        _last = 1e18                       # tick() does not read the router
+
         def __init__(self, state_dir):
             self.host = "198.18.1.1"
-            self._reverted_path = os.path.join(state_dir, "edgeos-reverted.json")
-            self._reverted = self._load_reverted()
+            self._state_files(state_dir)
             self.state_dir = state_dir
 
         def _write_session(self):
             raise AssertionError("no session is opened: the applier is faked")
-
-        def _owned_objects(self, current=None):
-            return []
 
         def read_config(self):
             with open(os.path.join(os.path.dirname(__file__), "fixtures", "edgeos", "show-configuration.txt")) as fh:
@@ -405,9 +670,15 @@ class AfterARevertTest(unittest.TestCase):
             def __init__(inner, factory, **kwargs):
                 inner.kwargs = kwargs
 
-            async def apply(inner, changes):
-                self.sent.append([c for change in changes for c in change.commands])
+            async def apply(inner, changes, deletes=(), journal=None):
+                commands = [c for change in changes for c in change.commands]
+                commands += [apply_.delete_command(path) for path in deletes]
+                if journal is not None:
+                    journal.begin(commands, 5)
+                self.sent.append(commands)
                 outcome = outcomes.pop(0)
+                if isinstance(outcome, apply_.ApplyRefused) and journal is not None:
+                    journal.settle()            # the script said it stopped before the commit
                 if isinstance(outcome, Exception):
                     raise outcome
                 return outcome
@@ -434,6 +705,11 @@ class AfterARevertTest(unittest.TestCase):
     def not_confirmed(self):
         return apply_.NotConfirmed("the change was committed but not confirmed: the router did not reach its gateway",
                                    [{"check": "wan_gateway_ping", "ok": False, "detail": "no gateway"}])
+
+
+
+class AfterARevertTest(PushFixture):
+    """A change the router reverted is not sent again."""
 
     def test_the_same_commands_are_not_sent_again_after_a_revert(self):
         backend = self.Backend(self.tmp.name)
@@ -494,8 +770,8 @@ class AfterARevertTest(unittest.TestCase):
                 seen.append(kwargs)
                 super().__init__(factory, **kwargs)
 
-            async def apply(inner, changes):
-                return AfterARevertTest.CONFIRMED
+            async def apply(inner, changes, deletes=(), journal=None):
+                return PushFixture.CONFIRMED
 
         self.outcomes.append(self.CONFIRMED)
         with mock.patch.object(edgeos.apply_, "Applier", Spy):
@@ -620,16 +896,16 @@ class ExistingObjectsTest(unittest.TestCase):
         self.assertIn("set service nat rule 5100 type 'masquerade'", translate.commands_of(result["changes"]))
 
 
-class UnreadableRouterTest(AfterARevertTest):
+class UnreadableRouterTest(PushFixture):
     """A push is made against a router whose configuration was read, and not otherwise."""
 
     ENV = {"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_FIREWALL": "1"}
 
-    class Unreadable(AfterARevertTest.Backend):
+    class Unreadable(PushFixture.Backend):
         def read_config(self):
             return None
 
-    class NoManagement(AfterARevertTest.Backend):
+    class NoManagement(PushFixture.Backend):
         def read_config(self):
             with open(CAPTURE) as fh:
                 current = seed.seed(fh.read().replace("address 198.18.1.", "address 198.18.9."))
@@ -663,29 +939,20 @@ class UnreadableRouterTest(AfterARevertTest):
         self.assertIn("could not be read or parsed", backend.last_push["unchecked"])
         self.assertEqual(self.sent, [])
 
-    def test_the_drift_check_does_not_pass_on_an_unreadable_router(self):
-        backend = self.Unreadable(self.tmp.name)
-        with self.assertRaises(RuntimeError):
-            edgeos.EdgeOSBackend._owned_objects(backend, None)
-
-    def test_a_readable_router_is_read_once_for_the_whole_push(self):
+    def test_a_readable_router_is_read_once_to_check_the_push_and_once_to_read_back_what_it_did(self):
         reads = []
 
-        class Counting(AfterARevertTest.Backend):
+        class Counting(PushFixture.Backend):
             def read_config(inner):
                 reads.append(True)
                 return super().read_config()
 
-            def _owned_objects(inner, current=None):
-                assert current is not None, "the drift check must use the configuration the push was checked with"
-                return []
-
         self.outcomes.append(self.CONFIRMED)
         self.assertTrue(self.push(Counting(self.tmp.name), self.cfg()))
-        self.assertEqual(len(reads), 1)
+        self.assertEqual(len(reads), 2)
 
     def test_what_is_on_the_router_is_what_the_push_is_checked_against(self):
-        class Crowded(AfterARevertTest.Backend):
+        class Crowded(PushFixture.Backend):
             def read_config(inner):
                 current = super().read_config()
                 wan_in = next(r for r in current["firewall"]["rulesets"] if r["name"] == "WAN_IN")
@@ -694,9 +961,66 @@ class UnreadableRouterTest(AfterARevertTest):
 
         backend = Crowded(self.tmp.name)
         self.outcomes.append(self.CONFIRMED)
-        self.assertTrue(self.push(backend, self.cfg()))          # nothing to write: the firewall was refused
+        # nothing was written (the firewall was refused), and a push with a refused part is not a push that worked
+        self.assertFalse(self.push(backend, self.cfg()))
         self.assertEqual(self.sent, [])
         self.assertIn("rule 5000 in WAN_IN", " ".join(r["reason"] for r in backend.last_push["refused"]))
+
+
+class SecondWanAndOtherRuleSetsTest(unittest.TestCase):
+    """The router has one WAN and two rule sets the agent writes; what the controller has beyond that is listed."""
+
+    def test_a_forward_on_the_second_wan_is_skipped_and_not_written_on_the_first(self):
+        data = udapi()
+        data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest(), id=21, description="Plex on WAN2",
+                                                                inInterface={"id": "eth4"}))
+        result = translate.translate(parsed(data), FORWARDS)
+        self.assertEqual(result["changes"], [])
+        self.assertEqual(result["refused"], [])
+        names = {item["name"]: item["reason"] for item in result["skipped"] if item["feature"] == "port_forwards"}
+        self.assertIn("a second WAN", names["Plex on WAN2"])
+        self.assertIn("eth4", names["Plex on WAN2"])
+
+    def test_a_forward_on_the_first_wan_is_still_written_next_to_it(self):
+        data = udapi()
+        data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest(), id=21, description="Plex on WAN2",
+                                                                inInterface={"id": "eth4"}))
+        data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest(), id=22, description="Plex"))
+        result = translate.translate(parsed(data), FORWARDS)
+        self.assertEqual([c.description for c in result["changes"]], ["dragoman: Plex"])
+
+    def test_the_masquerade_is_the_first_wans_not_the_last(self):
+        config = parsed(udapi())
+        self.assertEqual(config["nat"], {"masquerade": True, "interface": "eth0"})
+        self.assertEqual(config["controller_wan"], "eth0")
+        self.assertEqual(config["wans"], ["eth0", "eth4"])
+        reasons = [item["reason"] for item in config["skipped"] if item["feature"] == "nat"]
+        self.assertTrue(any("a masquerade on eth4, a second WAN" in reason for reason in reasons), reasons)
+
+    def test_a_rule_an_operator_made_in_lan_in_is_listed_as_skipped(self):
+        data = udapi()
+        rule_set(data, "LAN_IN")["rules"].insert(0, {"id": 60050, "description": "Block the kids' network",
+                                                      "target": "DROP", "protocol": "all", "enabled": True,
+                                                      "source": {"address": "192.0.2.64/26"}})
+        result = translate.translate(parsed(data), FIREWALL)
+        skipped = {item["name"]: item["reason"] for item in result["skipped"] if item["feature"] == "firewall"}
+        self.assertIn("Block the kids' network", skipped)
+        self.assertIn("LAN_IN", skipped["Block the kids' network"])
+        self.assertIn("not on the router", skipped["Block the kids' network"])
+        self.assertFalse([c for c in translate.commands_of(result["changes"]) if "LAN_IN" in c])
+
+    def test_the_controllers_own_rules_and_chains_are_not_listed(self):
+        names = [item["name"] for item in parsed(udapi())["skipped"] if item["feature"] == "firewall"]
+        for builtin in ("LAN_IN", "LAN_OUT", "WAN_OUT", "WAN_LOCAL jump", "Allow Network", "reject outgoing"):
+            self.assertFalse([name for name in names if builtin in name], (builtin, names))
+        # the IPv6-only rules of WAN_IN and WAN_LOCAL are listed by their own reason, as before
+        self.assertTrue(all("v6" in name.lower() for name in names), names)
+
+    def test_a_disabled_rule_in_another_rule_set_is_not_listed(self):
+        data = udapi()
+        rule_set(data, "LAN_IN")["rules"].insert(0, {"id": 60051, "description": "Old rule", "target": "DROP",
+                                                      "enabled": False})
+        self.assertFalse([i for i in parsed(data)["skipped"] if i["name"] == "Old rule"])
 
 
 class ParserTest(unittest.TestCase):

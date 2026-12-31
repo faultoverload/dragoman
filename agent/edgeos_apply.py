@@ -66,6 +66,8 @@ import time
 
 import asyncssh
 
+import edgeos_access as access_
+
 log = logging.getLogger("dragoman.edgeos.apply")
 
 # The wrapper the EdgeOS transaction is run with.
@@ -128,6 +130,15 @@ def _ping_received(output):
 
 class ApplyRefused(Exception):
     """The push was not made. The reason says why."""
+
+
+class OutcomeUnknown(Exception):
+    """The transaction was sent and the agent does not know how it ended.
+
+    The connection was lost, or the router did not answer, while the script ran or while the confirm was sent: the
+    commit may have happened, and the router may be waiting for its confirm or about to revert. It is not "nothing was
+    committed", and the same push is not sent again until the router has settled (agent/edgeos_record.py, `Pending`).
+    """
 
 
 class NotConfirmed(Exception):
@@ -437,11 +448,13 @@ class Applier:
                            "detail": f"the lookup could not be run: {exc or type(exc).__name__}"})
         return checks
 
-    async def apply(self, changes, deletes=()):
+    async def apply(self, changes, deletes=(), journal=None):
         """The whole apply: the change, the commit-confirm, the verification, the confirm and the save.
 
         `changes` is the list of the translator's Change objects and `deletes` the list of the paths to
-        delete (the agent's own objects that are no longer wanted).
+        delete (the agent's own objects that are no longer wanted). `journal` writes the push down before it is sent
+        (`begin(commands, minutes)`, False when it cannot) and off again when the script says nothing was committed
+        (`settle()`); a push whose answer was lost stays written down (OutcomeUnknown).
 
         The result is a dict: what was done, the checks, and whether the change was confirmed and
         saved. A failure raises: NotConfirmed when the change was committed but not confirmed (the
@@ -455,6 +468,12 @@ class Applier:
             commands.extend(change.commands)
         for path in deletes:
             commands.append(delete_command(path))
+        # The write allow-list is enforced on what is sent: every line must be a `set` or `delete` of a part of the
+        # configuration the agent may touch (agent/edgeos_access.py, WRITE_PATHS), whatever built it.
+        outside = [command for command in commands if not access_.command_writable(command)]
+        if outside:
+            raise ApplyRefused(f"{len(outside)} command(s) are not on the write allow-list, so nothing was sent: "
+                               f"{outside[0][:120]!r}")
         # Nothing is armed before the router says it is safe to: no revert pending, and the saved configuration
         # is the running one (the revert is a reboot into the saved configuration).
         try:
@@ -478,17 +497,43 @@ class Applier:
                                "was sent (the router would be reverted by its own timer): "
                                + "; ".join(check["detail"] for check in failing))
         script = wrapper_script(commands, self.minutes)
-        started = _now()
         log.info("edgeos: %d command(s) in one armed commit, the router reverts in %d minutes unless confirmed",
                  len(commands), self.minutes)
+        # The push is written down BEFORE it is sent: a connection that is lost while the script runs can come after the
+        # commit, and then the agent has to know a push is out there. It is written off again when the script says it
+        # stopped before the commit, and by the caller when the push is confirmed or has been reverted.
+        if journal is not None and not journal.begin(commands, self.minutes):
+            raise ApplyRefused("the push could not be written down before it was sent, so it was not sent")
+        started = _now()
         try:
-            async with self.session_factory() as session:
-                out, err, status = await self._run_script(session, script)
+            session_cm = self.session_factory()
+            session = await session_cm.__aenter__()
         except Exception as exc:
+            # The login did not open: nothing was sent.
+            if journal is not None:
+                journal.settle()
             raise ApplyRefused(f"the transaction could not be started: {exc or type(exc).__name__}") from None
+        try:
+            out, err, status = await self._run_script(session, script)
+        except Exception as exc:
+            # Sent, and no answer: the script may have committed. This is not "nothing was committed".
+            raise OutcomeUnknown(f"the transaction was sent and the connection failed before the answer "
+                                 f"({exc or type(exc).__name__}): the router may have committed it") from None
+        finally:
+            try:
+                await session_cm.__aexit__(None, None, None)
+            except Exception:                       # noqa: BLE001 - closing a lost connection
+                pass
         if status != 0:
-            # The transaction was ended by the guard in the script: nothing was committed.
-            raise ApplyRefused(f"the router refused the change ({_TRANSACTION_EXIT.get(status, f'status {status}')}): "
+            if status not in _TRANSACTION_EXIT:
+                # Not a status the script gives: the shell or the connection ended it, and how far it got is not known.
+                raise OutcomeUnknown(f"the transaction ended with status {status}, which the script does not give: "
+                                     f"the router may have committed it ({(err or out or '').strip()[:200]})")
+            # The transaction was ended by the guard in the script: nothing was committed (a refused commit took the
+            # timer off again).
+            if journal is not None:
+                journal.settle()
+            raise ApplyRefused(f"the router refused the change ({_TRANSACTION_EXIT[status]}): "
                                f"{(err or out or '').strip()[:300]}")
         # The change is committed now, and the router will undo it in `minutes` unless it is confirmed.
         checks = []
@@ -521,9 +566,11 @@ class Applier:
             async with self.session_factory() as session:
                 out, err, status = await session.run(confirm_script(), timeout=COMMIT_TIMEOUT)
         except Exception as exc:
-            raise NotConfirmed(f"the change was committed but the confirm could not be sent: "
-                               f"{exc or type(exc).__name__}; the router goes back to the configuration it had "
-                               f"in {self.minutes} minutes.", checks) from None
+            # The confirm may have arrived: the router has the change and the agent was not told, or it has not and
+            # reverts. Which one is only known when the router has settled.
+            raise OutcomeUnknown(f"the change was committed and the confirm may or may not have arrived "
+                                 f"({exc or type(exc).__name__}): the router keeps the change if it did, and goes "
+                                 f"back to the configuration it had in {self.minutes} minutes if it did not") from None
         if status != 0:
             raise NotConfirmed(f"the change was committed but the router refused the confirm "
                                f"(status {status}); the router goes back to the configuration it had in "

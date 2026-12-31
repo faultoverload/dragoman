@@ -39,6 +39,12 @@ import edgeos_own as own
 import edgeos_seed as seed
 import edgeos_translate as translate
 
+
+# A change the write allow-list lets through (the Applier is given real commands, as the translator makes them).
+ALLOWED = translate.Change("port_forward", ("port-forward", ("rule", "5200")), {"description": "dragoman: x"},
+                           ["set port-forward rule 5200 description 'dragoman: x'"], number="5200",
+                           description="dragoman: x", feature="port_forwards")
+
 # The flags of every feature, so a test can turn one on without naming the others.
 ALL_ON = {name["env"]: "1" for name in flags.FEATURES.values()}
 
@@ -181,39 +187,6 @@ class OwnershipTest(unittest.TestCase):
     def test_the_numbers_run_out_before_the_agents_range_does(self):
         with self.assertRaises(ValueError):
             own.number_for("firewall_rule", 9999)
-
-    def test_a_drift_is_reported(self):
-        running = [{"kind": "firewall_rule", "number": "5000", "description": "dragoman: mine",
-                    "fields": {"action": "accept"}}]
-        wanted = [{"kind": "firewall_rule", "number": "5000", "description": "dragoman: mine",
-                   "fields": {"action": "drop"}}]
-        differences = own.drift(running, wanted)
-        self.assertEqual(len(differences), 1)
-        self.assertEqual(differences[0]["change"], "changed")
-        self.assertEqual(differences[0]["fields"]["action"], ("accept", "drop"))
-
-    def test_a_missing_object_is_a_drift(self):
-        wanted = [{"kind": "firewall_rule", "number": "5000", "description": "dragoman: mine",
-                   "fields": {"action": "accept"}}]
-        differences = own.drift([], wanted)
-        self.assertEqual(differences[0]["change"], "missing")
-
-    def test_no_drift_when_the_router_already_runs_what_the_agent_wants(self):
-        item = [{"kind": "firewall_rule", "number": "5000", "description": "dragoman: mine",
-                 "fields": {"action": "accept"}}]
-        self.assertEqual(own.drift(item, item), [])
-
-    def test_a_drift_blocks_the_push(self):
-        differences = [{"kind": "firewall_rule", "number": "5000", "change": "changed"}]
-        with self.assertRaises(own.Drift):
-            own.check_drift(differences)
-
-    def test_the_owner_may_override_the_drift(self):
-        differences = [{"kind": "firewall_rule", "number": "5000", "change": "changed"}]
-        self.assertFalse(own.check_drift(differences, override=True))
-
-    def test_no_drift_blocks_nothing(self):
-        self.assertFalse(own.check_drift([]))
 
 
 class GuardTest(unittest.TestCase):
@@ -419,23 +392,6 @@ class TranslatorTest(unittest.TestCase):
         result = translate.translate(CONFIG, env())
         self.assertIn("dpi", result["unsupported"])
         self.assertIn("unsupported by hardware/OS", result["unsupported"]["dpi"]["reason"])
-
-    def test_the_diff_is_empty_when_the_router_already_runs_what_is_wanted(self):
-        result = translate.translate(CONFIG, env())
-        running = [{"kind": c.kind, "number": c.number, "description": c.description,
-                    "fields": c.fields} for c in result["changes"]]
-        self.assertEqual(translate.diff(result["changes"], running), [])
-
-    def test_the_diff_reports_a_hand_made_change(self):
-        result = translate.translate(CONFIG, {"EDGEOS_FEATURE_FIREWALL": "1"})
-        change = result["changes"][0]
-        running = [{"kind": change.kind, "number": change.number, "description": change.description,
-                    "fields": {"action": "drop"}}]
-        differences = translate.diff(result["changes"], running)
-        self.assertEqual(differences[0]["change"], "changed")
-        with self.assertRaises(own.Drift):
-            translate.check_drift(differences)
-        self.assertFalse(translate.check_drift(differences, override=True))
 
 
 HOSTILE = ("Kid's LAN", "x'; touch {marker} #", "a\"b $(touch {marker}) `touch {marker}`", "line\nbreak; touch {marker}")
@@ -775,7 +731,7 @@ class ApplyTest(unittest.TestCase):
             "no revert is scheduled": ("", "", 0),
         }
         applier = apply_.Applier(self._factory(answers, asked), gateway="198.18.1.254")
-        result = asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+        result = asyncio.run(applier.apply([ALLOWED]))
         self.assertTrue(result["changed"])
         self.assertTrue(result["confirmed"])
         self.assertFalse(result["saved"])
@@ -816,7 +772,7 @@ class ApplyTest(unittest.TestCase):
 
         applier = apply_.Applier(factory, gateway="198.18.1.254")
         with self.assertRaises(apply_.NotConfirmed) as caught:
-            asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+            asyncio.run(applier.apply([ALLOWED]))
         self.assertIn("not confirmed", str(caught.exception))
         # The checks say which one failed.
         failed = [check for check in caught.exception.checks if check["ok"] is False]
@@ -833,7 +789,7 @@ class ApplyTest(unittest.TestCase):
         after = {"ping -c 3": ("100% packet loss", "", 1)}
         applier = apply_.Applier(self._factory(answers, asked, after), gateway="198.18.1.254")
         with self.assertRaises(apply_.NotConfirmed):
-            asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+            asyncio.run(applier.apply([ALLOWED]))
         self.assertFalse(any("no revert is scheduled" in command for command in asked))
 
     def test_a_failed_dns_lookup_is_not_confirmed(self):
@@ -846,7 +802,7 @@ class ApplyTest(unittest.TestCase):
         after = {"host -W 5": ("Host a.root-servers.net not found: 3(NXDOMAIN)", "", 1)}
         applier = apply_.Applier(self._factory(answers, asked, after), gateway="198.18.1.254")
         with self.assertRaises(apply_.NotConfirmed):
-            asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+            asyncio.run(applier.apply([ALLOWED]))
         self.assertFalse(any("no revert is scheduled" in command for command in asked))
 
     # --- what the review of 2026-12-25 found --------------------------------------------------------------
@@ -863,7 +819,7 @@ class ApplyTest(unittest.TestCase):
         answers = {"cw begin": ("", "commit-confirm: unknown command", 3)}
         applier = apply_.Applier(self._factory(answers), gateway="198.18.1.254")
         with self.assertRaises(apply_.ApplyRefused):
-            asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+            asyncio.run(applier.apply([ALLOWED]))
 
     def test_the_ping_is_read_from_the_real_summary_line(self):
         real = ("PING 198.18.1.254 (198.18.1.254) 56(84) bytes of data.\n64 bytes from 198.18.1.254: icmp_seq=1 ttl=64 "
@@ -880,7 +836,7 @@ class ApplyTest(unittest.TestCase):
             "host -W 5": ("a.root-servers.net has address 198.41.0.4", "", 0),
         }
         applier = apply_.Applier(self._factory(answers), gateway="198.18.1.254")
-        result = asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+        result = asyncio.run(applier.apply([ALLOWED]))
         self.assertTrue(result["confirmed"])
 
     def test_a_ping_that_got_nothing_back_is_not_confirmed(self):
@@ -892,7 +848,7 @@ class ApplyTest(unittest.TestCase):
         after = {"ping -c 3": ("3 packets transmitted, 0 received, 100% packet loss", "", 0)}
         applier = apply_.Applier(self._factory(answers, after=after), gateway="198.18.1.254", tries=1)
         with self.assertRaises(apply_.NotConfirmed):
-            asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+            asyncio.run(applier.apply([ALLOWED]))
 
     def test_a_confirm_that_would_come_after_the_routers_own_timer_is_not_sent(self):
         asked = []
@@ -905,14 +861,14 @@ class ApplyTest(unittest.TestCase):
         clock = iter([0.0, 400.0, 400.0, 400.0, 400.0])
         with mock.patch.object(apply_, "_now", lambda: next(clock)):
             with self.assertRaises(apply_.NotConfirmed):
-                asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+                asyncio.run(applier.apply([ALLOWED]))
         self.assertFalse(any("no revert is scheduled" in command for command in asked))
 
     def test_a_refused_transaction_is_not_committed(self):
         answers = {"cw begin": ("", "Error: the transaction was refused", 2)}
         applier = apply_.Applier(self._factory(answers))
         with self.assertRaises(apply_.ApplyRefused):
-            asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+            asyncio.run(applier.apply([ALLOWED]))
 
     def test_the_report_says_what_was_checked(self):
         asked = []
@@ -922,7 +878,7 @@ class ApplyTest(unittest.TestCase):
             "host -W 5": ("a.root-servers.net has address 198.41.0.4", "", 0),
         }
         applier = apply_.Applier(self._factory(answers, asked), gateway="198.18.1.254")
-        result = asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+        result = asyncio.run(applier.apply([ALLOWED]))
         report = apply_.report(result)
         self.assertTrue(report["confirmed"])
         self.assertEqual(len(report["checks"]), 3)
@@ -1146,7 +1102,7 @@ class ScriptRunTest(unittest.TestCase):
 
         applier = apply_.Applier(Fake, gateway="198.18.1.254")
         with self.assertRaises(apply_.ApplyRefused) as caught:
-            asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
+            asyncio.run(applier.apply([ALLOWED]))
         self.assertIn("saved", str(caught.exception))
         self.assertEqual(len(asked), 1, "only the precheck ran: nothing was armed or committed")
 

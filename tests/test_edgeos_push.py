@@ -334,11 +334,10 @@ class BackendApplyTest(unittest.TestCase):
             def __init__(self, factory, **kwargs):
                 opened.append(True)
 
-            async def apply(self, changes):
+            async def apply(self, changes, deletes=(), journal=None):
                 return {"changed": True, "confirmed": True, "saved": False, "checks": [],
                         "commands": [], "reason": "committed and confirmed"}
 
-        backend._owned_objects = lambda current=None: []
         with mock.patch.dict(os.environ, {"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_NAT": "1"}, clear=False):
             with mock.patch.object(edgeos.apply_, "Applier", FakeApplier):
                 self.assertTrue(backend.apply(system_cfg()))

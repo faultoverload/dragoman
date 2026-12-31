@@ -25,10 +25,12 @@ Both marks are needed, and they are used together:
     deletes one.
 
 **Drift.** A change somebody made by hand to an object the agent owns is drift: the object the agent
-wrote is not the object that is there now. The agent does not silently write over it. The push stops
-and says so, and the operator decides: either the agent's value is written back, or the hand-made value is
-adopted and the agent's record is changed to match. Only an explicit override (`OVERRIDE=1`) lets the
-agent write over a drifted object, and the override is recorded in the push's report.
+wrote (agent/edgeos_record.py keeps what it last wrote) is not the object that is there now. The agent does
+not silently write over it. The push stops and says so (agent/edgeos_plan.py), and the operator decides:
+either the agent's value is written back, or the hand-made value is adopted in the controller. Only an
+explicit override (`EDGEOS_OVERRIDE=1`) lets the agent write over a drifted object, and the override is recorded
+in the push's report. Without a record the agent cannot tell a change in the controller from a change by hand,
+and holds the push on either.
 
 The first run is a read-only seed (agent/edgeos_seed.py): the router's own objects are imported into the
 controller's view and are all marked as the router's. Nothing is pushed until the operator turns a
@@ -51,10 +53,6 @@ OWNED_TO = 9999
 
 class NotOwned(ValueError):
     """An object that is not the agent's own, which the agent may not write or delete."""
-
-
-class Drift(ValueError):
-    """An object the agent owns was changed by hand, and the push is held until the operator decides."""
 
 
 def _number(name):
@@ -152,50 +150,7 @@ OWNED_PATHS = {
 }
 
 
-# --- drift ----------------------------------------------------------------------------------------------------
 
-def drift(items, wanted):
-    """The differences between the agent's own objects and what it wants them to be.
-
-    `items` is the list of the agent's own objects as they are on the router now: a list of dicts with
-    `kind`, `number`, `description` and `fields` (a dict of the field -> value). `wanted` is the same
-    shape: what the agent wants them to be.
-
-    The result is a list of differences: each one says what changed, what it is now and what it should
-    be. An object that is missing from the router is a difference too ("missing"), and an object on the
-    router that the agent does not want is one the agent would delete.
-
-    Only the agent's own objects are looked at: a foreign object is never in `items`, because the
-    agent's own reading of the router filters them out first (owned_objects()).
-    """
-    now = {(item["kind"], str(item["number"])): item for item in items}
-    want = {(item["kind"], str(item["number"])): item for item in wanted}
-    out = []
-    for key in sorted(set(now) | set(want)):
-        kind, number = key
-        here = now.get(key)
-        there = want.get(key)
-        if here is None:
-            out.append({"kind": kind, "number": number, "change": "missing",
-                        "have": None, "want": there.get("fields", {})})
-            continue
-        if there is None:
-            out.append({"kind": kind, "number": number, "change": "extra",
-                        "have": here.get("fields", {}), "want": None})
-            continue
-        have = here.get("fields") or {}
-        fields = there.get("fields") or {}
-        changed = {f: (have.get(f), fields[f]) for f in sorted(set(have) | set(fields))
-                   if have.get(f) != fields.get(f)}
-        if changed:
-            out.append({"kind": kind, "number": number, "change": "changed",
-                        "fields": changed, "have": have, "want": fields})
-    return out
-
-
-def has_drift(differences):
-    """Whether the differences hold anything that blocks a push."""
-    return bool(differences)
 
 
 def owned_objects(objects):

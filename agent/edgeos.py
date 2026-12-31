@@ -21,7 +21,6 @@ tests/test_edgeos_write.py and the recorded-transcript fake is in tests/emulator
 """
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -39,6 +38,8 @@ import edgeos_guard as guard
 import edgeos_live as live
 import edgeos_own as edgeos_own
 import edgeos_parse as parse
+import edgeos_plan as plan_
+import edgeos_record as record_
 import edgeos_seed as seed
 import edgeos_translate as translate_
 import pin
@@ -735,8 +736,7 @@ class EdgeOSBackend(Backend):
         self.hostname = os.environ.get("EDGEOS_HOSTNAME", "edge-router")
         # The pushes whose change the router reverted: the digest of the commands, kept in the state directory. The
         # same commands are not sent again (a failed check would reboot the router again, every retry).
-        self._reverted_path = os.path.join(state_dir, "edgeos-reverted.json")
-        self._reverted = self._load_reverted()
+        self._state_files(state_dir)
         self.pins = pin.Pins(state_dir, repin=os.environ.get("EDGEOS_REPIN", "0") == "1",
                              repin_var="EDGEOS_REPIN")
         self._reading = None
@@ -756,6 +756,35 @@ class EdgeOSBackend(Backend):
         log.info("edgeos backend: %s, %s; the only commands it may send are on its allow-list",
                  self.host, "read-only" if self.read_only else
                  f"the write path is armed for {', '.join(self.flags['enabled']) or 'nothing'}")
+
+    def _state_files(self, state_dir):
+        """The files the write path keeps in the state directory (agent/edgeos_record.py): the pushes the router
+        reverted, what the agent last wrote, the push that was sent and not heard from, and the config that was given
+        while the write path was off."""
+        self._reverted_path = os.path.join(state_dir, "edgeos-reverted.json")
+        self._reverted = self._load_reverted()
+        self._record = record_.Record(state_dir)
+        self._pending = record_.Pending(state_dir)
+        self._unapplied = record_.Unapplied(state_dir)
+
+    # A backend built without its constructor (the tests') has no state directory: its files are kept in memory.
+    @property
+    def record(self):
+        if getattr(self, "_record", None) is None:
+            self._record = record_.Record()
+        return self._record
+
+    @property
+    def pending(self):
+        if getattr(self, "_pending", None) is None:
+            self._pending = record_.Pending()
+        return self._pending
+
+    @property
+    def unapplied(self):
+        if getattr(self, "_unapplied", None) is None:
+            self._unapplied = record_.Unapplied()
+        return self._unapplied
 
     @property
     def guard(self):
@@ -802,6 +831,10 @@ class EdgeOSBackend(Backend):
     def tick(self):
         """Refresh the reading, at most every READ_EVERY seconds. Must not raise."""
         now = time.time()
+        try:
+            self._retry_unapplied(now)
+        except Exception as exc:                      # noqa: BLE001 - tick() must not raise
+            log.info("edgeos: applying the kept config failed (%s)", exc)
         if now - self._last < READ_EVERY:
             return
         self._last = now
@@ -1037,7 +1070,52 @@ class EdgeOSBackend(Backend):
 
     # --- the write side -----------------------------------------------------------------------------------------
 
+    # How long to wait before the config that was given while the write path was off is applied again after a push
+    # that did not go through, doubling up to the longest wait; in seconds.
+    UNAPPLIED_FIRST = 300
+    UNAPPLIED_MAX = 3600
+    _unapplied_wait = 0
+    _unapplied_next = 0.0
+
+    def _retry_unapplied(self, now):
+        """Apply the config that was given while the write path was off, once the write path is on.
+
+        The controller is told a config is applied when `apply()` returns True, and does not send it again until it
+        changes; with the write path off nothing was written, so `apply()` kept the config (agent/edgeos_record.py) and
+        the agent does not re-apply a saved config at every start (`keeps_config`). Without this, turning the write path
+        on would do nothing until somebody changed the config in the controller. A push that does not go through is
+        tried again after a pause that doubles; a config the controller sends in the meantime replaces this one.
+        """
+        if self.read_only or now < self._unapplied_next:
+            return
+        text = self.unapplied.take()
+        if not text:
+            return
+        log.info("edgeos: the write path is on and the config given while it was off was not applied: applying it")
+        try:
+            done = self._apply(text)
+        except Exception as exc:                      # noqa: BLE001 - tick() must not raise
+            log.info("edgeos: the config given while the write path was off could not be applied (%s)", exc)
+            done = False
+        if done is True:
+            self.unapplied.clear()
+            self._unapplied_wait = 0
+        else:
+            self._unapplied_wait = min(max(self._unapplied_wait * 2, self.UNAPPLIED_FIRST), self.UNAPPLIED_MAX)
+            self._unapplied_next = now + self._unapplied_wait
+            log.info("edgeos: it was not applied (%s); another try in %d s",
+                     (self.last_push or {}).get("reason") or "see above", self._unapplied_wait)
+
     def apply(self, system_cfg):
+        """Make the router run the controller's config. See `_apply`.
+
+        A config the controller sends while the write path is on replaces the one that was kept from when it was off.
+        """
+        if not self.read_only:
+            self.unapplied.clear()
+        return self._apply(system_cfg)
+
+    def _apply(self, system_cfg):
         """Make the router run the controller's config.
 
         The shape of it:
@@ -1068,17 +1146,18 @@ class EdgeOSBackend(Backend):
         current = self.read_config()
         self._hold_management(current)
         try:
-            result = translate_.translate(config, env, self.guard, running=current)
+            result = translate_.translate(config, env, self.guard, running=current, record=self.record)
         except Exception as exc:                      # noqa: BLE001 - the push must not break the agent
             log.info("edgeos: the controller's config could not be translated (%s); nothing was sent to %s",
                      exc, self.host)
             self.last_push = {"sent": False, "reason": f"the config could not be translated: {exc}"}
             return False
         changes = result["changes"]
+        deletes = result.get("deletes") or []
         refused = result["refused"]
         # A push is made only against a router whose configuration was read: what is on it is what the ownership
         # check, the drift check and the management guard compare the push with. Without it none of them can say
-        # no, and "nothing was found" would read as "nothing is in the way".
+        # no, and "nothing found" would read as "nothing in the way".
         if result["features"]["apply"]:
             unreadable = self._unchecked(current)
             if unreadable:
@@ -1090,36 +1169,51 @@ class EdgeOSBackend(Backend):
             log.info("edgeos: %s was not pushed: %s", item["feature"], item["reason"])
         for item in result.get("skipped") or []:
             log.info("edgeos: %s: %r is not written: %s", item["feature"], item["name"], item["reason"])
+        report = {"changes": [c.as_dict() for c in changes], "deletes": [self._delete_dict(d) for d in deletes],
+                  "unchanged": result.get("unchanged") or [], "drift": result.get("drift") or [],
+                  "refused": refused, "skipped": result.get("skipped") or [], "features": result["features"],
+                  "unsupported": result["unsupported"]}
         if not result["features"]["apply"]:
-            log.info("edgeos: the write path is off (EDGEOS_APPLY=%s, features on: %s); %d change(s) were "
-                     "rendered and none was sent to %s",
+            log.info("edgeos: the write path is off (EDGEOS_APPLY=%s, features on: %s); %d change(s) and %d "
+                     "deletion(s) were rendered and none was sent to %s",
                      env.get("EDGEOS_APPLY", "0"), ", ".join(result["features"]["enabled"]) or "none",
-                     len(changes), self.host)
-            self.last_push = {"sent": False, "dry_run": True, "changes": [c.as_dict() for c in changes],
-                              "refused": refused, "features": result["features"],
-                              "unsupported": result["unsupported"], "skipped": result.get("skipped") or [],
-                              "unchecked": self._unchecked(current),
+                     len(changes), len(deletes), self.host)
+            # Nothing was written, so this config is not applied: it is kept, and the backend applies it by itself
+            # when the write path is turned on (tick), because the controller is told it is applied and does not
+            # send it again.
+            self.unapplied.keep(system_cfg)
+            self.last_push = {**report, "sent": False, "dry_run": True, "unchecked": self._unchecked(current),
                               "reason": "the write path is off: nothing was sent"}
             return True
-        if not changes:
-            log.info("edgeos: the controller's config asks for nothing the agent writes; %s was not changed",
-                     self.host)
-            self.last_push = {"sent": False, "changes": [], "refused": refused,
-                              "features": result["features"],
-                              "unsupported": result["unsupported"],
-                              "reason": "there was nothing to change"}
-            return True
-        override = flags_.override_enabled(env)
-        # The drift check: a change somebody made by hand to an object the agent owns holds the
-        # push, unless the operator overrode it.
-        try:
-            differences = translate_.diff(changes, self._owned_objects(current))
-            translate_.check_drift(differences, override)
-        except Exception as exc:                      # noqa: BLE001 - a held push is not a crash
-            log.info("edgeos: the push was held (%s); nothing was sent to %s", exc, self.host)
-            self.last_push = {"sent": False, "held": True, "reason": str(exc),
-                              "changes": [c.as_dict() for c in changes], "refused": refused}
+        # A push that was sent and whose end the agent has not heard (a lost connection, a restart) comes first: the
+        # router may have committed it and be waiting for its confirm or its revert.
+        held = self._settle_pending(changes, deletes)
+        if held:
+            log.info("edgeos: the push was held (%s); nothing was sent to %s", held, self.host)
+            self.last_push = {**report, "sent": False, "held": True, "pending": True, "reason": held}
             return False
+        if not changes and not deletes and not (result.get("drift") or []):
+            log.info("edgeos: the router already runs what the controller asks for, or the agent writes nothing of "
+                     "it; %s was not changed", self.host)
+            self.last_push = {**report, "sent": False, "reason": "there was nothing to change"}
+            self._refresh_record(result, current, current)
+            return not self._refusals(result)
+        override = flags_.override_enabled(env)
+        # The drift check: an object the agent wrote that is not as the agent wrote it (changed by hand), or that the
+        # agent cannot show it wrote (no record), holds the push, unless the operator overrode it.
+        drift = result.get("drift") or []
+        if drift and not override:
+            first = drift[0]
+            reason = (f"{len(drift)} object(s) the agent owns were changed by hand and the push is held: "
+                      f"{first['kind']} {first['number']}"
+                      + (f" in {first['scope']}" if first.get("scope") else "") + f" ({first['why']}). "
+                      f"Set EDGEOS_OVERRIDE=1 to write the controller's value over it, or make the change in the "
+                      f"controller.")
+            log.info("edgeos: the push was held (%s); nothing was sent to %s", reason, self.host)
+            self.last_push = {**report, "sent": False, "held": True, "drift": drift, "reason": reason}
+            return False
+        if drift:
+            log.info("edgeos: EDGEOS_OVERRIDE=1: %d hand-made change(s) are written over", len(drift))
         # The push itself: one commit-confirm, verified, then confirmed.
         # The router's own next hop: the WAN check of the verification pings it. Without it the check is not run,
         # and a push is confirmed on two checks, not three: the report says so.
@@ -1127,38 +1221,131 @@ class EdgeOSBackend(Backend):
         if not gateway:
             log.info("edgeos: no default route's next hop was found on %s; the WAN ping is not part of the "
                      "verification", self.host)
-        digest = hashlib.sha256("\n".join(translate_.commands_of(changes)).encode()).hexdigest()
+        commands = translate_.commands_of(changes) + [apply_.delete_command(d["path"]) for d in deletes]
+        digest = record_.digest(commands)
         if digest in self._reverted:
             reason = ("these commands were sent before and the router went back to the configuration it had, "
                       "because the change was not confirmed: they are not sent again until the controller's config "
                       f"changes (or {self._reverted_path} is deleted, after the cause has been found)")
             log.info("edgeos: the push was held (%s); nothing was sent to %s", reason, self.host)
-            self.last_push = {"sent": False, "held": True, "reverted": True, "reason": reason,
-                              "changes": [c.as_dict() for c in changes], "refused": refused}
+            self.last_push = {**report, "sent": False, "held": True, "reverted": True, "reason": reason}
             return False
         try:
             applier = apply_.Applier(self._write_session, override=override, gateway=gateway,
                                      dns_name=env.get("EDGEOS_VERIFY_DNS_NAME") or apply_.DNS_PROBE)
         except ValueError as exc:
             log.info("edgeos: %s; nothing was sent to %s", exc, self.host)
-            self.last_push = {"sent": False, "reason": str(exc)}
+            self.last_push = {**report, "sent": False, "reason": str(exc)}
             return False
         try:
-            outcome = asyncio.run(applier.apply(changes))
+            outcome = asyncio.run(applier.apply(changes, deletes=[d["path"] for d in deletes], journal=self.pending))
         except apply_.NotConfirmed as exc:
             log.info("edgeos: the change was committed but not confirmed (%s); the router goes back to the "
                      "configuration it had", exc)
             self._remember_reverted(digest)
-            self.last_push = {"sent": True, "confirmed": False, "checks": exc.checks, "reason": str(exc)}
+            self.pending.settle()
+            self.last_push = {**report, "sent": True, "confirmed": False, "checks": exc.checks, "reason": str(exc)}
             return False
+        except apply_.OutcomeUnknown as exc:
+            # The push stays written down (agent/edgeos_record.py): the same commands are not sent again, and
+            # nothing is, until the router has settled.
+            log.info("edgeos: the push to %s broke off and its outcome is not known (%s)", self.host, exc)
+            self.last_push = {**report, "sent": True, "confirmed": None, "unknown": True, "reason": str(exc)}
+            return None
         except apply_.ApplyRefused as exc:
             log.info("edgeos: the router refused the change (%s); nothing was committed", exc)
-            self.last_push = {"sent": False, "reason": str(exc)}
+            self.last_push = {**report, "sent": False, "reason": str(exc)}
             return False
-        log.info("edgeos: %d change(s) committed and confirmed on %s; %s", len(changes), self.host,
-                 outcome.get("reason"))
-        self.last_push = apply_.report(outcome)
-        return True
+        log.info("edgeos: %d change(s) and %d deletion(s) committed and confirmed on %s; %s", len(changes),
+                 len(deletes), self.host, outcome.get("reason"))
+        self._refresh_record(result, current, self.read_config())
+        self.pending.settle()
+        self.last_push = {**apply_.report(outcome), "deletes": report["deletes"], "unchanged": report["unchanged"],
+                          "refused": refused, "skipped": report["skipped"]}
+        # A push with a part that was refused is not "applied": the controller keeps the config owed, with the reason.
+        return not self._refusals(result)
+
+    @staticmethod
+    def _refusals(result):
+        """The refusals that make a push incomplete: those of the features that are on.
+
+        The lock-out check also runs for a feature that is off (its refusal is reported, so the operator hears about a
+        config that moves the management network), but a feature that is off is not owed, and a config the agent does
+        not write is not one it failed to apply."""
+        enabled = set(result["features"]["enabled"])
+        return [item for item in result["refused"] if item["feature"] in enabled]
+
+    @staticmethod
+    def _delete_dict(item):
+        """A planned deletion as plain data, for the report."""
+        return {"kind": item["kind"], "scope": item["scope"], "number": item["number"], "feature": item["feature"],
+                "path": [list(step) if isinstance(step, tuple) else step for step in item["path"]]}
+
+    def _settle_pending(self, changes, deletes):
+        """Deal with a push that was sent and whose end was not heard: the reason to hold, or None when it is settled.
+
+        Until the router's own revert window has passed (and a margin) the router may be committing, waiting for a
+        confirm, or rebooting: nothing is sent. After it the router shows which: if it runs what the controller asks for
+        the push was applied; if not it went back to its saved configuration, and the same commands are held (they would
+        do it again). The push is then forgotten either way.
+        """
+        item = self.pending.item
+        if not item:
+            return None
+        wait = self.pending.waiting()
+        if wait:
+            when = time.strftime("%H:%M:%S", time.gmtime(item["sent"]))
+            return (f"a push of {item['commands']} command(s) was sent at {when} UTC and the agent did not hear how "
+                    f"it ended: the router may have committed it and be waiting for its confirm or its revert. "
+                    f"Nothing is sent for another {int(wait)} s, when that is settled (or delete "
+                    f"{self.pending.path} after looking at the router)")
+        if changes or deletes:
+            log.info("edgeos: the push that was not heard from did not leave the router running the controller's "
+                     "config: it was reverted or never committed, and the same commands are held")
+            self._remember_reverted(item["digest"])
+        else:
+            log.info("edgeos: the push that was not heard from was applied: the router runs the controller's config")
+        self.pending.settle()
+        return None
+
+    def _refresh_record(self, result, before, after):
+        """Record what the agent now has on the router: the objects it owns, as the router has them.
+
+        `after` is the router's configuration read back after a confirmed push; when it could not be read, the objects
+        are taken from what was sent and what was already right. Only the kinds of the features whose translation was
+        not refused are touched, so a feature that is off keeps what it had.
+        """
+        kinds = [kind for kind, feature in plan_.FEATURE.items() if feature in (result.get("ok_features") or [])]
+        if not kinds:
+            return
+        sent = {(plan_.kind_of(c), plan_.scope_of(c), plan_.number_of(c)): c for c in result["changes"]
+                if plan_.kind_of(c)}
+        wanted_routes = {(item["scope"], item["number"]) for item in result.get("unchanged") or []
+                         if item["kind"] == "static_route"}
+        wanted_routes |= {(scope, number) for (kind, scope, number) in sent if kind == "static_route"}
+        entries = []
+        source = after if after is not None else before
+        for obj in plan_.router_objects(source):
+            kind = obj["kind"]
+            if kind not in kinds:
+                continue
+            if kind == "static_route":
+                if (obj["scope"], obj["number"]) not in wanted_routes:
+                    continue
+            elif not edgeos_own.owns(obj["number"], obj["description"], kind):
+                continue
+            entries.append(obj)
+        if after is None:
+            # Read back failed: what was sent is what the router has now (the router's own objects it already had are
+            # in `before`).
+            deleted = {(d["kind"], d["scope"], d["number"]) for d in result.get("deletes") or []}
+            entries = [e for e in entries if (e["kind"], e["scope"], e["number"]) not in deleted
+                       and (e["kind"], e["scope"], e["number"]) not in sent]
+            for (kind, scope, number), change in sent.items():
+                if kind in kinds:
+                    entries.append({"kind": kind, "scope": scope, "number": number,
+                                    "description": change.description, "fields": change.fields})
+        self.record.replace(kinds, entries)
 
     # The pushes the router reverted (see __init__); a backend built without __init__ has none.
     _reverted = ()
@@ -1211,62 +1398,6 @@ class EdgeOSBackend(Backend):
             return (f"the management network of {self.host} ({guard.MGMT_INTERFACE}) was not found in its "
                     f"configuration, so the guard cannot hold its DHCP scope or its address: nothing is sent")
         return None
-
-    def _owned_objects(self, current=None):
-        """The agent's own objects as they are on the router now.
-
-        Only the objects the agent owns are returned: the router's own rules are never in this
-        list, so the drift check never says a hand-made rule drifted.
-
-        The three kinds the ownership model numbers are read from the seed (agent/edgeos_seed.py):
-        the firewall rules of each rule set, the NAT rules and the port-forwarding rules. The
-        fields compared are the ones the translator renders, so a difference in another field does
-        not hold the push.
-        """
-        current = current if current is not None else self.read_config()
-        if current is None:
-            # Not "no objects": an unreadable router has objects the push has not seen, and a drift check that
-            # finds none would pass.
-            raise RuntimeError("the router's configuration could not be read, so its drift cannot be checked")
-        objects = []
-        for ruleset in (current.get("firewall") or {}).get("rulesets") or []:
-            for rule in ruleset.get("rules") or []:
-                enabled = sorted(name for name, on in (rule.get("states") or {}).items() if on)
-                fields = {"action": rule.get("action"), "description": rule.get("description"),
-                          "protocol": rule.get("protocol")}
-                # Only what the translator renders is compared, so a rule that is as the agent wrote it has no drift.
-                for side in ("source", "destination"):
-                    part = rule.get(side) or {}
-                    if part.get("address"):
-                        fields[side] = part["address"]
-                    if part.get("port"):
-                        fields[f"{side}_port"] = part["port"]
-                if enabled:
-                    fields["state"] = ",".join(enabled)
-                objects.append({
-                    "kind": "firewall_rule",
-                    "number": rule.get("number"),
-                    "description": rule.get("description"),
-                    "fields": fields,
-                })
-        for rule in current.get("nat") or []:
-            objects.append({
-                "kind": "nat_rule",
-                "number": rule.get("number"),
-                "description": rule.get("description"),
-                "fields": {f: rule.get(f) for f in ("type", "outbound-interface")},
-            })
-        for rule in (current.get("port_forwards") or {}).get("rules") or []:
-            objects.append({
-                "kind": "port_forward",
-                "number": rule.get("number"),
-                "description": rule.get("description"),
-                "fields": {"description": rule.get("description"), "protocol": rule.get("protocol"),
-                           "original-port": rule.get("original_port"),
-                           "forward-to": {"address": rule.get("address"), "port": rule.get("port")}},
-            })
-        owned, _foreign = edgeos_own.owned_objects(objects)
-        return owned
 
     def _write_session(self):
         """A session for the write path: the same login as the read path, on the same key.

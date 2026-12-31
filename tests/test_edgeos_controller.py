@@ -185,7 +185,7 @@ class RoundTripTest(unittest.TestCase):
             def __init__(self, factory, **kwargs):
                 self.factory = factory
 
-            async def apply(self, changes):
+            async def apply(self, changes, deletes=(), journal=None):
                 commands = [command for change in changes for command in change.commands]
                 sent.extend(commands)
                 return {"changed": True, "confirmed": True, "saved": False, "checks": [],
@@ -213,7 +213,7 @@ class RoundTripTest(unittest.TestCase):
             def __init__(self, factory, **kwargs):
                 pass
 
-            async def apply(self, changes):
+            async def apply(self, changes, deletes=(), journal=None):
                 commands = [command for change in changes for command in change.commands]
                 sent.extend(commands)
                 return {"changed": True, "confirmed": True, "saved": False, "checks": [],
@@ -238,7 +238,7 @@ class RoundTripTest(unittest.TestCase):
             def __init__(self, factory, **kwargs):
                 pass
 
-            async def apply(self, changes):
+            async def apply(self, changes, deletes=(), journal=None):
                 sent.extend(command for change in changes for command in change.commands)
                 return {"changed": True, "confirmed": True, "saved": False, "checks": [],
                         "commands": [], "reason": "committed and confirmed"}

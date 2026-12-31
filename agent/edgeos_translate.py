@@ -56,6 +56,7 @@ import shlex
 import edgeos_flags as flags
 import edgeos_guard as guard
 import edgeos_own as own
+import edgeos_plan as plan_
 
 # The rule sets the controller's firewall policy is written into. EdgeOS has no zones: it has these two
 # named rule sets, and the interface says which one applies to it.
@@ -761,7 +762,7 @@ def protect_existing(changes, running):
 
 # --- the whole push ------------------------------------------------------------------------------------------
 
-def translate(config, env, ctx=None, running=None):
+def translate(config, env, ctx=None, running=None, record=None):
     """The whole translation: the changes, the refusals and the report.
 
     `config` is the controller's gateway config (the shape at the top of this module) and `env` the
@@ -780,7 +781,12 @@ def translate(config, env, ctx=None, running=None):
       * `skipped`: the parts of the controller's config that are not written, with the reason for each.
 
     `running` is the seed of the router's own configuration (agent/edgeos_seed.py), when the caller has read it: a
-    change that would write over an object on the router that is not the agent's is refused (protect_existing).
+    change that would write over an object on the router that is not the agent's is refused (protect_existing), and
+    the changes are made into a plan (agent/edgeos_plan.py): what the router has already as the controller asks for is
+    not sent (`unchanged`), an object the controller changed is replaced, one the controller no longer has is deleted
+    (`deletes`), and one that was changed by hand is reported (`drift`). `record` is what the agent last wrote
+    (agent/edgeos_record.py): without it nothing is deleted that has no tag to show it is the agent's, and an object
+    that differs from what is asked is drift.
 
     Nothing is sent anywhere. The caller decides whether to send the changes (agent/edgeos_apply.py),
     and it does not send them unless the apply flag is on and at least one feature flag is on.
@@ -814,6 +820,16 @@ def translate(config, env, ctx=None, running=None):
     # What is on the router already: an object that is not the agent's is not written over.
     changes, foreign = protect_existing(changes, running)
     refused.extend(foreign)
+    # What the router has as the controller asks for is not sent again, what the controller changed is replaced,
+    # and what it no longer has is deleted: from the features whose translation was not refused only.
+    plan = None
+    ok_features = []
+    if running is not None:
+        refused_features = {item["feature"] for item in refused}
+        ok_features = [name for name in state["enabled"] if name not in refused_features]
+        plan = plan_.make(changes, running, record, ok_features, config.get("present"), ctx)
+        changes = plan.changes
+        refused.extend(plan.refused)
     # The ownership check: only the agent's own objects may be written. Every change the translator
     # made carries the agent's own number and tag, so this holds; the check is here so that a change
     # from anywhere else cannot slip through.
@@ -829,6 +845,11 @@ def translate(config, env, ctx=None, running=None):
                             "kind_of_change": change.kind, "number": change.number})
     return {
         "changes": changes,
+        "ok_features": ok_features,
+        "deletes": plan.deletes if plan else [],
+        "unchanged": plan.unchanged if plan else [],
+        "replaced": plan.replaced if plan else [],
+        "drift": plan.drift if plan else [],
         "refused": refused,
         "features": state,
         "unsupported": flags.unsupported_report(),
@@ -845,20 +866,3 @@ def commands_of(changes):
     for change in changes:
         out.extend(change.commands)
     return out
-
-
-def diff(changes, running):
-    """What the changes would do to the router's own objects.
-
-    `running` is the list of the agent's own objects as they are on the router now: dicts with `kind`,
-    `number`, `description` and `fields`. The result is the list of the differences (agent/edgeos_own.py),
-    which is empty when the router already runs what the agent wants.
-    """
-    wanted = [{"kind": change.kind, "number": change.number, "description": change.description,
-               "fields": change.fields} for change in changes]
-    return own.drift(running, wanted)
-
-
-def check_drift(differences, override=False):
-    """Raise Drift when the agent's own objects were changed by hand, unless the operator overrides."""
-    return own.check_drift(differences, override)

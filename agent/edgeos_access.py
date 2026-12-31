@@ -40,6 +40,7 @@ commands an admin user can be limited to is not known. Labelled UNPROVEN-ON-HARD
 
 import os
 import re
+import shlex
 
 # The roles EdgeOS has.
 ROLES = ("admin", "operator")
@@ -134,6 +135,72 @@ def writable(path):
     for allowed in WRITE_PATHS:
         allowed = _keywords(allowed)
         if path[:len(allowed)] == allowed:
+            return True
+    return False
+
+
+# The characters a word of a command may have outside quotes: the keywords, the numbers and the names the translator
+# leaves bare. Everything else (a value, a description) is in single quotes, which is what the shell is not asked to look
+# inside. `shlex.quote` writes a single quote inside a value as `"'"`, so that is the one thing allowed inside double quotes.
+BARE = re.compile(r"[A-Za-z0-9_.,:/ -]")
+
+
+def one_command(command):
+    """Whether a line is one command for the shell the apply step runs it in, and nothing else.
+
+    The line is put after `cw ` in a shell script as it is, so a `;`, a `|`, a `$(...)`, a backquote or a newline outside
+    quotes would be another command run as the router's configuration user. The translator quotes every value, and this
+    is the check at the end that says so: every character outside quotes is one of BARE, and double quotes hold nothing
+    but the single quote `shlex.quote` puts in them.
+    """
+    state = None
+    for char in command:
+        if ord(char) < 32 or ord(char) == 127:
+            return False
+        if state is None:
+            if char in "'\"":
+                state = char
+            elif not BARE.match(char):
+                return False
+        elif state == "'":
+            if char == "'":
+                state = None
+        else:                                         # inside double quotes
+            if char == '"':
+                state = None
+            elif char != "'":
+                return False
+    return state is None
+
+
+def command_writable(command):
+    """Whether a `set` or `delete` command of the apply step is on the write allow-list.
+
+    This reads the command text itself, the line the router would run, and not the path a change says it has: the
+    allow-list is enforced on what is sent. A command is writable when, after `set` or `delete`, its words walk one of
+    the WRITE_PATHS: a keyword for each plain step, and a keyword and a name for each block with a name of its own.
+    """
+    if not one_command(command):
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    if len(words) < 2 or words[0] not in ("set", "delete"):
+        return False
+    words = words[1:]
+    for allowed in WRITE_PATHS:
+        index = 0
+        for step in allowed:
+            keyword = step[0] if isinstance(step, tuple) else step
+            if index >= len(words) or words[index] != keyword:
+                break
+            index += 1
+            if isinstance(step, tuple):
+                if index >= len(words):
+                    break
+                index += 1                       # the block's name
+        else:
             return True
     return False
 

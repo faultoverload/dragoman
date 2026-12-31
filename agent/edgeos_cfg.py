@@ -49,6 +49,7 @@ adopted by a controller.
 
 import ipaddress
 import json
+import re
 
 # The sections of the udapi document the agent reads.
 SECTION_INTERFACES = "interfaces"
@@ -82,14 +83,38 @@ NAT_SUPPORTED = {"id", "description", "chain", "target", "protocol", "ipVersion"
 
 
 def _empty(value):
-    """Whether a rule's value says nothing: false, none, an empty string, list or object, or all of these inside."""
-    if value is None or value is False or value == "" or value == 0 and value is not True:
+    """Whether a rule's value says nothing: false, none, an empty string, list or object, or all of these inside.
+
+    A number is never nothing: `dscp: 0` and `icmpType: 0` (an echo reply) are conditions, and a rule written without
+    them matches more than the controller's rule does.
+    """
+    if value is None or value is False or value == "":
         return True
     if isinstance(value, (list, tuple)):
         return all(_empty(v) for v in value)
     if isinstance(value, dict):
         return all(_empty(v) for v in value.values())
     return False
+
+
+# The controller's own chains (the jumps to the rule sets), and the rules it makes itself in every rule set.
+SYSTEM_CHAINS = {"INPUT", "FORWARD", "OUTPUT", "FORWARD_IN", "FORWARD_OUT"}
+DEFAULT_RULE = re.compile(r"^\[[A-Za-z0-9_]+\](Allow|Block|reject)\b", re.I)
+
+
+def _operator_rule(ruleset, rule):
+    """Whether a rule in a rule set the agent does not write is one an operator could have made.
+
+    Not the controller's chains, not the rules with no description at the end of a set (the defaults, with the
+    highest ids), not the ones it names itself (`[LAN_IN]Allow Network 192.0.2.0/24 Traffic`, `[WAN_OUT]reject ...`),
+    and not IPv6-only rules, which the agent does not write in any rule set.
+    """
+    if ruleset in SYSTEM_CHAINS or rule.get("enabled") is False:
+        return False
+    description = str(rule.get("description") or "")
+    if not description or DEFAULT_RULE.match(description):
+        return False
+    return str(rule.get("ipVersion") or "").lower() != "v6only"
 
 
 def _unsupported(rule, supported, nested=None):
@@ -271,6 +296,7 @@ def parse(system_cfg):
     # as a suffix: `eth1.20`.
     networks = []
     wan = None
+    wan_names = []
     lan_interface = None
     for interface in _section(data, SECTION_INTERFACES):
         identification = interface.get("identification") or {}
@@ -280,7 +306,11 @@ def parse(system_cfg):
             # A member of a bridge: the bridge is the network, this interface is a port.
             continue
         if _is_wan(interface, members):
-            wan = {"mode": "dhcp", "interface": name}
+            # The router has one WAN (`eth0`), so only the first WAN the controller lists is the one this config is
+            # written for; a second (a failover WAN, `eth4` in the capture) is named, and what is on it is not written.
+            wan_names.append(name)
+            if wan is None:
+                wan = {"mode": "dhcp", "interface": name}
             continue
         if kind != "bridge":
             continue
@@ -371,8 +401,8 @@ def parse(system_cfg):
     # --- the NAT rules ---------------------------------------------------------------------
     port_forwards = []
     skipped = []
-    wan_names = {str((i.get("identification") or {}).get("id") or "") for i in _section(data, SECTION_INTERFACES)
-                 if _is_wan(i, members)}
+    primary_wan = (wan or {}).get("interface")
+    other_wans = [name for name in wan_names if name != primary_wan]
     nat = {"masquerade": False, "interface": None}
     for rule in _section(data, SECTION_NAT):
         if rule.get("enabled") is False:
@@ -380,8 +410,14 @@ def parse(system_cfg):
         target = str(rule.get("target") or "").upper()
         chain = str(rule.get("chain") or "").upper()
         if target == "MASQUERADE" and chain == CHAIN_POST:
+            out_interface = str((rule.get("outInterface") or {}).get("id") or "") or None
+            if out_interface in other_wans:
+                skipped.append({"feature": "nat", "name": rule.get("description") or f"nat rule {rule.get('id')}",
+                                "reason": f"a masquerade on {out_interface}, a second WAN: the router has one WAN "
+                                          f"({primary_wan}), and the agent writes the masquerade for that one"})
+                continue
             nat["masquerade"] = True
-            nat["interface"] = str((rule.get("outInterface") or {}).get("id") or "") or None
+            nat["interface"] = out_interface
             continue
         if target == "DNAT" and chain == CHAIN_PRE:
             translation = rule.get("translation") or {}
@@ -395,7 +431,14 @@ def parse(system_cfg):
                 skipped.append({"feature": "port_forwards", "name": name,
                                 "reason": "a destination NAT rule with no translated address or no port"})
                 continue
-            if in_interface not in wan_names:
+            if in_interface in other_wans:
+                # The router has one WAN. A forward written for it would open the port on the first WAN, which is
+                # not the interface the controller's rule is on.
+                skipped.append({"feature": "port_forwards", "name": name,
+                                "reason": f"a destination NAT rule on {in_interface}, a second WAN: the router has one "
+                                          f"WAN ({primary_wan}), and the forward would open the port there instead"})
+                continue
+            if in_interface != primary_wan:
                 # A DNAT rule on a LAN interface (or on none) redirects the LAN's own traffic. It is not a
                 # forward from the WAN, and writing it as one would open the router to the internet.
                 skipped.append({"feature": "port_forwards", "name": name,
@@ -404,6 +447,7 @@ def parse(system_cfg):
                                           f"written as a port forward"})
                 continue
             port_forwards.append({
+                "id": rule.get("id"),
                 "name": name,
                 "forwarding_ip": address,
                 "forwarding_port": original,
@@ -446,7 +490,15 @@ def parse(system_cfg):
         config = ruleset.get("config") or {}
         name = str(config.get("name") or "")
         if name not in (WAN_IN, WAN_LOCAL):
-            # A rule set EdgeOS has no counterpart for is not translated, and the report says so.
+            # A rule set EdgeOS has no counterpart for is not translated, and the report says so: the rules an
+            # operator made in it (a LAN_IN rule that drops one network's traffic) are listed as skipped, so a policy
+            # that is not on the router is never a silent one. The controller's own chains and its default rules are
+            # left out of the list: they are the same on every gateway.
+            for rule in ruleset.get("rules") or []:
+                if isinstance(rule, dict) and _operator_rule(name, rule):
+                    skipped.append({"feature": "firewall", "name": rule.get("description") or f"rule {rule.get('id')}",
+                                    "reason": f"a rule in {name or 'a rule set with no name'}: the agent writes "
+                                              f"{WAN_IN} and {WAN_LOCAL} only, so this rule is not on the router"})
             continue
         for rule in ruleset.get("rules") or []:
             if not isinstance(rule, dict):
@@ -467,6 +519,7 @@ def parse(system_cfg):
                                 "reason": "an IPv6-only rule: the agent writes IPv4 rule sets only"})
                 continue
             entry = {
+                "id": rule.get("id"),
                 "name": rule.get("description") or f"rule {rule.get('id')}",
                 "action": action,
                 "ruleset": name,
@@ -505,6 +558,11 @@ def parse(system_cfg):
         "nat": nat,
         "firewall": firewall,
         "skipped": skipped,
+        # Which sections the controller's config had: a section it did not have says nothing about what is wanted,
+        # so the agent deletes nothing from it.
+        "present": {name: isinstance(data.get(section), list) for name, section in
+                    (("firewall", SECTION_FILTER), ("nat", SECTION_NAT), ("routes", SECTION_ROUTES))},
+        "wans": wan_names,
         "unknown": unknown,
         # The names the controller used, so the caller can map them onto the router's own.
         "controller_wan": (wan or {}).get("interface"),
