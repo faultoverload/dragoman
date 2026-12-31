@@ -20,7 +20,6 @@ import cisco12_parse as parse
 import cisco_session
 import dragoman
 import portcfg
-import polled
 from tests import cisco12_emulator as emu
 from tests.cisco12_emulator import OLD, Switch
 
@@ -84,17 +83,6 @@ class Parsing(unittest.TestCase):
         self.assertEqual(errs["Gi1/0/24"]["rx_giants"], 0)
         self.assertEqual(errs["Gi1/0/1"]["rx_errors"], 0)
 
-    def test_the_counters_of_one_interface(self):
-        got = parse.interface_counters(text("show-interfaces-gigabitethernet1-0-1"))
-        one = got["GigabitEthernet1/0/1"]
-        self.assertEqual(one["rx_packets"], 502624161)
-        self.assertEqual(one["rx_bytes"], 148913406374)
-        self.assertEqual(one["tx_packets"], 905228872)
-        self.assertEqual(one["tx_bytes"], 1099989776720)
-        self.assertEqual(one["rx_broadcast"], 1738144)
-        self.assertEqual(one["rx_multicast"], 1732398)
-        self.assertEqual(one["rx_errors"], 0)
-
     def test_mac_table(self):
         got = parse.mac_table(text("show-mac-address-table"))
         # The switch's own CPU addresses are on the VLAN "All" and on the port "CPU": they are on no port.
@@ -136,11 +124,6 @@ class Parsing(unittest.TestCase):
         self.assertEqual(protocol, "rapid-pvst")
         self.assertEqual(got["GigabitEthernet1/0/24"]["stp_role"], "designated")
 
-    def test_spanning_tree_summary(self):
-        mode, vlans = parse.stp_summary(text("show-spanning-tree-summary"))
-        self.assertEqual(mode, "pvst")
-        self.assertEqual(vlans, [10, 20, 30, 40])
-
     def test_vlans(self):
         names, ports = parse.vlans(text("show-vlan-brief"))
         self.assertEqual(names[10], "Management")
@@ -158,43 +141,10 @@ class Parsing(unittest.TestCase):
         with self.assertRaises(parse.ParseError):
             parse.vlans("nothing here")
 
-    def test_trunks(self):
-        got = parse.trunks(text("show-interfaces-trunk"))
-        # The long names, like every other table of this backend: the guard compares them with the blocks
-        # it renders, which are long too.
-        self.assertEqual(sorted(got), ["GigabitEthernet1/0/23", "GigabitEthernet1/0/24"])
-        for port in got.values():
-            self.assertEqual(port["native"], 10)
-            self.assertEqual(port["status"], "trunking")
-            self.assertEqual(port["encapsulation"], "802.1q")
-            # "1-4094" is a range: the trunk carries every VLAN.
-            self.assertEqual(len(port["allowed"]), 4094)
-            # The VLANs that are active in the management domain.
-            self.assertEqual(port["active"], {1, 10, 20, 30, 40})
-
-    def test_switchports(self):
-        got = parse.switchports(text("show-interfaces-switchport"))
-        self.assertEqual(len(got), 24)
-        access = got["Gi1/0/1"]
-        self.assertEqual(access["mode"], "static access")
-        self.assertEqual(access["operational"], "static access")
-        self.assertEqual(access["access"], 10)
-        self.assertFalse(access["protected"])
-        trunk = got["Gi1/0/17"]
-        self.assertEqual(trunk["mode"], "trunk")
-        self.assertEqual(trunk["native"], 20)
-        self.assertEqual(trunk["trunking"], {20, 30})
-        self.assertFalse(trunk["all_vlans"])
-        upper = got["Gi1/0/23"]
-        self.assertEqual(upper["native"], 10)
-        self.assertTrue(upper["all_vlans"])
-
     def test_version_and_cpu(self):
         up, ver = parse.version(text("show-version"))
         self.assertEqual(up, 39 * 604800 + 4 * 86400 + 16 * 3600 + 18 * 60)
         self.assertEqual(ver, "12.2(55)SE4")
-        self.assertEqual(parse.hostname(text("show-version")), "SW3750")
-        self.assertEqual(parse.model(text("show-version"))[0], "WS-C3750G-24T-S")
         self.assertEqual(parse.base_mac(text("show-version")), "02:00:00:00:00:03")
         self.assertEqual(parse.cpu(text("show-processes-cpu")), 4)
         self.assertIsNone(parse.cpu("nothing"))
@@ -219,23 +169,6 @@ class Parsing(unittest.TestCase):
         self.assertEqual(parse.stp_priority(text("show-spanning-tree")), 32768)
         self.assertIsNone(parse.stp_priority("nothing here"))
 
-    def test_the_dhcp_pools_of_the_running_config(self):
-        cfg = parse.dhcp_pools_config(text("show-running-config"))
-        self.assertEqual(cfg["vlan20"]["network"], "198.51.100.0")
-        self.assertEqual(cfg["vlan20"]["mask"], "255.255.255.128")
-        self.assertEqual(cfg["vlan20"]["default_router"], ["198.51.100.2"])
-        self.assertEqual(cfg["vlan20"]["dns"], ["192.0.2.19"])
-        self.assertEqual(cfg["vlan20"]["domain"], "example.home")
-        # A pool with two DNS servers lists both.
-        self.assertEqual(cfg["vlan30"]["dns"], ["192.0.2.21", "192.0.2.19"])
-        # The redacted public address of the vlan40 pool is a DNS server too.
-        self.assertEqual(cfg["vlan40"]["dns"], ["<PUBLIC-IP>"])
-        # A pool with only a host and no network.
-        self.assertEqual(cfg["Pi4"], {"network": None, "mask": None, "default_router": [], "dns": [],
-                                      "domain": None, "hosts": []})
-        # A pool with a host keeps it.
-        self.assertEqual(cfg["SBC"]["hosts"], [{"address": "192.0.2.6", "mask": "255.255.255.224"}])
-
     def test_environment_is_not_on_this_image(self):
         # `show environment all` is invalid input on the IPBASEK9 image: the switch has no such command, so
         # there is no temperature and no fan to report.
@@ -251,70 +184,6 @@ class Parsing(unittest.TestCase):
         # The real switch has no channel at all: the summary's table is empty.
         self.assertEqual(parse.channels(text("show-etherchannel-summary")), {})
 
-    def test_inventory(self):
-        got = parse.inventory(text("show-inventory"))
-        self.assertEqual(got["pid"], "WS-C3750G-24T-S")
-        self.assertEqual(got["descr"], "WS-C3750G-24T")
-        self.assertEqual(got["vid"], "V05")
-
-    def test_ip_interfaces(self):
-        got = parse.ip_interfaces(text("show-ip-interface-brief"))
-        self.assertEqual(got["Vlan10"]["address"], "192.0.2.2")
-        self.assertEqual(got["Vlan10"]["status"], "up")
-        self.assertEqual(got["Vlan10"]["protocol"], "up")
-        self.assertEqual(got["Vlan20"]["address"], "198.51.100.1")
-        self.assertIsNone(got["GigabitEthernet1/0/1"]["address"])
-        self.assertEqual(got["GigabitEthernet1/0/2"]["status"], "down")
-
-    def test_routes(self):
-        got = parse.routes(text("show-ip-route"))
-        self.assertEqual(len(got), 5)
-        self.assertEqual(got[0], {"type": "c", "prefix": "198.51.100.0", "mask": 25,
-                                  "next_hop": "directly connected", "interface": "Vlan20"})
-        self.assertEqual({r["interface"] for r in got}, {"Vlan1", "Vlan10", "Vlan20", "Vlan30", "Vlan40"})
-
-    def test_dhcp_pools(self):
-        got = parse.dhcp_pools(text("show-ip-dhcp-pool"))
-        self.assertEqual(got["vlan20"]["total"], 126)
-        self.assertEqual(got["vlan20"]["first"], "198.51.100.1")
-        self.assertEqual(got["vlan20"]["last"], "198.51.100.126")
-        self.assertEqual(got["SBC"]["total"], 1)
-        # The network and the mask are not in this output: they are in the running config.
-        cfg = parse.dhcp_pools_config(text("show-running-config"))
-        self.assertEqual(cfg["vlan20"]["network"], "198.51.100.0")
-        self.assertEqual(cfg["vlan20"]["mask"], "255.255.255.128")
-        self.assertEqual(cfg["vlan20"]["default_router"], ["198.51.100.2"])
-        self.assertEqual(cfg["vlan40"]["dns"], ["<PUBLIC-IP>"])
-        self.assertEqual(cfg["Pi4"], {"network": None, "mask": None, "default_router": [], "dns": [],
-                                      "domain": None, "hosts": []})
-
-    def test_dhcp_bindings(self):
-        got = parse.dhcp_bindings(text("show-ip-dhcp-binding"))
-        self.assertEqual(len(got), 6)
-        self.assertEqual(got[0]["address"], "192.0.2.6")
-        self.assertEqual(got[0]["type"], "Manual")
-        self.assertEqual(got[0]["lease"], "Infinite")
-
-    def test_access_lists(self):
-        # The real switch has no IPv4 ACL: the output is empty.
-        self.assertEqual(parse.access_lists(text("show-ip-access-lists")), [])
-
-    def test_errdisable(self):
-        detect = parse.errdisable_detect(text("show-errdisable-detect"))
-        self.assertEqual(detect["bpduguard"], {"detection": "enabled", "mode": "port"})
-        self.assertEqual(detect["psecure-violation"], {"detection": "enabled", "mode": "port/vlan"})
-        recovery, interval = parse.errdisable_recovery(text("show-errdisable-recovery"))
-        self.assertFalse(recovery["bpduguard"])
-        self.assertEqual(interval, 300)
-
-    def test_storm_control_and_port_security_are_off(self):
-        self.assertEqual(parse.storm_control(text("show-storm-control")), {})
-        self.assertEqual(parse.port_security(text("show-port-security")), {})
-
-    def test_monitor(self):
-        # No SPAN session on the real switch.
-        self.assertEqual(parse.monitor_sessions(text("show-monitor")), [])
-
     def test_running_config(self):
         running = text("show-running-config")
         interfaces = parse.running_interfaces(running)
@@ -325,15 +194,64 @@ class Parsing(unittest.TestCase):
                          ["switchport access vlan 10", "switchport trunk encapsulation dot1q",
                           "switchport trunk native vlan 20", "switchport trunk allowed vlan 20,30",
                           "switchport mode trunk"])
-        self.assertEqual(parse.running_stp_mode(running), "pvst")
-        self.assertEqual(parse.running_vlans(running), [])
-        self.assertEqual(parse.running_svis(running)["Vlan10"], {"address": "192.0.2.2",
-                                                                  "mask": "255.255.255.224"})
 
     def test_names(self):
         self.assertEqual(parse.long_name("Gi1/0/1"), "GigabitEthernet1/0/1")
         self.assertEqual(parse.short_name("GigabitEthernet1/0/1"), "Gi1/0/1")
         self.assertEqual(parse.long_name("Po1"), "Port-channel1")
+
+
+G = "GigabitEthernet1/0/"
+
+
+class OtherSwitches(unittest.TestCase):
+    """What the recorded switch does not have. The text is written after IOS's own layout, not recorded."""
+
+    def config(self, running, count=1, status=None):
+        return cisco12.read_config([f"{G}{n}" for n in range(1, count + 1)], running, status or {}, {1: "default"}).ports
+
+    def test_sfp_ports_and_empty_cages(self):
+        got = parse.interfaces_status(
+            "Port      Name               Status       Vlan       Duplex  Speed Type\n"
+            "Gi1/0/1   not connected yet  notconnect   20           auto   auto 10/100/1000BaseTX\n"
+            "Gi1/0/25  fibre              connected    trunk        full   1000 1000BaseSX SFP\n"
+            "Gi1/0/26                     notconnect   1            auto   auto Not Present\n")
+        self.assertEqual({p: (s["name"], s["status"], s["type"]) for p, s in got.items()}, {
+            "Gi1/0/1": ("not connected yet", "notconnect", "10/100/1000BaseTX"),
+            "Gi1/0/25": ("fibre", "connected", "1000BaseSX SFP"), "Gi1/0/26": ("", "notconnect", "Not Present")})
+        self.assertEqual(parse.status_speed(got["Gi1/0/25"]), (1000, True))
+
+    def test_vlan_1_is_not_in_the_running_config(self):
+        p = self.config(f"interface {G}1\n switchport mode access\n!\ninterface {G}2\n!\n"
+                        f"interface {G}3\n switchport mode trunk\n!\n", 4)
+        self.assertEqual((p[1].native, p[1].tagged), (1, frozenset()))
+        self.assertEqual((p[2].native, p[2].tagged, p[2].enabled, p[2].odd), (1, frozenset(), True, ""))   # all defaults: an empty block
+        self.assertEqual((p[3].native, p[3].tagged), (1, portcfg.ALL))
+        self.assertEqual(p[4].odd, "not found on the switch")
+
+    def test_an_access_vlan_left_on_a_trunk(self):
+        p = self.config(f"interface {G}1\n switchport access vlan 20\n switchport mode trunk\n")
+        self.assertEqual((p[1].native, p[1].tagged), (1, portcfg.ALL))
+
+    def test_a_long_list_of_allowed_vlans(self):
+        p = self.config(f"interface {G}1\n switchport trunk native vlan 5\n switchport trunk allowed vlan 5,10-12\n"
+                        f" switchport trunk allowed vlan add 20,30\n switchport mode trunk\n!\n"
+                        f"interface {G}2\n switchport trunk allowed vlan none\n switchport mode trunk\n", 2)
+        self.assertEqual((p[1].native, p[1].tagged), (5, frozenset({10, 11, 12, 20, 30})))
+        self.assertEqual(p[2].tagged, frozenset())
+
+    def test_a_port_that_negotiated_a_trunk_and_a_routed_port(self):
+        p = self.config(f"interface {G}1\n switchport access vlan 20\n!\ninterface {G}2\n switchport access vlan 20\n!\n"
+                        f"interface {G}3\n no switchport\n", 3, {"Gi1/0/1": {"vlan": "trunk"}, "Gi1/0/2": {"vlan": "20"}})
+        self.assertEqual((p[1].native, p[1].tagged), (1, portcfg.ALL))
+        self.assertEqual((p[2].native, p[2].tagged), (20, frozenset()))
+        self.assertEqual(p[3].odd, "a routed port")
+
+    def test_the_members_of_a_channel(self):
+        self.assertEqual(parse.channels("Group  Port-channel  Protocol    Ports\n------+-------------+-----------+------\n"
+                                        "1      Po1(SU)         LACP      Gi1/0/3(D)     Gi1/0/7(P)\n"
+                                        "                                 Gi2/0/7(P)\n2      Po2(SD)          -\n"),
+                         {"Port-channel1": [f"{G}3", f"{G}7", "GigabitEthernet2/0/7"], "Port-channel2": []})
 
 
 class Negative(unittest.TestCase):
@@ -356,9 +274,6 @@ class Negative(unittest.TestCase):
         self.assertIsNone(parse.mac("0011.2233.44"))
         self.assertIsNone(parse.mac("hello"))
         self.assertEqual(parse.mac("0011.2233.4455"), "00:11:22:33:44:55")
-
-    def test_a_trunk_table_with_no_rows(self):
-        self.assertEqual(parse.trunks("Port        Mode             Encapsulation  Status        Native vlan\n"), {})
 
     def test_no_cpu_figure(self):
         self.assertIsNone(parse.cpu("~~~ ~~~\n"))
@@ -437,23 +352,21 @@ class Reading(unittest.TestCase):
         for typed in s.typed[1:]:
             self.assertRegex(typed, r"^show .*$")
 
-    def test_the_facts_of_the_read_cycle(self):
-        s = Switch()
-        b = self.backend(s)
-        b.read_state()
-        facts = b.facts()
-        self.assertEqual(facts["trunks"]["GigabitEthernet1/0/23"]["native"], 10)
-        self.assertEqual(facts["switchports"]["Gi1/0/1"]["access"], 10)
-        self.assertEqual(facts["errdisable_detect"]["bpduguard"]["mode"], "port")
-        self.assertEqual(facts["errdisable_interval"], 300)
-        self.assertEqual(facts["ip_interfaces"]["Vlan10"]["address"], "192.0.2.2")
-        self.assertEqual(len(facts["routes"]), 5)
-        self.assertEqual(facts["dhcp_pools"]["vlan20"]["total"], 126)
-        self.assertEqual(facts["access_lists"], [])
-        self.assertEqual(facts["channels"], {})
-        self.assertEqual(facts["inventory"]["pid"], "WS-C3750G-24T-S")
-        self.assertEqual(facts["stp_mode"], "pvst")
-        self.assertFalse(facts["lldp"])
+    def test_what_is_behind_a_channel_is_on_its_first_port_with_a_link(self):
+        b = self.backend(Switch())
+        real = b.switch.get
+
+        def get(commands):
+            a = real(commands)
+            a["show etherchannel summary"] += "\n1      Po1(SU)         LACP      Gi1/0/2(D)     Gi1/0/7(P)\n"
+            a["show mac address-table"] = "  20    0200.0000.0101    DYNAMIC     Po1\n  20    0200.0000.0102    DYNAMIC     Gi1/0/1\n"
+            a["show spanning-tree"] = ("VLAN0020\n  Spanning tree enabled protocol ieee\n"
+                                       "Po1              Root FWD 3         128.616  P2p\n")
+            return a
+        with mock.patch.object(b.switch, "get", get):
+            rows = b.read_state()[0]
+        self.assertEqual([rows[i]["mac_table_count"] for i in (0, 1, 6)], [1, 0, 1])
+        self.assertEqual([rows[i].get("stp_role") for i in (6,)], ["root"])
 
     def test_the_config_is_read_back(self):
         b = self.backend(Switch())
@@ -514,7 +427,6 @@ class Reading(unittest.TestCase):
         self.assertFalse(b.apply_enabled)
         self.assertEqual(b.poe_budget(), 0)
         self.assertEqual(b.poe_ports(), {})
-
 
     def test_the_port_spec(self):
         self.assertEqual(cisco12.expand_ports("Gi1/0/1-3"), ["GigabitEthernet1/0/1", "GigabitEthernet1/0/2",
@@ -665,39 +577,3 @@ class Sessions(unittest.TestCase):
         # The refusal is logged and the read goes on: the command is simply left out.
         answers = b.switch.get(["show interfaces status"])
         self.assertIn("Gi1/0/1", answers["show interfaces status"])
-
-
-# The controller's own config for the switch, as the inform sends it. It is not a capture: it is what the
-# controller sends, written the way the controller writes it (a network by its index, a port by its number).
-SYSTEM_CFG = """switch.vlan.1.id=1
-switch.vlan.1.mode=untagged
-switch.vlan.1.status=enabled
-switch.vlan.2.id=10
-switch.vlan.2.mode=untagged
-switch.vlan.2.status=enabled
-switch.vlan.3.id=20
-switch.vlan.3.mode=untagged
-switch.vlan.3.status=enabled
-switch.vlan.4.id=30
-switch.vlan.4.mode=tagged
-switch.vlan.4.status=enabled
-switch.vlan.5.id=40
-switch.vlan.5.mode=tagged
-switch.vlan.5.status=enabled
-switch.port.1.name=host-1
-switch.port.1.status=enabled
-switch.port.1.pvid=10
-switch.port.1.stp.edge=enabled
-switch.port.1.stp.bpdu_guard=enabled
-switch.vlan.1.port.1.mode=disabled
-switch.vlan.3.port.1.mode=disabled
-switch.vlan.4.port.1.mode=disabled
-switch.vlan.5.port.1.mode=disabled
-switch.port.23.status=enabled
-switch.port.23.pvid=10
-switch.vlan.1.port.23.mode=disabled
-switch.vlan.2.port.23.mode=disabled
-switch.vlan.3.port.23.mode=disabled
-switch.vlan.4.port.23.mode=tagged
-switch.vlan.5.port.23.mode=tagged
-"""

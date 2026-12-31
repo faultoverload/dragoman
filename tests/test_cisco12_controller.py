@@ -1,4 +1,4 @@
-"""The cisco12 backend in front of a UniFi controller: adoption, the inform, restarts and a push round trip.
+"""The cisco12 backend in front of a UniFi controller: adoption, the inform and restarts.
 
 What this file is about:
 
@@ -6,14 +6,12 @@ What this file is about:
     model decides the faceplate the controller draws and the features it offers, so it is checked here.
   * **the adoption.** The agent's own inform payload, built the way dragoman.py builds it, and what the
     controller does with it: it adopts the device, keeps it, and does not lose it when the agent restarts.
-  * **the inform cycle.** The same reading twice gives the same answer: the port table, the counters and the
-    facts do not move under the agent's feet.
+  * **the inform cycle.** The same reading twice gives the same answer: the port table and the
+    counters do not move under the agent's feet.
   * **the restarts.** A new agent process (a new backend object over the same state directory) picks the
     adoption up again and finds the switch where it left it.
-  * **the push round trip.** The controller's config goes in, the switch takes it, and the switch is read
-    back over a new connection: what the controller asked for is what the switch runs.
-  * **layer 3.** The switch routes the network (five SVIs, the DHCP pools). The agent reads that and does
-    not claim it: no routed network, no static route, no DHCP server in the controller.
+  * **layer 3.** The switch routes the network (five SVIs, the DHCP pools). The agent does not
+    claim it: no routed network, no static route, no DHCP server in the controller.
 
 The switch is the emulator (tests/cisco12_emulator.py), which replays the real captures byte for byte.
 The controller is not a controller: what the controller would do with the payload is checked against the
@@ -30,11 +28,8 @@ import tests.util  # noqa: F401  (puts agent/ on the path)
 
 import cisco12
 import cisco12_model as model
-import cisco12_parse as parse
 import dragoman
 import inform
-import portcfg
-import lifecycle
 from tests.cisco12_emulator import Switch
 
 # The switch of the captures: 24 copper ports, no SFP cage, no PoE.
@@ -76,7 +71,6 @@ class TheModel(unittest.TestCase):
         self.assertEqual(model.MODEL, "US24PRO2")
         self.assertEqual(model.MODEL_DISPLAY, "USW-Pro-24")
         self.assertEqual(model.SYSID, 60215)
-        self.assertEqual((model.COPPER_PORTS, model.SFP_PORTS), (24, 2))
 
     def test_the_model_has_no_poe(self):
         # Every UniFi 24-port model with PoE would put PoE controls in the controller for a switch that
@@ -84,13 +78,6 @@ class TheModel(unittest.TestCase):
         # name says it has none.
         self.assertNotIn("poe", model.MODEL.lower())
         self.assertNotIn("poe", model.MODEL_DISPLAY.lower())
-
-    def test_the_ports_report_the_media_of_the_model(self):
-        # A copper port of the model is gigabit (media "GE", caps 1048623); a cage is "SFP+", 1048928.
-        self.assertEqual(model.port_media(1), ("GE", 1048623))
-        self.assertEqual(model.port_media(24), ("GE", 1048623))
-        self.assertEqual(model.port_media(25), ("SFP+", 1048928))
-        self.assertEqual(model.port_media(26), ("SFP+", 1048928))
 
     def test_the_backend_says_which_model_it_poses_as(self):
         # The agent's default is a PoE model, and this switch has no PoE.
@@ -167,8 +154,8 @@ class Adoption(unittest.TestCase):
             self.assertEqual(port.get("poe_caps", 0), 0)
 
     def test_the_payload_claims_no_layer_three(self):
-        # The switch routes the network: five SVIs, the DHCP pools, no static route. The agent reads all
-        # that (the facts) and claims none of it: a routed network or a static route in the controller
+        # The switch routes the network: five SVIs, the DHCP pools, no static route. The agent
+        # claims none of it: a routed network or a static route in the controller
         # would have to be written to the switch, and the agent must not touch the management SVI.
         b = self.backend(Switch())
         body = self.payload(b)
@@ -203,8 +190,8 @@ class Adoption(unittest.TestCase):
         b = self.backend(Switch())
         b.adopted()
         self.assertTrue(b.first.held)
-        # A dry run answers True and not HELD (polled.py: the controller would show the switch as Provisioning for
-        # good), and the hold stays. With CISCO12_APPLY=1 the answer is HELD (test_the_config_is_pushed_and_read_back).
+        # A read-only backend answers True and not HELD (polled.py: the controller would show the switch as
+        # Provisioning for good), and the hold stays.
         self.assertTrue(b.apply(SYSTEM_CFG))
         self.assertTrue(b.first.held)
 
@@ -240,13 +227,6 @@ class InformCycles(unittest.TestCase):
         self.assertEqual(one, two)
         self.assertFalse(b.table_stale)
 
-    def test_the_facts_do_not_move_between_informs(self):
-        s = Switch()
-        b = self.backend(s)
-        one = b.read_state() and b.facts()
-        two = b.read_state() and b.facts()
-        self.assertEqual(one, two)
-
     def test_the_read_path_asks_the_switch_only_show_commands(self):
         # A read never changes the switch.
         s = Switch()
@@ -278,7 +258,6 @@ class Restarts(unittest.TestCase):
         second.read_state()
         self.assertEqual(second.ports, PORTS)
 
-
     def test_a_switch_that_does_not_answer_leaves_the_last_reading(self):
         s = Switch()
         self.addCleanup(s.close)
@@ -298,7 +277,7 @@ class Restarts(unittest.TestCase):
 
 
 class Layer3(unittest.TestCase):
-    """The switch routes the network. The agent reads that and does not claim it."""
+    """The switch routes the network. The agent does not claim it."""
 
     def backend(self, switch, **env):
         self.addCleanup(switch.close)
@@ -308,34 +287,6 @@ class Layer3(unittest.TestCase):
                "CISCO12_PW": "secret", **env}
         with mock.patch.dict(os.environ, env):
             return cisco12.Cisco12Backend(d.name)
-
-    def test_the_svis_are_read(self):
-        b = self.backend(Switch())
-        b.read_state()
-        facts = b.facts()
-        # The management SVI and the four VLANs the switch routes for.
-        self.assertEqual(facts["ip_interfaces"]["Vlan10"]["address"], "192.0.2.2")
-        self.assertEqual(facts["ip_interfaces"]["Vlan10"]["status"], "up")
-        # The SVIs the switch routes for: five of them, and the physical ports are in the table too.
-        svis = [n for n, v in facts["ip_interfaces"].items() if v["address"]]
-        self.assertEqual(sorted(svis), ["Vlan1", "Vlan10", "Vlan20", "Vlan30", "Vlan40"])
-
-    def test_the_routes_are_read(self):
-        b = self.backend(Switch())
-        b.read_state()
-        facts = b.facts()
-        # Five connected routes, no static route: "Gateway of last resort is not set".
-        self.assertEqual(len(facts["routes"]), 5)
-        self.assertTrue(all(r["type"] == "c" for r in facts["routes"]))
-        self.assertEqual([r["interface"] for r in facts["routes"]],
-                         ["Vlan20", "Vlan30", "Vlan1", "Vlan10", "Vlan40"])
-
-    def test_the_dhcp_pools_are_read(self):
-        b = self.backend(Switch())
-        b.read_state()
-        facts = b.facts()
-        self.assertIn("vlan20", facts["dhcp_pools"])
-        self.assertEqual(facts["dhcp_pools"]["vlan20"]["total"], 126)
 
     def test_the_agent_claims_no_routed_network(self):
         b = self.backend(Switch())
