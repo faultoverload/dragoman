@@ -283,13 +283,28 @@ def routes(text):
 # --- system ----------------------------------------------------------------------------------------------
 
 def uptime(text):
-    """The uptime in seconds from `show system uptime` ("277 days, 16:29"), or None."""
+    """The uptime in seconds from `show system uptime`, or None.
+
+    `uptime(1)` writes the time up in the shape the span calls for: `up 277 days, 16:29`, `up 1 day, 32 min`,
+    `up 1 day,  1:05`, `up 5 min`, `up 3:07`, `up 2 hours`. A day count, an `H:MM` (or `H:MM:SS`) and a count of
+    hours, minutes or seconds may each be there, and any may be missing.
+    """
     body = _strip_echo(text, "show system uptime")
-    m = re.search(r"up\s+(?:(\d+)\s+days?,\s*)?(\d+):(\d+)(?::(\d+))?", body)
+    m = re.search(r"\bup\s+(.*?)(?:,\s+\d+\s+users?\b|,\s+load average\b|$)", body, re.M)
     if not m:
         return None
-    days, hours, minutes, seconds = m.groups()
-    return ((int(days or 0) * 24 + int(hours)) * 60 + int(minutes)) * 60 + int(seconds or 0)
+    span = m.group(1)
+    seconds, found = 0, False
+    clock = re.search(r"(\d+):(\d+)(?::(\d+))?", span)
+    if clock:
+        hours, minutes, secs = clock.groups()
+        seconds += (int(hours) * 60 + int(minutes)) * 60 + int(secs or 0)
+        found = True
+        span = span[:clock.start()] + span[clock.end():]
+    for number, unit in re.findall(r"(\d+)\s+(day|hour|hr|min|minute|sec)s?\b", span):
+        seconds += int(number) * {"day": 86400, "hour": 3600, "hr": 3600, "min": 60, "minute": 60, "sec": 1}[unit]
+        found = True
+    return seconds if found else None
 
 
 def load_average(text):
