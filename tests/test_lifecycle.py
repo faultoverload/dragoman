@@ -131,6 +131,41 @@ class CfgversionTest(AgentCase):
         self.assertEqual((b.calls, self.state["cfgversion"]), (2, "v3"))
         self.assertNotIn("commit_errors", self.inform())
 
+    def test_an_applied_version_is_not_applied_again(self):
+        b = Backend(True)
+        self.push("v2", b)
+        for _ in range(4):
+            self.assertEqual(self.push("v2", b), 2)    # the controller repeats the config it has not seen confirmed
+        self.assertEqual((b.calls, self.state["cfgversion"]), (1, "v2"))
+
+    def test_back_to_the_applied_version_while_another_is_owed_drops_the_owed_one(self):
+        """v2 is refused (the device is still on v1), then the controller sends v1 again: v1 is not pushed again (it
+        is what the device has), and v2 is no longer owed, so the device stops reporting a commit error."""
+        b = Backend(False, True)
+        with mock.patch("time.time", return_value=1000.0):
+            self.assertEqual(self.push("v2", b), 10)
+            self.assertEqual(self.state["pending_cfg"]["cfgversion"], "v2")
+            self.assertEqual(self.push("v1", b), 2)
+        self.assertEqual(b.calls, 1)                   # only v2 was ever pushed
+        self.assertEqual(self.state["cfgversion"], "v1")
+        self.assertNotIn("pending_cfg", self.state)
+        self.assertNotIn("commit_errors", self.inform())
+
+    def test_a_dropped_version_the_controller_wants_again_is_tried_at_once(self):
+        b = Backend(False, True)
+        with mock.patch("time.time", return_value=1000.0):
+            self.push("v2", b)
+            self.push("v1", b)                          # dropped: the controller went back
+            self.push("v2", b)                          # the controller wants v2 again: tried at once, not owed any pause
+        self.assertEqual((b.calls, self.state["cfgversion"]), (2, "v2"))
+
+    def test_due_is_false_for_the_applied_version_and_drops_another_that_is_owed(self):
+        c = lifecycle.ConfigApply({"cfgversion": "v1", "pending_cfg": {"cfgversion": "v2", "error": "x", "tries": 1,
+                                                                          "next_try": 9e9}})
+        self.assertFalse(c.due("v1"))
+        self.assertIsNone(c.pending)
+        self.assertTrue(c.due("v2"))
+
     def test_pause_is_capped(self):
         c = lifecycle.ConfigApply({"cfgversion": "v1"})
         for _ in range(12):
