@@ -1,8 +1,8 @@
-"""The EdgeRouter in the controller's own flow: adoption and the inform.
+"""The EdgeRouter in the controller's own flow: adoption, the inform, and the pushed config.
 
 This is the controller integration of the EdgeOS backend (agent/edgeos.py, agent/dragoman.py). The
 harness is the project's own (tests/replay.py): a recorded controller's answers are replayed through
-dragoman.main() unchanged, so the inform loop, the adoption and the lifecycle are
+dragoman.main() unchanged, so the inform loop, the adoption, the lifecycle and the config push are
 the real code and not a mock of it. The only thing faked is the SSH transport: the router is
 answered from its recorded transcripts (tests/emulator/edgeos.py), so no packet goes to a device.
 
@@ -18,8 +18,10 @@ What is proven here and what is not:
   * **PROVEN-IN-LAB**: the agent informs as a UniFi gateway (UXG) and the payload carries the
     tables the controller reads of a gateway; the same MAC, the same model and the same state in
     every inform, so the controller sees one device and not several; the controller's pushed udapi
-    gateway config is not applied (this backend is read-only) and nothing is sent to the router.
-  * **UNPROVEN-ON-HARDWARE**: that the udapi document a real controller sends is the one parsed here.
+    gateway config is read, translated and **not sent** while the write path is off, and the
+    dry-run report says what it would do; a Forget drops the seed.
+  * **UNPROVEN-ON-HARDWARE**: that the udapi document a real controller sends is the one parsed here,
+    and that a pushed config is applied to a real router (docs/edgeos.md).
 """
 
 import copy
@@ -32,6 +34,7 @@ import tests.util  # noqa: F401  (puts agent/ on the path)
 
 import dragoman
 import edgeos
+import edgeos_flags as flags
 from tests import replay
 from tests.emulator.edgeos import Recorded
 
@@ -123,7 +126,8 @@ SYSTEM_CFG = controller_config()
 class Fake:
     """The EdgeOS backend, with the SSH transport answered from the recorded transcripts.
 
-    The backend's own code runs: the parsers, the inform payload and the apply step. Only the SSH session is replaced, so no packet goes to a router.
+    The backend's own code runs: the parsers, the inform payload, the translator, the guard and
+    the apply step. Only the SSH session is replaced, so no packet goes to a router.
     """
 
     def __init__(self):
@@ -162,6 +166,12 @@ def backend():
         b._error = None
         b._last = 0.0
         b._rates = edgeos.live.Rates()
+        b._seed = None
+        b._seed_error = None
+        b.flags = flags.state({})
+        b.override = False
+        b.last_push = None
+        b._guard = None
     b._fake = fake
     b.read = fake.read
     b._ask = fake.ask
@@ -297,7 +307,7 @@ class GatewayInformTest(unittest.TestCase):
             if command.startswith("show ") or command.startswith("/"):
                 continue
             self.fail(f"the agent asked the router for something that is not a read: {command!r}")
-        self.assertNotIn("show configuration", asked)     # the router's whole configuration is not read
+        self.assertIn("show configuration", asked)
 
     def test_the_agent_restarts_and_the_controller_still_sees_one_device(self):
         # The agent's state survives a restart: the same MAC, the same model, the same state. The
@@ -311,6 +321,153 @@ class GatewayInformTest(unittest.TestCase):
         self.assertEqual(r.state["authkey"], "6b2e1f0c9d8a7b6c5d4e3f2a1b0c9d8e")
         self.assertEqual(r.state["cfgversion"], "abc123")
         self.assertTrue(r.state["adopted"])
+
+
+class PushedConfigTest(unittest.TestCase):
+    """The controller's pushed config: read, translated, and not sent while the write path is off."""
+
+    ADOPTED = {"adopted": True, "authkey": "6b2e1f0c9d8a7b6c5d4e3f2a1b0c9d8e", "cfgversion": "0" * 32}
+
+    def replay(self, steps, env=None, start=None):
+        b = backend()
+        sequence = gateway_sequence(steps, start)
+        with mock.patch.dict(os.environ, {**EDGEOS_ENV, "DEVICE_BACKEND": "edgeos", **(env or {})}):
+            result = replay.replay("gateway", self, sequence=sequence, backend=b)
+        result.fake = b._fake
+        return result
+
+    def test_the_pushed_config_reaches_the_backend_and_is_not_sent(self):
+        r = self.replay([{"inform": {"_type": "setparam", "system_cfg": SYSTEM_CFG,
+                                     "cfgversion": "a" * 32}},
+                         {"inform": 404}], start=self.ADOPTED)
+        # The config reached the backend: the controller's udapi document was read.
+        self.assertEqual(len(r.backend.applied), 1, r.logs)
+        # And nothing was sent to the router: the write path is off by default.
+        push = r.backend.last_push
+        self.assertIsNotNone(push)
+        self.assertFalse(push["sent"])
+        self.assertTrue(push["dry_run"])
+        self.assertIn("the write path is off", push["reason"])
+
+    def test_the_dry_run_says_what_it_would_do(self):
+        # A feature flag on, so there is something to render. The master switch is still off, so
+        # nothing is sent.
+        r = self.replay([{"inform": {"_type": "setparam", "system_cfg": SYSTEM_CFG,
+                                     "cfgversion": "a" * 32}}],
+                        env={"EDGEOS_FEATURE_STATIC_ROUTES": "1"},
+                        start=self.ADOPTED)
+        push = r.backend.last_push
+        kinds = {change["kind"] for change in push["changes"]}
+        # The controller's own config: the static route.
+        self.assertTrue(kinds, "the dry run rendered nothing")
+        self.assertIn("static_route", kinds)
+        # And it was a dry run: nothing was sent.
+        self.assertFalse(push["sent"])
+
+    def test_a_feature_that_is_off_is_not_rendered_at_all(self):
+        # The same config with every feature off: the translator renders nothing, and the report
+        # names the features that were off, so a config the agent only partly understood is visible.
+        r = self.replay([{"inform": {"_type": "setparam", "system_cfg": SYSTEM_CFG,
+                                     "cfgversion": "a" * 32}}], start=self.ADOPTED)
+        self.assertEqual(r.backend.last_push["changes"], [])
+        self.assertIn("static_routes", r.backend.last_push["features"]["disabled"])
+
+    def test_the_guard_refuses_the_lockout_changes_and_the_push_says_so(self):
+        # A config that replaces the router's way out: a static route to 0.0.0.0/0.
+        def default_route(document):
+            document["routes/static"] = [{"destination": "0.0.0.0/0", "nextHop": "198.18.1.2"}]
+        r = self.replay([{"inform": {"_type": "setparam", "system_cfg": controller_config(default_route),
+                                     "cfgversion": "a" * 32}}], env={"EDGEOS_FEATURE_STATIC_ROUTES": "1"},
+                        start=self.ADOPTED)
+        refused = r.backend.last_push["refused"]
+        self.assertTrue(refused, "the guard refused nothing")
+        # And the refusal carries a reason the operator can act on.
+        for item in refused:
+            self.assertTrue(item["reason"])
+        self.assertIn("edgeos", r.logs)
+
+    def test_the_same_config_twice_is_one_push(self):
+        r = self.replay([{"inform": {"_type": "setparam", "system_cfg": SYSTEM_CFG, "cfgversion": "a" * 32}},
+                         {"inform": {"_type": "setparam", "system_cfg": SYSTEM_CFG, "cfgversion": "a" * 32}}],
+                        start=self.ADOPTED)
+        # The second answer carries no new config version, so the agent does not push again.
+        self.assertEqual(len(r.backend.applied), 1)
+
+    def test_the_reported_version_follows_the_applied_config(self):
+        r = self.replay([{"inform": {"_type": "setparam", "system_cfg": SYSTEM_CFG, "cfgversion": "a" * 32}},
+                         {"inform": 404}], start=self.ADOPTED)
+        # The controller is told which config the device runs.
+        self.assertEqual(r.informs[-1]["cfgversion"], "a" * 32)
+        self.assertEqual(r.state["cfgversion"], "a" * 32)
+
+    def test_a_forget_drops_the_seed(self):
+        b = backend()
+        b._seed = {"networks": [{"name": "LAN"}], "imported": True}
+        with mock.patch.dict(os.environ, {**EDGEOS_ENV, "DEVICE_BACKEND": "edgeos"}):
+            result = replay.replay("gateway", self, sequence=gateway_sequence(
+                [{"inform": 404}, {"inform": {"_type": "setdefault"}}],
+                {"adopted": True, "authkey": "6b2e1f0c9d8a7b6c5d4e3f2a1b0c9d8e",
+                 "cfgversion": "abc123"}), backend=b)
+        self.assertIsNone(b._seed, "the seed of the forgotten controller was kept")
+        self.assertIn("forgetting the adoption", result.logs)
+
+    def test_a_new_adoption_drops_the_seed(self):
+        b = backend()
+        b._seed = {"networks": [{"name": "LAN"}], "imported": True}
+        b.adopted()
+        self.assertIsNone(b._seed, "the seed of the old controller was kept")
+
+
+class AdoptionOverInformTest(unittest.TestCase):
+    """The adoption over inform: the controller takes the device and pushes its config."""
+
+    def test_the_adoption_over_inform_is_taken_and_the_config_that_follows_is_applied(self):
+        b = backend()
+        key = "6b2e1f0c9d8a7b6c5d4e3f2a1b0c9d8e"
+        mgmt = f"authkey={key}\ninform_url=http://192.0.2.1:8080/inform\n"
+        with mock.patch.dict(os.environ, {**EDGEOS_ENV, "DEVICE_BACKEND": "edgeos"}):
+            result = replay.replay("gateway", self, sequence=gateway_sequence([
+                {"inform": {"_type": "setparam", "mgmt_cfg": mgmt, "system_cfg": SYSTEM_CFG,
+                            "cfgversion": "b" * 32}},
+                {"inform": 404}]), backend=b)
+        # The device is adopted: state 2, and not the default key.
+        self.assertEqual(result.informs[-1]["state"], 2)
+        self.assertFalse(result.informs[-1]["default"])
+        self.assertEqual(result.state["authkey"], key)
+        # And the config the new controller sent was applied (dry-run: not sent to the router).
+        self.assertEqual(len(b.applied), 1)
+        self.assertIn("adoption over inform", result.logs)
+
+
+class AdoptionGuardTest(unittest.TestCase):
+    """The adoption guard: an adoption over inform is refused while the write path is armed."""
+
+    ARMED = {"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_STATIC_ROUTES": "1"}
+
+    def test_an_adoption_over_inform_is_refused_while_the_write_path_is_armed(self):
+        b = backend()
+        with mock.patch.dict(os.environ, {**EDGEOS_ENV, **self.ARMED}):
+            reason = b.adopt_guard("inform")
+        self.assertIsNotNone(reason)
+        self.assertIn("EDGEOS_APPLY", reason)
+
+    def test_an_adoption_over_inform_is_allowed_while_the_write_path_is_off(self):
+        b = backend()
+        with mock.patch.dict(os.environ, EDGEOS_ENV):
+            self.assertIsNone(b.adopt_guard("inform"))
+
+    def test_the_master_switch_alone_does_not_arm_the_write_path(self):
+        # EDGEOS_APPLY=1 with no feature flag on is still read-only: nothing may be pushed.
+        b = backend()
+        with mock.patch.dict(os.environ, {**EDGEOS_ENV, "EDGEOS_APPLY": "1"}):
+            self.assertTrue(b.read_only)
+            self.assertIsNone(b.adopt_guard("inform"))
+
+    def test_an_adoption_over_ssh_is_always_allowed(self):
+        b = backend()
+        with mock.patch.dict(os.environ, {**EDGEOS_ENV, **self.ARMED}):
+            self.assertIsNone(b.adopt_guard("site"))
+            self.assertIsNone(b.adopt_guard("factory"))
 
 
 if __name__ == "__main__":

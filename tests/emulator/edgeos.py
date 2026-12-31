@@ -33,6 +33,7 @@ TRANSCRIPTS = {
     "show dhcp statistics": "show-dhcp-statistics.txt",
     "show ip route": "show-ip-route.txt",
     "show ubnt offload": "show-ubnt-offload.txt",
+    "show configuration": "show-configuration.txt",
 }
 # The files in /proc and /sys, as they were read.
 FILES = {

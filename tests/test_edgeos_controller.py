@@ -110,7 +110,8 @@ class StabilityTest(unittest.TestCase):
         """An agent restart: the state on disk is what the next start reads.
 
         The agent is run twice over the same state directory, as a restart would. The second run
-        must present the same adopted device, with the same config version.
+        must present the same adopted device, with the same config version, and it must not push
+        the controller's config again: the version is the one it applied already.
         """
         with tempfile.TemporaryDirectory() as state_dir:
             first, b = self.run_agent(
@@ -130,6 +131,9 @@ class StabilityTest(unittest.TestCase):
             self.assertEqual(second.informs[-1]["model"], "UXG")
             self.assertEqual(second.state["cfgversion"], "a" * 32)
             self.assertTrue(second.state["adopted"])
+            # And the config the controller sent was not pushed again: the version was applied
+            # already, and the agent does not push a config it has run.
+            self.assertEqual(len(b2.applied), 0, "the config was pushed again after the restart")
 
     def test_the_adoption_survives_the_state_on_disk(self):
         """The state the agent saved is the state the next start reads, verbatim."""
@@ -144,6 +148,110 @@ class StabilityTest(unittest.TestCase):
                 saved = json.load(fh)
             self.assertTrue(saved["adopted"])
             self.assertEqual(saved["authkey"], self.ADOPTED["authkey"])
+
+
+class RoundTripTest(unittest.TestCase):
+    """The controller's config round trip: inform, push, translator, guard, router.
+
+    The controller pushes a udapi gateway config; the agent reads it, translates it into the
+    router's own commands, checks it against the lock-out guard and sends it. This test runs that
+    whole way through the project's own harness, with the write path armed for one feature, and
+    checks what the router would be given.
+
+    What is proven here: the controller's pushed config reaches the router's command set, through
+    the real inform loop, and the guard still judges it. What is not: that a real router accepts
+    these commands (no router has ever been written to through this agent).
+    """
+
+    ADOPTED = {"adopted": True, "authkey": "6b2e1f0c9d8a7b6c5d4e3f2a1b0c9d8e", "cfgversion": "abc123"}
+    VERSION = "b" * 32
+
+    def run_agent(self, steps, env, start=None, state_dir=None):
+        """One run of the agent with the EdgeOS backend and the environment `env`."""
+        b = backend()
+        sequence = {"start": dict(start or {})}, steps
+        with mock.patch.dict(os.environ, {**EDGEOS_ENV, "DEVICE_BACKEND": "edgeos", **env}):
+            result = replay.replay("gateway", self, sequence=sequence, backend=b, state_dir=state_dir)
+        result.fake = b._fake
+        return result, b
+
+    def test_the_pushed_config_reaches_the_router_with_the_write_path_on(self):
+        """One feature flag on: the controller's config is translated and the commands are sent."""
+        sent = []
+
+        class FakeApplier:
+            """The applier, with the write session faked: it records what would be sent."""
+
+            def __init__(self, factory, **kwargs):
+                self.factory = factory
+
+            async def apply(self, changes, deletes=(), journal=None):
+                commands = [command for change in changes for command in change.commands]
+                sent.extend(commands)
+                return {"changed": True, "confirmed": True, "saved": False, "checks": [],
+                        "commands": commands, "reason": "committed and confirmed"}
+
+        steps = [{"inform": {"_type": "setparam", "system_cfg": SYSTEM_CFG, "cfgversion": self.VERSION}},
+                 {"inform": 404}]
+        with mock.patch.object(edgeos.apply_, "Applier", FakeApplier):
+            result, b = self.run_agent(steps, {"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_STATIC_ROUTES": "1"},
+                                       start=self.ADOPTED)
+        # The agent told the controller the config was applied.
+        self.assertEqual(result.state["cfgversion"], self.VERSION)
+        self.assertNotIn("pending_cfg", result.state)
+        # The static route of the controller's config is on the router's command list.
+        self.assertTrue(any("198.19.0.0/24" in command for command in sent), sent)
+        self.assertTrue(any("198.18.1.2" in command for command in sent), sent)
+        # And only the feature that was armed: the other features of the config are not sent.
+        self.assertFalse(any("dnat" in command.lower() for command in sent), sent)
+
+    def test_the_pushed_config_is_not_pushed_twice(self):
+        """The controller sends the config again with every answer: it is applied once."""
+        sent = []
+
+        class FakeApplier:
+            def __init__(self, factory, **kwargs):
+                pass
+
+            async def apply(self, changes, deletes=(), journal=None):
+                commands = [command for change in changes for command in change.commands]
+                sent.extend(commands)
+                return {"changed": True, "confirmed": True, "saved": False, "checks": [],
+                        "commands": commands, "reason": "committed and confirmed"}
+
+        steps = [{"inform": {"_type": "setparam", "system_cfg": SYSTEM_CFG, "cfgversion": self.VERSION}},
+                 {"inform": {"_type": "setparam", "system_cfg": SYSTEM_CFG, "cfgversion": self.VERSION}},
+                 {"inform": 404}]
+        with mock.patch.object(edgeos.apply_, "Applier", FakeApplier):
+            _result, _b = self.run_agent(steps, {"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_STATIC_ROUTES": "1"},
+                                         start=self.ADOPTED)
+        # Two answers, one push: the second one is the version the agent applied already.
+        self.assertEqual(len(sent), len(set(sent)), "the same config was pushed twice")
+
+    def test_the_guard_still_judges_the_pushed_config(self):
+        """A config that replaces the default route is refused, through the whole flow."""
+        locked = controller_config(changes=lambda document: document["routes/static"].append(
+            {"destination": "0.0.0.0/0", "nextHop": "198.18.1.2"}))
+        sent = []
+
+        class FakeApplier:
+            def __init__(self, factory, **kwargs):
+                pass
+
+            async def apply(self, changes, deletes=(), journal=None):
+                sent.extend(command for change in changes for command in change.commands)
+                return {"changed": True, "confirmed": True, "saved": False, "checks": [],
+                        "commands": [], "reason": "committed and confirmed"}
+
+        steps = [{"inform": {"_type": "setparam", "system_cfg": locked, "cfgversion": self.VERSION}},
+                 {"inform": 404}]
+        with mock.patch.object(edgeos.apply_, "Applier", FakeApplier):
+            _result, b = self.run_agent(steps, {"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_STATIC_ROUTES": "1"},
+                                        start=self.ADOPTED)
+        # The guard refused it: the default route was not touched, and no route was written.
+        self.assertEqual(sent, [])
+        self.assertFalse(b.last_push.get("sent", False))
+        self.assertTrue(b.last_push.get("reason") or b.last_push.get("refused"))
 
 
 class ScratchControllerTest(unittest.TestCase):

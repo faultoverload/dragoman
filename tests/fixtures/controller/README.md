@@ -18,4 +18,4 @@ refusals are exercised too.
 
 **What this proves and what it does not.** It proves that the agent reads a document of the shape
 a controller sends. It does **not** prove that a 10.6.x controller sends exactly this document:
-the document a real controller sends this agent has not been compared with it. See `docs/edgeos.md`.
+no controller has ever sent this agent a config. See `docs/edgeos.md`.

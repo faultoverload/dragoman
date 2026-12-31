@@ -280,6 +280,126 @@ class Payload(unittest.TestCase):
                          self.reading["uptime"])
 
 
+class BackendSeedAndDrift(unittest.TestCase):
+    """The backend's own seed and drift: the router's configuration, imported and compared."""
+
+    class Fake(edgeos.EdgeOSBackend):
+        """A backend whose SSH session is the recorded one."""
+
+        def __init__(self):
+            self.host = "198.18.1.1"
+            self._reading = None
+            self._error = None
+            self._last = 0.0
+            self._rates = live.Rates()
+            self._seed = None
+            self._seed_error = None
+            self.rec = emulator.Recorded()
+
+        def _ask(self):
+            """The same shape as the backend's own: a coroutine that gives the answers and the files."""
+            async def go():
+                return await edgeos.EdgeOS(self.rec).read()
+            return go()
+
+    def test_the_seed_of_the_real_capture_is_the_router_s_own_configuration(self):
+        backend = self.Fake()
+        got = backend.seed()
+        self.assertIsNotNone(got)
+        self.assertTrue(got["read_only"])
+        self.assertFalse(got["pushed"])
+        self.assertEqual([n["name"] for n in got["networks"]],
+                         ["eth1", "eth1.20", "eth1.30", "eth1.40", "eth2"])
+        # Every object says the router owns it.
+        for network in got["networks"]:
+            self.assertEqual(network["owned_by"], "router")
+
+    def test_the_drift_of_an_unchanged_router_is_nothing(self):
+        backend = self.Fake()
+        report = backend.drift()
+        self.assertTrue(report["available"])
+        self.assertTrue(report["in_sync"])
+        self.assertEqual(report["count"], 0)
+        self.assertFalse(report["repaired"])
+
+    def test_the_drift_of_a_changed_router_is_reported(self):
+        """The configuration the router answers with is changed, and the drift says so.
+
+        This is the real case: the controller imported the configuration when it started, and
+        somebody changed the router by hand after that. The seed is the old one, the running
+        configuration is the new one, and the difference is reported.
+        """
+        backend = self.Fake()
+        backend.seed()                       # the seed: the configuration as it was
+        # The router's answer changes under the backend's feet.
+        backend.rec.transcripts["show configuration"] = backend.rec.transcripts["show configuration"].replace(
+            "address 198.18.1.1/27", "address 198.18.1.9/27")
+        report = backend.drift()
+        self.assertFalse(report["in_sync"])
+        self.assertGreater(report["count"], 0)
+        self.assertFalse(report["repaired"])
+        # The difference names the network and the field that changed.
+        paths = [tuple(difference["path"]) for difference in report["differences"]]
+        self.assertIn(("network", "eth1", "addresses"), paths)
+        self.assertIn(("interface", "eth1", "addresses"), paths)
+
+    def test_the_drift_of_a_router_that_gained_a_network_is_reported(self):
+        """A network the router did not have before shows up as an extra."""
+        backend = self.Fake()
+        backend.seed()
+        backend.rec.transcripts["show configuration"] = backend.rec.transcripts["show configuration"].replace(
+            "        vif 40 {\n", "        vif 50 {\n            address 198.18.5.2/24\n            description New\n        }\n        vif 40 {\n")
+        report = backend.drift()
+        self.assertFalse(report["in_sync"])
+        self.assertIn("extra", [difference["kind"] for difference in report["differences"]])
+
+    def test_the_drift_of_a_router_that_lost_a_network_is_reported(self):
+        """A network the router had before and does not have now shows up as missing."""
+        backend = self.Fake()
+        backend.seed()
+        backend.rec.transcripts["show configuration"] = backend.rec.transcripts["show configuration"].replace(
+            "        vif 40 {\n            address 198.18.4.2/24\n            address dhcpv6\n            description Testing\n        }\n", "")
+        report = backend.drift()
+        self.assertFalse(report["in_sync"])
+        self.assertIn("missing", [difference["kind"] for difference in report["differences"]])
+
+    def test_the_drift_of_a_router_whose_dhcp_scope_changed_is_reported(self):
+        """A DHCP scope that changed is a difference too."""
+        backend = self.Fake()
+        backend.seed()
+        backend.rec.transcripts["show configuration"] = backend.rec.transcripts["show configuration"].replace(
+            "                lease 86400", "                lease 3600")
+        report = backend.drift()
+        self.assertFalse(report["in_sync"])
+        self.assertIn(("dhcp_scope", "LAN", "lease"),
+                      [tuple(difference["path"]) for difference in report["differences"]])
+
+    def test_the_drift_repairs_nothing(self):
+        """The report names the differences and changes nothing."""
+        backend = self.Fake()
+        backend.seed()
+        backend.rec.transcripts["show configuration"] = backend.rec.transcripts["show configuration"].replace(
+            "address 198.18.1.1/27", "address 198.18.1.9/27")
+        report = backend.drift()
+        self.assertTrue(report["read_only"])
+        self.assertFalse(report["repaired"])
+        self.assertEqual(report["repaired_count"], 0)
+        # The router was not asked to do anything about it.
+        self.assertNotIn("commit", " ".join(backend.rec.asked))
+        self.assertNotIn("set ", " ".join(backend.rec.asked))
+
+    def test_the_drift_says_so_when_the_configuration_cannot_be_read(self):
+        class Broken(self.Fake):
+            def _ask(self):
+                raise ConnectionError("no route to the router")
+
+        backend = Broken()
+        report = backend.drift()
+        self.assertFalse(report["available"])
+        self.assertFalse(report["in_sync"])
+        self.assertIn("could not be read", report["summary"])
+
+
 class ReadOnly(unittest.TestCase):
     """The promise that the live path cannot write to the router."""
 
@@ -295,14 +415,18 @@ class ReadOnly(unittest.TestCase):
                 for name in names + ([module_name] if module_name else []):
                     self.assertNotIn(name, ("asyncssh", "subprocess", "socket", "paramiko"))
 
-    def test_the_whole_configuration_is_not_read_and_every_write_is_refused(self):
-        """`show configuration` is not on the allow-list: the backend has no use for the router's whole
-        configuration. Every write is refused."""
-        self.assertNotIn("show configuration", edgeos.ALLOWED)
+    def test_the_configuration_is_a_read_on_the_allow_list(self):
+        """`show configuration` is on the allow-list: it says what the router runs and changes
+        nothing. Every write is still refused."""
+        self.assertIn("show configuration", edgeos.ALLOWED)
         for command in ("commit", "configure", "set system host-name x", "delete", "load", "save"):
             with self.subTest(command=command):
                 with self.assertRaises(edgeos.CommandRefused):
                     edgeos.check_command(command)
+
+    def test_the_emulator_answers_the_configuration(self):
+        rec = emulator.Recorded()
+        self.assertIn("show configuration", rec.transcripts)
 
 
 if __name__ == "__main__":
