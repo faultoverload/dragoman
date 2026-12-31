@@ -61,6 +61,7 @@ class Firmware:
             return 'tip="Operation successful."'
         q = {k: v[0] for k, v in parse_qs(query).items()}
         if path == "/vlan_8021q_based_set.cgi":
+            self.raw["names"][q["qvlanid"]] = q["qvlanname"]
             for key, code in (("plain", "0"), ("tag", "1")):
                 self.raw[key][q["qvlanid"]] = [i for i in w.PORTS if q[f"tag_{i}"] == code]
         elif path == "/vlan_port_pvid_set.cgi":
@@ -136,13 +137,119 @@ class Writes(unittest.TestCase):
         self.assertEqual(self.device.raw, self.original)
 
     def test_new_vlan(self):
-        with self.assertLogs("dragoman", level="INFO") as logs:
-            self.assertTrue(
-                self.switch.apply(message({7: {"pvid": 40}, 8: {"status": "disabled"}}, [*NETS, (40, "tagged")]))
+        for opts in ({"pvid": 40}, {"@1": "exclude"}):
+            with self.assertLogs("dragoman", level="INFO") as logs:
+                self.assertFalse(
+                    self.switch.apply(message({7: opts, 8: {"status": "disabled"}}, [*NETS, (40, "tagged")]))
+                )
+            self.assertIn("invalid native", " ".join(logs.output))
+        self.assertFalse(self.device.events)
+        self.assertTrue(
+            self.switch.apply(
+                message({7: {"@4": "tagged"}, 8: {"status": "disabled"}}, [*NETS, (40, "tagged")])
             )
-        self.assertIn("absent on switch", " ".join(logs.output))
-        self.assertEqual(self.device.raw["pvid"][6], 1)
+        )
         self.assertFalse(self.switch.read_config().ports[8].enabled)
+        self.assertFalse(self.switch.live.ports[7].tagged)
+
+    def test_switch_only(self):
+        for members in ([3], [], [8]):
+            self.device.raw["tag"]["30"] = members[:]
+            self.device.raw["ports"][6][0] = 1
+            self.assertTrue(self.switch.apply(message({7: {"status": "disabled"}}, NETS[:2])))
+            self.assertEqual(self.device.raw["tag"]["30"], members)
+            self.assertEqual(self.device.raw["ports"][6][0], 0)
+        self.device.raw["pvid"][9] = 30
+        self.device.raw["plain"]["30"] = [10]
+        self.assertTrue(self.switch.apply(message(nets=NETS[:2])))
+        self.assertEqual(self.device.raw["pvid"][9], 30)
+
+    def test_uplink_tags(self):
+        self.device.raw["tag"]["30"] = []
+        self.switch.protect = {3, 9}
+        self.assertTrue(self.switch.apply(message({7: {"status": "disabled"}})))
+        self.assertEqual(self.device.raw["tag"]["30"], [])
+        self.switch.protect = {9}
+        self.assertTrue(self.switch.apply(message()))
+        self.assertEqual(self.device.raw, self.original)
+        self.assertFalse(self.switch.apply(message({3: {"pvid": 20}})))
+        self.assertFalse(self.switch.apply(message({3: {"@3": "exclude"}})))
+        self.assertTrue(self.switch.apply(message({3: {"@3": "exclude"}, 7: {"@3": "tagged"}})))
+        self.assertEqual(self.device.raw["tag"]["30"], [7])
+        self.assertEqual(self.device.raw["ports"], self.original["ports"])
+
+    def test_odd_and_names(self):
+        self.device.raw["names"]["20"] = "Lab Test"
+        self.device.raw["plain"]["20"] = [6]
+        self.device.raw["plain"]["30"] = [6]
+        self.assertTrue(self.switch.read_config().ports[6].odd)
+        with self.assertLogs("dragoman", level="INFO") as logs:
+            self.assertTrue(self.switch.apply(message({7: {"pvid": 20}})))
+        self.assertIn("port 7: VLAN 1 stays", " ".join(logs.output))
+        self.assertEqual(self.device.raw["plain"]["20"], [6, 7])
+        self.assertEqual(self.device.raw["plain"]["30"], [6])
+        self.assertEqual(self.device.raw["names"]["20"], "Lab Test")
+        self.assertFalse(self.switch.apply(message({6: {"pvid": 30}})))
+
+    def test_rate_and_flow(self):
+        self.device.raw["ports"][6][2] = 1
+        change = message(
+            {7: {"autoneg": "disabled", "speed": 10, "duplex": "disabled", "egress_rate_limit_kbps": 1500}}
+        )
+        self.assertTrue(self.switch.apply(change))
+        self.assertEqual(self.device.raw["limits"][6], [512, 1472])
+        self.assertEqual(self.device.raw["ports"][6][:3], [1, 2, 1])
+        self.device.events.clear()
+        self.assertTrue(self.switch.apply(change))
+        self.assertFalse(self.switch.apply(message({7: {"egress_rate_limit_kbps": 1}})))
+        self.assertFalse(self.device.events)
+
+    def test_retention(self):
+        keep = self.switch.root / "manual.cfg"
+        keep.touch()
+        for i in range(8):
+            self.assertTrue(self.switch.apply(message({7: {"pvid": 20 if i % 2 == 0 else 1}})))
+        self.assertTrue(keep.exists())
+        self.assertEqual(len(list(self.switch.root.glob("*.cfg"))), 6)
+
+    def test_timeout_after_write(self):
+        for failure in ("/port_setting.cgi", "/savingconfig.cgi", "/vlan_8021q_based_set.cgi"):
+            with self.subTest(failure=failure):
+                self.check_timeout(failure)
+
+    def check_timeout(self, failure):
+        failed = []
+
+        def change(url, fields=None):
+            result = original(url, fields)
+            if url.partition("?")[0] == failure and not failed:
+                failed.append(1)
+                raise TimeoutError()
+            return result
+
+        def snapshot(get):
+            if failed == [1]:
+                failed.append(2)
+                raise TimeoutError()
+            return self.device.snapshot(get)
+
+        original = self.device.change
+        with (
+            patch.object(w, "snapshot", snapshot),
+            patch.object(self.device, "change", change),
+            patch.object(self.device, "visit", wraps=self.device.visit) as login,
+            patch.object(w.time, "sleep"),
+        ):
+            self.assertFalse(self.switch.apply(message({7: {"pvid": 20}, 8: {"status": "disabled"}})))
+            self.assertGreaterEqual(login.call_count, 4)
+        self.assertEqual(failed, [1, 2])
+        self.assertEqual(self.device.raw, self.original)
+        self.assertFalse(self.switch.unsettled())
+        self.assertEqual(
+            self.device.events.count("/savingconfig.cgi"), 2 if failure == "/savingconfig.cgi" else 0
+        )
+        self.device.events.clear()
+        self.assertTrue(self.switch.apply(message()))
 
     def test_dry_run(self):
         self.switch.apply_enabled = False
@@ -196,11 +303,26 @@ class Writes(unittest.TestCase):
             self.assertFalse(self.switch.unsettled())
 
     def test_unconfirmed_rollback(self):
-        with patch.object(w, "send", side_effect=ValueError("lost connection")):
+        def timeout(*args):
+            self.device.events.append("timeout")
+            raise TimeoutError()
+
+        def unavailable(get):
+            if len(self.device.events) > 1:
+                raise TimeoutError()
+            return self.device.snapshot(get)
+
+        with (
+            patch.object(w, "snapshot", unavailable),
+            patch.object(w.time, "monotonic", side_effect=[0, 21]),
+            patch.object(w, "send", side_effect=timeout),
+            self.assertLogs(w.log) as logs,
+        ):
             self.assertIsNone(self.switch.apply(message({7: {"pvid": 20}})))
+        self.assertIn("Power cycling", " ".join(logs.output))
         self.assertTrue(self.switch.unsettled())
         self.assertIsNone(self.switch.apply(message({7: {"pvid": 20}})))
-        self.assertEqual(self.device.events, ["/Config.cfg"])
+        self.assertEqual(self.device.events, ["/Config.cfg", "timeout"])
 
     def test_bad_backup(self):
         self.device.backup = "<html>"

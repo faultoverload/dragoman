@@ -142,15 +142,9 @@ def config(raw):
     vlans = frozenset(map(int, raw["names"]))
     for vid, name in raw["names"].items():
         require(
-            1 <= int(vid) <= 4094 and isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,16}", name),
-            "unsupported VLAN id or name",
+            1 <= int(vid) <= 4094 and isinstance(name, str),
+            "invalid VLAN id or name",
         )
-        if vid != "1":
-            require(
-                raw["plain"][vid] == [i for i in PORTS if raw["pvid"][i - 1] == int(vid)]
-                and not set(raw["tag"][vid]).intersection(raw["plain"][vid]),
-                "ambiguous native or tagged membership",
-            )
     m = raw["mirror"]
     require(
         m == {"dest": None, "rx": [], "tx": []}
@@ -162,10 +156,20 @@ def config(raw):
         vid = raw["pvid"][i - 1]
         require(vid in vlans, "PVID missing from switch")
         on, speed, _, _ = raw["ports"][i - 1]
+        plain = {int(k) for k, g in raw["plain"].items() if i in g}
+        tags = frozenset(int(k) for k, g in raw["tag"].items() if i in g)
+        odd = []
+        if vid not in plain:
+            odd.append(f"PVID {vid} is not untagged")
+        if plain - {1, vid}:
+            odd.append(f"also untagged in VLAN {sorted(plain - {1, vid})}")
+        if tags & plain:
+            odd.append("overlapping tagged and untagged membership")
         ports[i] = portcfg.Port(
             enabled=bool(on),
             native=vid,
-            tagged=frozenset(int(k) for k, g in raw["tag"].items() if i in g),
+            tagged=tags,
+            odd="; ".join(odd),
             speed=MODES[speed],
             egress=raw["limits"][i - 1][1],
             mirror=m["rx"][0] if m["dest"] == i else None,
@@ -177,7 +181,11 @@ def target(raw, want):
     new = deepcopy(raw)
     for k in raw["names"]:
         if k != "1":
-            new["plain"][k] = [i for i in PORTS if want.ports[i].native == int(k)]
+            new["plain"][k] = [
+                i
+                for i in PORTS
+                if (i in raw["plain"][k] if want.ports[i].odd else want.ports[i].native == int(k))
+            ]
             new["tag"][k] = [i for i in PORTS if int(k) in want.ports[i].tagged]
     new["mirror"] = {"dest": None, "rx": [], "tx": []}
     for i, p in want.ports.items():
@@ -193,7 +201,7 @@ def mirror_ports(m):
     return set(m["rx"] + m["tx"] + [m["dest"]]) - {None}
 
 
-def guard(old, new, allowed):
+def guard(old, new, allowed, tag_only=None):
     # Check the whole table before a forward or compensating write, including the uplink.
     for key in ("mac", "names", "dot1q", "lag"):
         require(old[key] == new[key], "switch identity or VLAN layout changed")
@@ -203,7 +211,8 @@ def guard(old, new, allowed):
         require(all(old[key][i - 1] == new[key][i - 1] for i in PORTS if i not in allowed), "another port changed")
     for key in ("tag", "plain"):
         for vid, g in old[key].items():
-            require((set(g) ^ set(new[key][vid])) <= allowed, "another VLAN member changed")
+            editable = allowed | {tag_only} if key == "tag" and vid != "1" else allowed
+            require((set(g) ^ set(new[key][vid])) <= editable, "another VLAN member changed")
     if old["mirror"] != new["mirror"]:
         require(
             (mirror_ports(old["mirror"]) | mirror_ports(new["mirror"])) <= allowed, "protected mirror endpoint"
@@ -214,7 +223,7 @@ def membership(raw, k):
     return {i: 1 if i in raw["tag"][k] else 0 for i in raw["tag"][k] + raw["plain"][k]}
 
 
-def move(web, get, old, new, allowed):
+def move(web, get, old, new, allowed, tag_only):
     # First widen each VLAN, then narrow. A removal may reset a PVID, so set PVIDs last.
     view = old
     for widen in (True, False):
@@ -227,9 +236,9 @@ def move(web, get, old, new, allowed):
             require(all(view[key] == fresh[key] for key in fresh), "VLAN changed during edit")
             fields = {"qvlanid": k, "qvlanname": name}
             fields.update({f"tag_{i}": group.get(i, 2) for i in PORTS})
-            web.change("/vlan_8021q_based_set.cgi?" + urlencode(fields))
+            web.change("/vlan_8021q_based_set.cgi?" + urlencode(fields, encoding="latin-1"))
             view = old | vlan_table(get)
-            guard(view, new, allowed)
+            guard(view, new, allowed, tag_only)
             require(membership(view, k) == group, "VLAN membership not confirmed")
     for i in sorted(allowed):
         vid = new["pvid"][i - 1]
@@ -237,10 +246,11 @@ def move(web, get, old, new, allowed):
             web.change(f"/vlan_port_pvid_set.cgi?Pvid={vid}&portSelect_{i}={i}")
 
 
-def send(web, get, old, new, allowed, up):
+def send(web, get, old, new, allowed, up, edit_tags=False):
     require(up not in allowed, "protected uplink")
-    guard(old, new, allowed)
-    move(web, get, old, new, allowed)
+    tag_only = up if edit_tags else None
+    guard(old, new, allowed, tag_only)
+    move(web, get, old, new, allowed, tag_only)
     for i in sorted(allowed):
         n = i - 1
         if old["ports"][n] != new["ports"][n]:
@@ -291,6 +301,7 @@ class ManagedSwitch(PortReader):
         self.limits.update(max_vlan_count=32, max_mirror_sessions=1)
         self.protect = portcfg.port_numbers(os.environ.get("TPLINK_PROTECT", ""))
         require(set(self.protect) <= set(PORTS), "invalid TPLINK_PROTECT port")
+        self.controller_vlans = frozenset()
         self.pending = self.root / "pending.json"
 
     def read_config(self):
@@ -301,6 +312,10 @@ class ManagedSwitch(PortReader):
 
     def fit(self, want, notes):
         vlans = self.live.vlans
+        self.controller_vlans = want.vlans
+        local = vlans - want.vlans - {1}
+        if local:
+            notes.append(f"keeping members of switch-only VLANs {sorted(local)}")
         missing = want.vlans - vlans
         if missing:
             notes.append(f"VLANs {sorted(missing)} absent on switch, omitted until created there")
@@ -312,28 +327,51 @@ class ManagedSwitch(PortReader):
             if p.name or p.guard or p.edge != "auto" or not p.stp:
                 notes.append(f"port {i}: names and spanning tree settings remain controller-only")
             p = p._replace(name=None, edge="auto", guard=False, stp=True)
-            if not p.enabled or p.mirror is not None or p.native not in vlans:
-                if p.enabled and p.mirror is None:
-                    notes.append(f"port {i}: unavailable native VLAN, keeping live memberships")
+            if 64 <= p.egress <= 1000000 and p.egress % 64:
+                rate = p.egress // 64 * 64
+                notes.append(f"port {i}: using {rate} instead of {p.egress} kbit/s (64 kbit/s steps)")
+                p = p._replace(egress=rate)
+            if not p.enabled or p.mirror is not None:
                 p = p._replace(native=have.native, tagged=have.tagged)
             else:
-                tags = vlans - {p.native} if p.tagged == portcfg.ALL else p.tagged & vlans
-                if 1 in tags:
-                    notes.append(f"port {i}: VLAN 1 stays untagged on this firmware")
-                p = p._replace(tagged=tags - {1})
+                if have.native in local and p.native == 1:
+                    notes.append(f"port {i}: preserving switch-only native VLAN {have.native}")
+                    p = p._replace(native=have.native)
+                tags = want.vlans if p.tagged == portcfg.ALL else p.tagged
+                tags = (tags & vlans) - {1, p.native} | (have.tagged & local)
+                if i == self.uplink and i in self.protect and tags != have.tagged:
+                    notes.append(f"port {i}: keeping protected uplink tags")
+                    tags = have.tagged
+                p = p._replace(tagged=tags)
+            if have.odd:
+                notes.append(f"port {i}: {have.odd}, preserving unusual membership")
+                p = p._replace(odd=have.odd)
+            if p.native not in (1, None) or have.native != 1:
+                notes.append(f"port {i}: VLAN 1 stays untagged, VLAN 1 broadcasts may reach this port")
             ports[i] = p
         return portcfg.Config(ports, vlans)
 
     def refused(self, want, live):
         reasons = portcfg.no_link(self.uplink, {r["port_idx"] for r in self.rows if r["up"]}, "TPLINK_UPLINK")
-        reasons += portcfg.protected(want, live, {self.uplink}, "TPLINK_UPLINK")
-        reasons += portcfg.protected(want, live, self.protect - {self.uplink}, "TPLINK_PROTECT")
-        if self.pending.exists():
-            reasons.append("pending transaction requires manual recovery")
         if set(want.ports) != set(PORTS):
             return reasons + ["need all 24 ports"]
-        if live.vlans - {1} - set(tplink.target(want)):
-            reasons.append("cannot remove the last member of an existing VLAN")
+        up = self.uplink
+        if want.ports[up]._replace(tagged=live.ports[up].tagged) != live.ports[up]:
+            reasons.append(f"port {up}: TPLINK_UPLINK allows only tagged membership changes")
+        reasons += portcfg.protected(want, live, self.protect, "TPLINK_PROTECT")
+        if self.pending.exists():
+            reasons.append("pending transaction requires manual recovery")
+        for key in self.raw["names"]:
+            vid = int(key)
+            if (
+                vid != 1
+                and membership(self.raw, key)
+                and not any(
+                    p.native == vid or vid in p.tagged or (p.odd and i in self.raw["plain"][key])
+                    for i, p in want.ports.items()
+                )
+            ):
+                reasons.append(f"cannot remove the last member of VLAN {vid}")
         if self._cfg is not None:
             # parse() fills missing ports with defaults. Never push a partial provisioning message.
             declared = {
@@ -346,9 +384,14 @@ class ManagedSwitch(PortReader):
         for i, p in want.ports.items():
             if p.speed not in SPEEDS:
                 reasons.append(f"port {i}: unsupported speed or duplex")
-            if not 0 <= p.egress <= 1000000:
-                reasons.append(f"port {i}: egress limit outside 0..1000000 kbit/s")
-            if p.native not in live.vlans or not p.tagged <= live.vlans - {1, p.native}:
+            if p.egress and not 64 <= p.egress <= 1000000:
+                reasons.append(f"port {i}: egress limit must be 0 or 64..1000000 kbit/s")
+            have = live.ports[i]
+            if have.odd and p != have:
+                reasons.append(f"port {i}: resolve unusual membership on the switch before editing")
+            if have.native in live.vlans - self.controller_vlans and p.native != have.native:
+                reasons.append(f"port {i}: cannot discard switch-only native VLAN {have.native}")
+            if p.native not in live.vlans or (not have.odd and not p.tagged <= live.vlans - {1, p.native}):
                 reasons.append(f"port {i}: invalid native or tagged VLAN")
             if p.mirror is not None:
                 mirrors.append(i)
@@ -382,9 +425,16 @@ class ManagedSwitch(PortReader):
         if old["mirror"] != new["mirror"]:
             changed |= mirror_ports(old["mirror"]) | mirror_ports(new["mirror"])
         changed -= set(self.protect) | {self.uplink}
+        saving = False
+        started = False
         try:
             require(config(old) == live and config(new) == want, "cannot represent requested settings")
-            guard(old, new, changed)
+            edit_tags = (
+                self.uplink not in self.protect
+                and new["tag"] != old["tag"]
+                and want.ports[self.uplink].tagged != live.ports[self.uplink].tagged
+            )
+            guard(old, new, changed, self.uplink if edit_tags else None)
             with self.web.visit() as get:
                 require(identity(get) == old["mac"], "switch identity changed")
                 backup = self.web.change("/Config.cfg?btnBackup=Backup+Config").encode("latin-1")
@@ -397,26 +447,65 @@ class ManagedSwitch(PortReader):
                 dest = new["mirror"]["dest"]
                 if dest and new["mirror"] != old["mirror"]:
                     require(not rows[dest - 1]["up"], "mirror destination now in use")
-                save(self.pending, {"backup": path.name, "ports": sorted(changed)})
-                saving = False
-                try:
-                    send(self.web, get, old, new, changed, self.uplink)
-                    saving = True
-                    persist(self.web)
-                    rows, actual = snapshot(get)
-                    require(actual == new and rows[self.uplink - 1]["up"], "post-save mismatch")
-                except polled.ERRORS as exc:
-                    log.warning("write failed (%s), attempting rollback", exc)
-                    _, current = snapshot(get)
-                    send(self.web, get, current, old, changed, self.uplink)
+                self.prune(path)
+                save(
+                    self.pending,
+                    {
+                        "backup": path.name,
+                        "ports": sorted(changed | ({self.uplink} if edit_tags else set())),
+                    },
+                )
+                started = True
+                send(self.web, get, old, new, changed, self.uplink, edit_tags)
+                saving = True
+                persist(self.web)
+                rows, actual = snapshot(get)
+                require(actual == new and rows[self.uplink - 1]["up"], "post-save mismatch")
+        except polled.ERRORS as exc:
+            if not started:
+                log.warning("TP-Link change stopped: %s", exc)
+                return False
+            log.warning("write failed (%s), attempting rollback", exc)
+            try:
+                self.rollback(old, changed, saving, edit_tags)
+            except polled.ERRORS as error:
+                if not saving:
+                    log.error("No save attempted. Power cycling should restore the last saved configuration.")
+                log.error(
+                    "Rollback unconfirmed (%s), verify switch and review pending.json",
+                    error,
+                )
+                return None
+            self.pending.unlink()
+            return False
+        self.pending.unlink()
+        return True
+
+    def prune(self, current):
+        older = sorted(
+            (p for p in self.root.glob("*.cfg") if p != current and p.stem.isdecimal()),
+            key=lambda p: int(p.stem),
+        )
+        for path in older[:-4]:
+            path.unlink()
+
+    def rollback(self, old, changed, saving, edit_tags):
+        # A timed-out write may have taken effect. Retry login and reads only.
+        deadline = time.monotonic() + 20
+        while True:
+            reading = True
+            try:
+                with self.web.visit() as get:
+                    rows, current = snapshot(get)
+                    reading = False
+                    if current != old or not rows[self.uplink - 1]["up"]:
+                        send(self.web, get, current, old, changed, self.uplink, edit_tags)
                     if saving:
                         persist(self.web)
                         rows, actual = snapshot(get)
                         require(actual == old and rows[self.uplink - 1]["up"], "rollback not confirmed")
-                    self.pending.unlink()
-                    return False
-                self.pending.unlink()
-                return True
-        except polled.ERRORS as exc:
-            log.warning("TP-Link change stopped: %s", exc)
-            return None if self.pending.exists() else False
+                    return
+            except polled.ERRORS:
+                if not reading or time.monotonic() >= deadline:
+                    raise
+                time.sleep(1)

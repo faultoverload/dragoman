@@ -81,28 +81,38 @@ A profile can request a fixed speed even when the link currently negotiates that
 Only set `TPLINK_APPLY=1` after keeping an independent backup and arranging local recovery.
 Use a separate state directory per device. Keep other administrators out during changes.
 An accepted batch can affect multiple ports, including previously idle ones.
-`TPLINK_UPLINK` and `TPLINK_PROTECT` ports are protected against edits and mirror selection.
+The uplink keeps its native VLAN, link settings and egress limit. UniFi can change its
+tagged networks. **Include the uplink in `TPLINK_PROTECT` to preserve its tags too.**
+Neither the uplink nor protected ports can be selected as mirror endpoints.
 
 * Requires 802.1Q without aggregation and a complete set of port modes. Keep VLAN 1 untagged
-  everywhere. Its extra untagged membership is preserved, even on a port with a different
-  PVID. UniFi cannot represent both. Verify isolation separately. Other VLANs can be
-  tagged on multiple ports. Untagged members must agree with the PVIDs.
-* Pre-create VLANs in the switch UI. An unknown tagged VLAN is omitted with a note.
-  An unavailable native VLAN keeps the live membership of that port. The driver neither
-  deletes VLANs nor removes their last member. Use simple names up to 16 letters, digits,
-  underscores or hyphens. Check the dry run again after adding a VLAN.
-* The controller can change port state, speed, duplex, egress limits and one bidirectional
-  mirror. Use an enabled, disconnected destination and an enabled source.
+  everywhere. The firmware UI only edits VLAN IDs 2–4094. VLAN 1 broadcasts may still
+  leave ports whose PVID is different. Changing the native network alone does not ensure
+  isolation. The agent notes this per port. Resolve other unusual untagged memberships
+  on the switch before editing that port.
+* Pre-create VLANs in the switch UI. An enabled switching port with native network None
+  or a missing native VLAN stops the batch. Missing tags are omitted with a note.
+  The driver preserves switch-only VLANs, including empty ones, and their memberships.
+  If a network disappears and UniFi falls back to VLAN 1, check the log for retained
+  native memberships. Resolve these on the switch before reassigning the ports.
+  The driver never deletes a VLAN or removes its last member. It reuses existing names.
+* UniFi can change port state, speed, duplex, egress limits and one bidirectional mirror.
+  Use an enabled, disconnected destination and an enabled source. For egress the driver
+  rounds down to multiples of 64 kbit/s and logs the result. It rejects 1–63 and values
+  above 1000000. Zero disables the limit. The switch must confirm the resulting value.
   Ingress limits and switch-wide loop prevention remain under the physical UI's control.
 * Before a write the driver checks the live switch, saves a local binary backup and verifies
   its length and local read-back. This does not prove restorability. It widens memberships
   before narrowing them and sets PVIDs last. It checks all managed fields and uplink status
   before saving **the whole running configuration** to flash, then reads them again.
-* Rollback is best effort. A power loss or loss of management connectivity can interrupt it.
-  An interrupted or unverified transaction leaves `pending.json` in the driver's private state
-  directory and blocks further writes. Stop the agent, verify the physical switch, restore
-  the saved configuration through the web UI if needed and align the controller before
-  archiving the marker. Keep backups private and manage their retention locally.
+* Keep independent backups. The driver keeps the five most recent timestamped backups.
+  If a write fails it starts a fresh session and retries the initial recovery read for
+  up to 20 seconds. An unverified recovery leaves `pending.json` and blocks writes.
+  **If no save was attempted**, turning the switch off and on should restore its last
+  saved settings. This interrupts all ports and loses other unsaved changes. Arrange
+  local access and downtime first. If a save was attempted, do not assume cycling
+  power will undo it. Stop the agent, check the switch locally and restore a known
+  good backup if needed. Align the controller before archiving the marker.
 
 On an unused TL-SG1024DE v2 port, the shared writer applied a native VLAN change,
 tagged membership, forced 10 Mb/s half duplex and an egress limit, then disabled the port
@@ -112,3 +122,12 @@ in two subsequent sessions. Binary exports were stable after restoration but dif
 the pre-test backup in 20 bytes of unknown meaning. No full backup was imported.
 Multi-port writes, mirroring and failure recovery were simulated. Rate enforcement and
 end-to-end provisioning from a live controller remain unverified.
+
+
+In a separate unsaved test on a disconnected port, the firmware returned 1472 kbit/s
+for 1500 requested. This is consistent with 64 kbit/s steps. Flow control was off
+in the first test. In the second it stayed configured on at auto and at forced
+10 Mb/s half duplex. The VLAN form (`vlan_8021q_based_set.cgi`) created a VLAN with
+a space in its name and a single tagged member. Individual deletion worked.
+After restoring the port, the settings and binary exports matched the originals.
+The VLAN 1 restriction was checked in the UI only.
