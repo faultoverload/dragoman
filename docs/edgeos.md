@@ -1,19 +1,20 @@
 # EdgeOS: an EdgeRouter shown to the controller as a UniFi gateway
 
-> **Read-only, and a starting point.** It shows the router in the UniFi controller and never changes it. It read one
+> **Read-only by default, and a starting point.** It shows the router in the UniFi controller. It read one
 > real EdgeRouter Lite 3-Port (EdgeOS v3.0.1) over SSH on 2026-12-24 with read-only commands, and has since run
-> read-only against a real UniFi Network 10.6.111 controller, where the router shows as a gateway. **There is no
-> write path in this backend.**
+> read-only against a real UniFi Network 10.6.111 controller, where the router shows as a gateway. A **write path**
+> exists, behind `EDGEOS_APPLY=1` and eight feature flags that are all off by default; **it has not been run against
+> a real router through the agent yet** (see "The honest state").
 
 `DEVICE_BACKEND=edgeos` reads an Ubiquiti EdgeRouter over SSH and builds the inform payload of a UniFi gateway
 (the Gateway Lite, `UXG`). It is a gateway and not a switch: the agent tells the controller about its interfaces,
 networks, VLANs, clients, routes and leases, and claims no switch feature at all.
 
-The EdgeRouter is often a network's only router and its WAN edge, so this backend refuses everything that is not a
-read. The command allow-list is checked in the code that sends the command, not only in the caller, and the tests
-prove it: `configure`, `commit`, `set`, `delete` and every other write are refused before they leave the agent. A
-config the controller sends is not applied: `apply()` logs that and returns True, as the other read-only backends
-do (`linuxbridge`, `snmp`), so the controller does not send it again and again.
+The EdgeRouter is often a network's only router and its WAN edge, so this backend reads unless it is told to write.
+The command allow-list is checked in the code that sends the command, not only in the caller, and the tests prove
+it. With `EDGEOS_APPLY=0` (the default) a config the controller sends is read, translated and **not sent**: the
+report of the push says what it would have done. With `EDGEOS_APPLY=1` and a feature flag, it is sent as one
+transaction the router can undo (see "The write path").
 
 The deploy example is in **[docs/deploy.md](deploy.md)** and **[examples/edgerouter.env](../examples/edgerouter.env)**.
 
@@ -230,7 +231,7 @@ not a failure; a file that times out is.
 
 The controller draws a gateway's pages from the model it is given (`UXG`), so they carry the whole UniFi gateway
 feature set whether or not the router behind it can do it. This backend reports what it can read, and leaves out
-(never invents) what it cannot. Nothing here is changed on the router.
+(never invents) what it cannot. Nothing in this section is changed on the router.
 
 **Read** (labels: **PROVEN-IN-LAB** means the agent's tests exercise it against the recorded output of the real
 router):
@@ -256,7 +257,290 @@ router):
 | **The WAN latency and availability** | unsupported by hardware/OS | PROVEN-IN-LAB | EdgeOS has no ICMP latency command in the captures; both figures are 0 |
 
 Everything else a controller can configure on a gateway (static routes, DNS forwarding, DHCP scopes, port forwards,
-NAT, the firewall, the LAN interfaces and so on) is **not changed by this backend**: it is read-only.
+NAT, the firewall, the LAN interfaces and so on) is changed only by the write path below, behind its feature flag.
+
+## The seed: adopt read-only
+
+A newly adopted device has nothing in the controller but defaults, so the controller's first config says
+"everything at its defaults". Applied to a router that already carries the network's traffic, that would strip its
+VLANs, its addresses and its rules in one push. So the EdgeOS backend **imports the router's own configuration
+into the controller's view** (`agent/edgeos_seed.py`) and pushes nothing.
+
+The seed reads `show configuration` and turns it into the controller's own shape: the interfaces and their
+addresses, the VLANs and their networks, the WAN, the DHCP scopes and their static mappings, the DNS forwarders,
+the static routes, the NAT rules, the port-forwarding rules and the firewall rule sets. Every object in it says
+the **router owns it**, not the controller: the seed is the router's own state, imported, and the agent writes
+nothing because of it.
+
+Two things follow from that, and both are in the code:
+
+- **A first push is a dry run.** With the write path off (the default) the agent still parses the controller's
+  config and renders the changes, and puts them in `last_push` as a **dry run**: what it would do, and nothing
+  sent.
+- **The seed is read again at every adoption.** A new controller has a view of its own, and the objects in the
+  old seed say the *previous* controller's view of the device. So an adoption drops the seed
+  (`agent/edgeos.py`, `adopted()`), and it is read afresh from the router.
+
+**The read-only seed is the first stage of the rollout**, and it is the only stage that needs no flag: the
+read path runs with every flag off. The stages after it are in **[docs/edgeos-rollout.md](edgeos-rollout.md)**.
+
+## The write path
+
+The write path turns the controller's gateway config into EdgeOS commands and sends them in one transaction the
+router itself can undo. It is behind **eight feature flags, all off by default**, and it is a dry run until the
+master switch is on too.
+
+### The feature flags
+
+Every feature the agent could push sits behind its own flag, and **every flag is off by default**
+(`agent/edgeos_flags.py`). There is no "all" switch: the operator turns one on at a time, because this router is
+the network's only router and a mistake takes the whole network offline.
+
+| Flag | Risk | What it pushes |
+|---|---|---|
+| `EDGEOS_APPLY=1` | — | The master switch. Without it the agent reads, whatever the feature flags say. |
+| `EDGEOS_FEATURE_STATIC_ROUTES=1` | low | `protocols static route`, `protocols static interface-route` |
+| `EDGEOS_FEATURE_DNS=1` | low | `service dns forwarding listen-on` |
+| `EDGEOS_FEATURE_DHCP=1` | medium | `service dhcp-server shared-network-name ...` and the static mappings |
+| `EDGEOS_FEATURE_PORT_FORWARDS=1` | medium | `port-forward rule` |
+| `EDGEOS_FEATURE_FIREWALL=1` | medium | `firewall name WAN_IN/WAN_LOCAL rule` |
+| `EDGEOS_FEATURE_NETWORKS=1` | high | `interfaces ethernet eth1 vif N` (the VLANs) |
+| `EDGEOS_FEATURE_NAT=1` | high | `service nat rule` (the masquerade for the WAN) |
+| `EDGEOS_FEATURE_WAN=1` | high | Nothing: it is a flag on a **refusal**. The WAN's addressing is never written. |
+| `EDGEOS_OVERRIDE=1` | — | Writes the agent's own value back over a hand-made change to an object the agent owns. Without it the push is **held** and the report says so. |
+
+The order of the table is the order the operator should turn them on: the ones that change the least about the
+router's behaviour first, and the ones that can cut the network off last. A feature that is off is not rendered and
+not even claimed: the report names the features that were off, so a config the agent only partly understood is
+visible rather than silent.
+
+With the flags off, `apply()` still parses the controller's config and renders the changes, and puts them in
+`last_push` as a **dry run**: what it would do, and nothing sent.
+
+### The write table
+
+What the controller's config becomes, and where each piece of it goes. Every command set below was read out of
+this router's own captured configuration, and none of it has been sent to a router.
+
+| Controller | EdgeOS | Feature flag |
+|---|---|---|
+| The networks and their VLANs | `interfaces ethernet eth1 vif 20 { address 198.18.2.2/25 }` | `EDGEOS_FEATURE_NETWORKS` |
+| The DHCP scopes and their static mappings | `service dhcp-server shared-network-name LAN { subnet 198.18.2.0/25 { ... } }`, `static-mapping NAME { ip-address ... mac-address ... }` | `EDGEOS_FEATURE_DHCP` |
+| The DNS forwarders the router listens to | `service dns forwarding listen-on 0.0.0.0` and the `name-server` list | `EDGEOS_FEATURE_DNS` |
+| The WAN's addressing | **refused**, always: it is the lock-out guard | `EDGEOS_FEATURE_WAN` |
+| The port-forwarding rules | `port-forward rule 5200 { description ... forward-to { address ... port ... } original-port ... protocol ... }` | `EDGEOS_FEATURE_PORT_FORWARDS` |
+| The static routes | `protocols static route 198.19.0.0/24 next-hop 198.18.1.2` (`interface-route ... next-hop-interface <if>` for a route that leaves by an interface) | `EDGEOS_FEATURE_STATIC_ROUTES` |
+| The NAT masquerade for the WAN | `service nat rule 5100 { type masquerade outbound-interface eth0 }` | `EDGEOS_FEATURE_NAT` |
+| The firewall policy, as the two rule sets | `firewall name WAN_IN { rule 5000 { action accept ... } }` | `EDGEOS_FEATURE_FIREWALL` |
+
+The rule numbers in that table are the agent's own range (5000 up); the router's own rules are numbered 1, 2, 3
+and are never written.
+
+### Quoting
+
+The commands are lines of a shell script that runs as the router's configuration user, and some of the values in them
+come from the controller: the name of a network, a port forward or a DHCP mapping. Every value is therefore quoted with
+`shlex.quote` (`_q` in `agent/edgeos_translate.py` puts single quotes round it as the commands have always been
+written; `delete` commands quote the object's name too). A name like `Kid's LAN` is one word, and a crafted name
+cannot end the line and start a command. `QuotingTest` in `tests/test_edgeos_write.py` runs the generated lines through
+a real shell with `cw` replaced by a function that prints its arguments.
+
+### The ownership model
+
+The controller does not own the router's configuration. It owns the objects it created itself, and nothing else
+(`agent/edgeos_own.py`). Two marks, used together:
+
+  * **A number.** Every rule the agent creates is numbered from **5000** up (`OWNED_FROM` .. `OWNED_TO`,
+    9999). The router's own rules are numbered 1, 2, 3: `firewall name WAN_IN rule 1`, `service nat
+    rule 5000`, `port-forward rule 1` in the capture of 2026-12-24. The agent's numbers are
+    5000+ per kind: firewall rules 5000+, NAT rules 5100+, port forwards 5200+.
+  * **A description.** Every object the agent creates carries the description prefix **`dragoman:`**.
+
+Both marks are needed. An object is **owned** when its number is in the agent's range *and* its
+description carries the tag: a hand-made rule numbered 5000 is not the agent's (no tag), and an
+agent's rule the operator retagged is not the agent's any more (no tag). Everything else is
+**foreign**, and a foreign object is never written and never deleted.
+
+The kinds that are **numbered** are the firewall rules, the NAT rules and the port-forward rules. The
+kinds that are **named** — a network (its VLAN id), a DHCP scope, a static mapping, a static route —
+have a number that is not the agent's, so for them the tag in the description is what owns them.
+
+### The revert flow, and its three checks
+
+**What the router's revert really is (read off a real EdgeOS 3.0.1 router on 2026-12-29, `PROVEN-ON-HARDWARE` for
+the source, `UNPROVEN` for the timing).** `vyatta-cfg-cmd-wrapper` has no `commit-confirm` and no `confirm`: it
+knows `begin end discard set delete deactivate activate show comment commit save load rule-rename move`, and
+answers anything else with `Invalid command`. The CLI's `commit-confirm` is `/opt/vyatta/sbin/vyatta-config-mgmt.pl
+--action commit-confirm --minutes N`, and its source says:
+
+1. it **copies the saved boot config** (`/config/config.boot`) aside as the rollback config;
+2. it schedules an `at` job (`atd` runs on the router) for N minutes ahead that **writes that copy back as the boot
+   config and reboots the router**;
+3. it records the job in `/var/run/confirm.job`; `--action confirm` removes the job (`atrm`) and the file.
+
+So the revert is **a reboot into the saved configuration**, not an in-place undo: the WAN is down for the length of
+a boot, and anything that was changed and not saved before the push is lost with the pushed change. The agent is built
+around that:
+
+- **It does not start over an unsaved difference.** A precheck (read-only) compares `/config/config.boot` with the
+  running configuration, comment lines and blank lines left out, and refuses the push when they differ: save the
+  running configuration first (`save`, in configure mode, on the console). It also refuses while
+  `/var/run/confirm.job` exists. The running side is read with `cli-shell-api showConfig --show-active-only
+  --show-show-defaults`, not `show configuration`: that prints the SSH keys and the password hashes as asterisks
+  and leaves out `protocol-version v2`, so it can never equal the file (found 2026-12-30: the first precheck
+  refused a router that had just been saved). With the `cli-shell-api` form the two are identical line for line.
+  On the real router the two differed at the time of writing, so **the first push needs one manual `save`**.
+- **It arms before it commits**, so there is no moment in which the change is live and nothing would undo it, and it
+  checks that the job file exists afterwards (the script answers "Another confirm is pending" with a status of 0 when it
+  did not arm). A refused commit takes the timer off again.
+- **It confirms only a revert that is still scheduled.** `--action confirm` answers "No confirm pending" with a status of
+  0 when the job has already run; the confirm script checks the job file before and after.
+
+The change is made in one transaction (`agent/edgeos_apply.py`, run as `sg vyattacfg -c "bash -s"` with the script on
+stdin):
+
+    cw begin
+    cw set interfaces ethernet eth1 vif 20 address '198.18.2.2/25'      # each one guarded: || { cw end; exit 2; }
+    ...
+    echo y | script -qec "sudo -n /opt/vyatta/sbin/vyatta-config-mgmt.pl --action commit-confirm --minutes 5" /dev/null
+                                                                         # arm (as root, under a tty), check it is armed
+    cw commit                                                            # refused: disarm, exit 4
+    cw end
+
+The agent then checks that the router still works. **All three checks must pass** before anything is
+confirmed:
+
+| Check | What it does | What it proves |
+|---|---|---|
+| **The management session** | a new SSH session to the router, over the management address, with the agent's own key, and `show version` | the management access still works: this is the check that matters most, because it is the one a lock-out breaks |
+| **The WAN gateway ping** | the router pings the gateway its default route points at (`ping -c 3 -W 2 <gateway>`) | the router's own way out still works |
+| **The DNS lookup** | the router asks its own resolver for a name (`host -W 5 localhost 127.0.0.1`, an answer of `has address` is a pass) | the DNS forwarding still works, and the router's own resolver still answers |
+
+A check that fails is recorded and the next one is still tried, so the report says **which** of them
+failed. The verification is tried up to three times, two seconds apart, and it has to fit inside the
+revert window.
+
+If any check fails, the agent sends **nothing more**: no confirm. The router's own timer reboots it into the saved
+configuration, and the push is reported as not confirmed.
+
+**Found on the real router on 2026-12-29, all of which would have stopped every push:**
+
+- `Session.run` called a method the SSH process does not have, so every push ended at "the transaction could not be
+  started". The tests used fake sessions that never reached it; `SessionTest` now runs the real class.
+- The wrapper has no `commit-confirm` or `confirm` (above).
+- `nslookup` is not installed on EdgeOS (`host` is), and the operational wrapper answers `ping` with `Invalid command`
+  (the Linux `ping -c` works). Both checks could never have passed.
+
+**Found on the real router on 2026-12-30, each of which would also have stopped every push** (the arming is now
+proven end to end by `tools/edgeos-revert-test.py arm`: armed, job file written, confirmed, job file gone, `atq`
+empty):
+
+- **The precheck could never pass.** `show configuration` prints the SSH keys and the password hashes as asterisks and
+  leaves out the default node `protocol-version v2`, so it never equals the saved file. The running side is read with
+  `cli-shell-api showConfig --show-active-only --show-show-defaults`, which on this router equals the saved file line
+  for line.
+- **The "Proceed?" question is asked through the terminal, not stdin.** On an exec channel the script dies with
+  "Cannot write to terminal: No such device or address". The arm runs under `script -qec`, with `echo y |` as the answer.
+- **The script has to run as root**, as the CLI's own `commit-confirm` runs it. As the agent's login it scheduled the `at` job
+  and then died writing `/var/run/confirm.job` (`/var/run` is root's) and the root-owned
+  `/config/archive/config.boot-rollback`: a reboot was left scheduled that `--action confirm` could not find (it was
+  removed by hand with `atrm`, 90 seconds before it was due). The arm, the confirm and the disarm now run under
+  `sudo -n`, and an arm that fails or leaves no job file removes the `at` jobs that are new since it started
+  (`strays`). **The login the agent uses needs passwordless sudo**: the agent's login on this router has `NOPASSWD: ALL`; the
+  narrowest grant that works is `vyatta-config-mgmt.pl`, `atq` and `atrm`. The scheduled revert is itself a root job
+  (`sudo sg vyattacfg ...`), so this also covers the revert.
+
+**Earlier review findings that still hold.**
+
+- The script's exit status is its last command's: every step that can fail is guarded, so a refused step followed by
+  `cw end`, which succeeds, is not read as a success. `ScriptRunTest` runs the generated scripts in a local shell
+  against fake router tools and checks the exit statuses and the order.
+- The WAN check is read from the ping summary (`3 packets transmitted, 3 received`), not from the word "success".
+- The gateway is read from the default route in `show ip route`; when it cannot be read the log says the WAN ping is not
+  part of the verification.
+- The verification has a clock. No further attempt is made, and no confirm is sent, when less than 45 seconds of the
+  revert window is left.
+
+**Proven on hardware (2026-12-30):** the arming and the confirm (above). **Still unproven:** that the `at` job really
+fires and the router comes back on its saved configuration, and how long the reboot takes.
+`tools/edgeos-revert-test.py fire` (`docs/edgeos-rollout.md`, stage 1b, step 3) tests exactly this with a harmless
+change and a 2-minute timer, with you at the console.
+
+**The save is left to the operator.** The agent confirms the change and does not save it: an unsaved change does not
+survive a reboot, and the next push is refused until the running configuration is saved (above). The push's report
+carries the exact line to run by hand.
+
+### The lock-out guard
+
+Four things on this router may never change, because changing them takes the management access away
+and a lock-out cannot be fixed from outside (the WAN is assumed unreachable). The guard refuses them
+**before** anything is rendered, so a refused change never reaches the router at all. The guard is
+not a check the caller may forget: the translator calls it on every change
+(`agent/edgeos_guard.py`).
+
+| Guarded | Why | The refusal names |
+|---|---|---|
+| **The WAN's addressing on `eth0`** | the router gets its address from the ISP over DHCP and the address is not written down anywhere | the field the change touches |
+| **The management access**: `eth1`'s own address, the SSH service, the `system login` users | the agent's own SSH session runs over `eth1`, and the agent's login *is* a `system login` user, so a change to either can lock the agent out of the router it is trying to fix | the path and the field |
+| **The DHCP scope of the management VLAN** | the devices on the management network, and the agent's own address, are served by that scope | the scope and the field |
+| **The default route** (`0.0.0.0/0`) | it is the router's only way out, and from outside a broken default route looks the same as a broken WAN | the destination |
+
+The VLAN interfaces that sit on the management interface (`eth1.20` and the rest) are **not** the
+management path: the agent's session runs on the untagged interface, so a VLAN's address is an
+ordinary network the agent may manage.
+
+The guard **learns the management address off the router's own configuration** before it judges a config
+(`agent/edgeos.py`, `_learn_management()`): without that address it cannot tell a config that moves the
+management network from one that keeps it. And the management check runs **before** the feature flags
+(`agent/edgeos_translate.py`): a lock-out is not a feature the operator may leave off, so the refusal is
+visible even with every flag off.
+
+A refused feature is reported as a refusal with its reason, in `last_push["refused"]`, and the push
+carries on with the features that were not refused.
+
+### The least-privilege login trade-off
+
+EdgeOS has two roles and no more: **admin** can do everything, **operator** can read the operational
+state but not the configuration. The agent needs both halves — the read path needs `show configuration`
+(the seed and the drift check read it), and the write path needs the configuration transaction — so
+**the agent logs in as admin** (`agent/edgeos_access.py`).
+
+What it does not hold is the authority to change anything the operator did not ask for, and that is
+enforced in the agent's code rather than by the router's role:
+
+  * the **read allow-list** (`show ...` and a named list of files in `/proc` and `/sys`), checked in the
+    code that sends the command;
+  * the **write allow-list**: the seven parts of the configuration the agent may touch at all
+    (`interfaces ethernet N vif M`, `service dhcp-server`, `service dns forwarding`, `service nat`,
+    `port-forward`, `protocols static`, `firewall name ... rule`);
+  * the **ownership rule** and the **lock-out guard**, both applied to every change before it is
+    rendered;
+  * **key authentication only**: the agent never sends a password;
+  * the **group**: the transaction runs with `sg vyattacfg`, so the files it writes belong to the
+    `vyattacfg` group and not to the agent's own user.
+
+**The trade-off, in one line.** The agent holds an admin login, because EdgeOS has no role that can
+read the configuration and change it, and a half-privileged agent could do neither the drift check
+nor the write path.
+
+**UNPROVEN-ON-HARDWARE**: whether the router's own `access-group` blocks can narrow the agent's user
+further. The captures of 2026-12-24 do not hold the router's `access-group` configuration, so the
+exact set of commands an admin user can be limited to is not known.
+
+### Drift
+
+A hand-made change to an object the agent owns is drift: the object the agent wrote is not the object
+that is there now (`agent/edgeos_drift.py`). The agent does not write over it silently. The push stops
+and says so, and the operator decides: either the agent's value is written back (`EDGEOS_OVERRIDE=1`), or the
+hand-made value is adopted in the controller. The override is recorded in the push's report.
+
+An object that is **missing** is not drift: it is an object that is not on the router yet, which is
+what the first push always looks like. An object that is **extra** is one of the agent's own that the
+controller no longer asks for, which the push would delete. Only a **changed** object holds the push.
+
+The drift check reads the router's configuration again and compares it with the seed — the configuration
+the controller's view was built from. A gateway that keeps its config is not written to at every start
+(`keeps_config`), so a hand-made change is drift rather than something the agent does again by itself.
 
 ## Running it
 
@@ -273,9 +557,14 @@ and should be unset afterwards.
 `EDGEOS_HOSTNAME` is the name the controller is told (the EdgeOS hostname is not in the captures, so it is set
 rather than read), and `EDGEOS_FIRMWARE` the firmware version the controller is told.
 
-The agent needs the router's SSH port reachable from where the agent runs. Nothing else: it reads and never writes.
+The agent needs the router's SSH port reachable from where the agent runs. Nothing else: it reads, and it writes
+only when the write path is armed.
+
+**Every write flag is off by default**: `EDGEOS_APPLY=0`, `EDGEOS_OVERRIDE=0` and all eight `EDGEOS_FEATURE_*=0`.
 The full settings table is in **[docs/deploy.md](deploy.md)** (generated from `agent/settings.py`), and a
-ready-to-copy settings file is in **[examples/edgerouter.env](../examples/edgerouter.env)**.
+ready-to-copy settings file is in **[examples/edgerouter.env](../examples/edgerouter.env)**. The staged order in
+which to turn a feature on, with a verify command and a rollback for each, is in
+**[docs/edgeos-rollout.md](edgeos-rollout.md)**.
 
 ## Prior art, and what was not copied
 
@@ -306,4 +595,17 @@ controller as a gateway (2026-12-30).
 - whether the controller shows three VLANs on one port the way it is expected to;
 - the router's own VPN, routing-protocol and WAN-failover capability: absent from the captures, so unmeasured.
 
-**NOT DONE:** a write path of any kind; the scratch-controller test (no Docker).
+**PROVEN-IN-LAB, the write path** (against a recorded transcript and a fake SSH session, never a router): the translator
+renders the EdgeOS command sets; the ownership model tells the agent's objects from the router's; the guard refuses
+each of the four lock-out changes; the apply step builds the commit-confirm transaction, runs the three checks,
+confirms only when they pass and leaves the save to the operator; the generated command sets parse back with the
+router's own parser; the controller's udapi document is read into the shape the translator takes; a config that was
+applied is not pushed again (`tests/test_edgeos_write.py`, `tests/test_edgeos_push.py`, `tests/test_edgeos_config.py`).
+
+**UNPROVEN-ON-HARDWARE, the write path:** everything. That the router accepts these commands, that the commit-confirm
+timer behaves as the vendor documents and reverts a change that cuts the agent off, and that the verification commands
+answer as they do in the transcripts. Nothing of it has been run against a router through the agent.
+
+**NOT DONE:** the VyOS container check of the command sets' syntax (it needs Docker); the scratch-controller run of
+`tests/test_edgeos_controller.py` (it needs Docker and a throwaway controller); every stage of
+**[docs/edgeos-rollout.md](edgeos-rollout.md)** on a real router.

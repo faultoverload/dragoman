@@ -18,6 +18,7 @@ from typing import Callable, NamedTuple, Optional
 
 import capabilities
 import discover
+import edgeos_flags
 import envfile
 import portcfg
 
@@ -246,7 +247,7 @@ SPEC = [
             "`docs/sg350.md`), `sg300` (a Cisco 300 series on firmware 1.x over SSH, read-only, `docs/sg300.md`), `linuxbridge` (a Linux bridge, read-only, `docs/linuxbridge.md`), `snmp` (TP-Link Omada, Netgear "
             "and others, read-only but for the GS348T and older Catalysts, `docs/snmp.md`), `netgear_nsdp` (a Netgear "
             "ProSAFE Plus over NSDP, `docs/netgear-nsdp.md`) or `mobilityexpress` (an access point of a Cisco Mobility Express, "
-            "`docs/mobilityexpress.md`), `edgeos` (an EdgeRouter, presented to the controller as a UniFi gateway, read-only, `docs/edgeos.md`)."),
+            "`docs/mobilityexpress.md`), `edgeos` (an EdgeRouter, presented to the controller as a UniFi gateway; read-only until `EDGEOS_APPLY` and a feature flag, `docs/edgeos.md`)."),
     Setting("SWITCH_TYPE", None, "general", None,
             "Instead of `DEVICE_BACKEND`, with the four below: general names for the chosen switch's own settings "
             "(\"Settings in a file\", above).", empty_ok=True),
@@ -818,7 +819,7 @@ SPEC = [
     Setting("MOBILITYEXPRESS_REPIN", "0", "mobilityexpress", flag,
             "`1` replaces the pinned SSH host key with what the Mobility Express presents next, once per start; unset it "
             "afterwards."),
-    # EdgeOS backend (read-only): an EdgeRouter presented to the controller as a UniFi gateway
+    # EdgeOS backend: an EdgeRouter presented to the controller as a UniFi gateway
     Setting("EDGEOS_HOST", None, "edgeos", host, "The router's management address.", required=True),
     Setting("EDGEOS_PORT", "22", "edgeos", integer(1, 65535), "Its SSH port."),
     Setting("EDGEOS_USER", None, "edgeos", None,
@@ -835,6 +836,15 @@ SPEC = [
     Setting("EDGEOS_REPIN", "0", "edgeos", flag,
             "`1` replaces the pinned SSH host key with what the router presents next, once per start; unset it "
             "afterwards."),
+    # EdgeOS write path: every flag is off by default. The operator turns one on at a time.
+    Setting("EDGEOS_APPLY", "0", "edgeos", flag,
+            "`1` lets the agent push anything to the router at all. With it off the agent reads and nothing "
+            "else, whatever the feature flags say. `0` is the default: the first run of the write path is a "
+            "read-only seed."),
+    Setting("EDGEOS_OVERRIDE", "0", "edgeos", flag,
+            "`1` lets the agent write its own value back over a change somebody made by hand to an object the "
+            "agent owns. Without it the push is held and the report says so. The override is recorded in the "
+            "push's report."),
 
     # Cisco 300 series backend (SSH command line, read-only)
     Setting("SG300_HOST", None, "sg300", host, "The switch's management address.", required=True),
@@ -871,6 +881,19 @@ SPEC = [
             "`1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it "
             "afterwards."),
 ]
+
+# The feature flags of the EdgeOS write path. Each one is a setting of its own, and each one is off by
+# default: the operator turns them on one at a time, because the EdgeRouter is the network's only router and a
+# mistake takes the whole network offline.
+#
+# The list is the one in agent/edgeos_flags.py, so the settings and the code that reads them cannot drift
+# apart. The names are the environment variables the code reads.
+for _name, _feature in edgeos_flags.FEATURES.items():
+    SPEC.append(Setting(
+        _feature["env"], "0", "edgeos", flag,
+        f"`1` lets the agent push {_feature['what']} to the router. Risk: {_feature['risk']}. Off by "
+        f"default: turn it on on its own, after the dry run says what it would do."))
+
 
 BY_NAME = {s.name: s for s in SPEC}
 SCOPES = {"all": "all", "general": "most", "real": "all but sim", "sim": "sim", "cisco": "cisco", "routeros": "routeros",
@@ -1117,7 +1140,7 @@ def printable(text):
 
 
 def check_state_dir(path):
-    """None when the agent can keep its state in `path`, or why not. A folder made here is the owner's alone: the names and
+    """None when the agent can keep its state in `path`, or why not. A folder made here is the operator's alone: the names and
     times of the files in it say whether the switch is adopted and when its config came."""
     try:
         os.makedirs(path, mode=0o700, exist_ok=True)

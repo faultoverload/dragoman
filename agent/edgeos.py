@@ -7,11 +7,17 @@
            supports it (docs/edgeos.md)
   ports    the UXG numbers its ports the other way round from the USG: eth0 is the LAN and eth1 the WAN.
            The EdgeRouter's eth0 is its WAN and eth1 its LAN, so the two are swapped in the port table
-  write    none. This backend is read-only: a config the controller sends is not applied.
+  write    only when the operator turns it on. Every feature sits behind its own flag and every flag is off by
+           default; the push is a dry run until EDGEOS_APPLY=1. The change is made in one commit-confirm
+           transaction and is undone by the router itself unless the agent verifies the router and confirms
+           (agent/edgeos_apply.py). The agent only ever touches its own objects: the rules from 5000 up with
+           the `dragoman:` tag (agent/edgeos_own.py). The WAN's addressing, the management access, the
+           management VLAN's DHCP scope and the default route are never changed (agent/edgeos_guard.py).
 
-An EdgeRouter is often the network's only router and its WAN edge, so the module refuses anything but a read: the
-command allow-list is checked in the code that sends the command, not only in the caller. The parsers are in
-edgeos_parse.py; the tests are in tests/test_edgeos.py and the recorded-transcript fake is in tests/emulator/edgeos.py.
+The EdgeRouter is the operator's only router and the network's WAN edge, so the module refuses anything but a read
+**unless the operator turned the write path on**: the command allow-list is checked in the code that sends the
+command, not only in the caller. The parsers are in edgeos_parse.py; the tests are in tests/test_edgeos.py,
+tests/test_edgeos_write.py and the recorded-transcript fake is in tests/emulator/edgeos.py.
 """
 
 import asyncio
@@ -22,8 +28,17 @@ import time
 
 import asyncssh
 
+import edgeos_access as access_
+import edgeos_apply as apply_
+import edgeos_cfg as cfg_
+import edgeos_drift as drift_
+import edgeos_flags as flags_
+import edgeos_guard as guard
 import edgeos_live as live
+import edgeos_own as edgeos_own
 import edgeos_parse as parse
+import edgeos_seed as seed
+import edgeos_translate as translate_
 import pin
 from backend import Backend
 from polled import STALE_MAX
@@ -55,6 +70,9 @@ ALLOWED = (
     "show dhcp statistics",
     "show ip route",
     "show ubnt offload",
+    # The running configuration. It is a read: it says what the router is configured to do, and
+    # nothing about it changes the router. The seed and the drift check read it.
+    "show configuration",
 )
 # The reads of /proc and /sys. These are files, not commands, and they are named in full so that nothing
 # else can be read.
@@ -685,9 +703,13 @@ def gateway_payload(reading, state, ip, inform_url, hostname="edge-router", rate
 class EdgeOSBackend(Backend):
     """The EdgeRouter, presented to the controller as a UniFi gateway.
 
-    Read-only: the backend reads the router and reports it. It never changes it: a config the controller
-    sends is not applied (Backend.apply does nothing), and the only commands it may send are on the allow-list
-    of check_command().
+    The backend reads by default and writes only when the operator turned the write path on: the apply
+    flag (`EDGEOS_APPLY`) and at least one feature flag have to be on. With the flags off, `apply()`
+    translates the controller's config and reports what it would do, and nothing is sent.
+
+    The write itself is the atomic commit-confirm of agent/edgeos_apply.py: the router undoes the
+    change by itself unless the agent can verify the router afterwards (a new management session, a
+    ping of the WAN gateway and a DNS lookup) and confirms it.
     """
 
     label, docs = "edgeos", "docs/edgeos.md"
@@ -697,6 +719,11 @@ class EdgeOSBackend(Backend):
     features = frozenset({"device-ssh"})
     _failing_since = 0       # when the reads began to fail; 0 while they work
     _warned = False          # whether the log has said that the agent stopped informing
+    # The router keeps the configuration: the push is a commit-confirm transaction, so a config that was
+    # applied and confirmed is still on the router after the agent restarts. The agent therefore does not
+    # re-apply the saved config at every start (dragoman.py): that would write to the router again for
+    # nothing, and the drift check would call every hand-made change a drift.
+    keeps_config = True
 
     def __init__(self, state_dir, mac=None):
         self.host = os.environ["EDGEOS_HOST"]
@@ -711,8 +738,40 @@ class EdgeOSBackend(Backend):
         self._last = 0.0
         # The throughput: the counters of the last reading, and the rates worked out from them.
         self._rates = live.Rates()
-        log.info("edgeos backend: %s, read-only; the only commands it may send are on its allow-list", self.host)
+        # The seed: the router's own configuration, imported into the controller's view. It is
+        # kept so the next reading can be compared with it (the drift check).
+        self._seed = None
+        self._seed_error = None
+        # The write path's flags: every feature is off by default, and so is the push itself.
+        self.flags = flags_.state(os.environ)
+        self.override = flags_.override_enabled(os.environ)
+        # The last push's report, so the agent's log says what happened.
+        self.last_push = None
+        log.info("edgeos backend: %s, %s; the only commands it may send are on its allow-list",
+                 self.host, "read-only" if self.read_only else
+                 f"the write path is armed for {', '.join(self.flags['enabled']) or 'nothing'}")
 
+    @property
+    def guard(self):
+        """The guard for this router.
+
+        It is this router's own guard and not the process's: the facts it holds (which network is the
+        management network, and what the management address is) belong to one router, so two routers in
+        one agent cannot overwrite each other's facts.
+        """
+        if getattr(self, "_guard", None) is None:
+            self._guard = guard.Guard()
+        return self._guard
+
+    @property
+    def read_only(self):
+        """Whether the backend may not change the router.
+
+        It may not, unless the operator turned the write path on: the apply flag and at least one
+        feature flag. With the flags off the backend reads, and `apply()` reports what it would do
+        without sending anything.
+        """
+        return not flags_.apply_enabled(os.environ)
 
     # --- the read side -----------------------------------------------------------------------------------------
 
@@ -723,18 +782,6 @@ class EdgeOSBackend(Backend):
                                   connect_timeout=SSH_TIMEOUT, login_timeout=SSH_TIMEOUT) as conn:
             async with Cli(conn) as cli:
                 return await EdgeOS(cli).read()
-
-    @property
-    def read_only(self):
-        """This backend never changes the router."""
-        return True
-
-    def apply(self, system_cfg):
-        """Read-only: the controller's config is not applied, and the log says so. True, as for the other
-        read-only backends (linuxbridge, snmp): the controller is told its config is taken, so it does not
-        send it again and again; the router is left as it is."""
-        log.info("edgeos: the controller's config was not applied to %s: this backend is read-only", self.host)
-        return True
 
     def read(self):
         """The reading, taken now. Raises OSError or EdgeError when the router does not answer."""
@@ -771,11 +818,112 @@ class EdgeOSBackend(Backend):
                          "controller shows the router disconnected", self.host, int(now - self._failing_since),
                          self._error)
 
+    def seed(self):
+        """The router's own configuration, imported into the controller's view.
+
+        Nothing is pushed: the seed is plain data, and every object in it says the router owns it.
+
+        The seed is what the controller's view is built from, so it is read once and kept. The
+        drift check reads the configuration again (read_config()) and compares it with this.
+        """
+        if self._seed is not None:
+            return self._seed
+        current = self.read_config()
+        if current is None:
+            return None
+        self._seed = current
+        self._seed_error = None
+        return self._seed
+
+    def read_config(self):
+        """The router's running configuration, imported into the controller's view. Read now."""
+        try:
+            answers, _files = asyncio.run(self._ask())
+        except Exception as exc:
+            self._seed_error = str(exc)
+            log.info("edgeos: the configuration of %s could not be read (%s)", self.host, exc)
+            return None
+        try:
+            current = seed.seed(answers["show configuration"])
+        except Exception as exc:
+            self._seed_error = str(exc)
+            log.info("edgeos: the configuration of %s could not be parsed (%s)", self.host, exc)
+            return None
+        self._hold_management(current)
+        return current
+
+    def _learn_management(self):
+        """Learn this router's management address, if it is not known yet.
+
+        The address is read off the router's own configuration, so the guard follows the device. The
+        read is skipped when the guard already knows the address: the router is not read twice for
+        the same fact.
+
+        A router that does not answer leaves the guard as it was: the other refusals still stand.
+        """
+        if self.guard.mgmt_address:
+            return self.guard.mgmt_address
+        try:
+            answers, _files = asyncio.run(self._ask())
+        except Exception as exc:                       # noqa: BLE001 - the push must not break
+            log.info("edgeos: the configuration of %s could not be read (%s); the management address "
+                     "is not known", self.host, exc)
+            return None
+        try:
+            current = seed.seed(answers["show configuration"])
+        except Exception as exc:                       # noqa: BLE001 - the push must not break
+            log.info("edgeos: the configuration of %s could not be parsed (%s); the management address "
+                     "is not known", self.host, exc)
+            return None
+        self._hold_management(current)
+        return self.guard.mgmt_address
+
+    def _hold_management(self, current):
+        """Tell this router's guard which network is the management network.
+
+        The management VLAN is the untagged one on the management interface: the agent's SSH session
+        runs over it, and the DHCP scope that serves it is what the guard holds. The subnet comes
+        from the router's own configuration, so the guard follows the device and not a constant.
+
+        Nothing is held when the configuration says nothing about it: the guard's other three
+        refusals still stand, and the management scope is then not identifiable.
+        """
+        for network in (current or {}).get("networks") or []:
+            if network.get("name") != guard.MGMT_INTERFACE or network.get("vlan") is not None:
+                continue
+            for address in network.get("addresses") or []:
+                if "/" in str(address):
+                    self.guard.learn(address=str(address), subnet=str(address))
+                    return self.guard.mgmt_subnet
+        return None
+
+    def drift(self):
+        """The differences between the router's configuration now and the seed.
+
+        Read-only: the report names the differences and repairs nothing. This backend never
+        writes to the router.
+
+        The seed is the configuration the controller's view was built from; the running
+        configuration is read again for this check. A router that was changed by hand shows up
+        here, and nothing is done about it.
+        """
+        kept = self._seed
+        if kept is None:
+            kept = self.seed()
+        current = self.read_config()
+        if current is None or kept is None:
+            return {"read_only": True, "repaired": False, "differences": [], "count": 0,
+                    "summary": "no drift report: the configuration could not be read",
+                    "in_sync": False, "available": False}
+        report = drift_.report(current, kept)
+        report["available"] = True
+        return report
+
     def table(self):
         """The port table, in the shape the agent expects of a switch: one dict per UniFi port.
 
         The gateway's own port_table is in gateway_payload(); this is the same ports as the agent's rate
-        bookkeeping expects.
+        bookkeeping and drift checks expect.
         """
         reading = self._reading or {}
         clients = _clients(reading)
@@ -849,6 +997,45 @@ class EdgeOSBackend(Backend):
 
     # --- the adoption flow ---------------------------------------------------------------------------------------
 
+    def adopted(self):
+        """A new adoption: the seed is dropped.
+
+        The seed is the router's configuration imported into the **previous** controller's view of
+        the device. A new controller has a view of its own, and the objects in the old seed say
+        "owned by the router" in the old controller's language, so they must not be carried into
+        the new one: the seed is read again from the router, and the new controller's own config
+        arrives on top of it.
+
+        The router itself is not touched: this is a read, and the router keeps running what it runs.
+        """
+        self._seed = None
+        self._seed_error = None
+
+    def forgotten(self):
+        """The controller forgot the device: the seed is dropped too.
+
+        The router keeps its own configuration; the agent simply stops holding the old controller's
+        view of it. Nothing is written to the router, and nothing is repaired.
+        """
+        self._seed = None
+        self._seed_error = None
+
+    def adopt_guard(self, login, url=None):
+        """Why an adoption must be refused, or None to allow it.
+
+        An adoption over inform is refused while the write path is armed, exactly as every other
+        backend refuses it while it applies (docs/protocol.md, "Adoption"): a controller that takes
+        the device over a key that is public would push a config to a router that the agent may be
+        about to change. With the write path off (the default) an adoption is allowed, and the
+        first thing the agent does with the new controller's config is a dry run.
+
+        The `login` is "factory" (the controller's SSH set-adopt), "site" (a site login) or
+        "inform" (a key in mgmt_cfg); only an adoption over inform is refused.
+        """
+        if login == "inform" and not self.read_only:
+            return ("the write path is armed (EDGEOS_APPLY=1): an adoption over inform is refused, because the "
+                    "controller could push a config to the router over a public key")
+        return None
 
     def gateway_payload(self, state, ip, inform_url):
         """The whole inform payload of a UniFi gateway. The agent uses it in place of its own.
@@ -867,3 +1054,190 @@ class EdgeOSBackend(Backend):
         # The inform's own clock. The agent's state does not carry one, so it is taken here.
         state["now"] = int(time.time())
         return gateway_payload(reading, state, ip, inform_url, self.hostname, self._rates.rates)
+
+    # --- the write side -----------------------------------------------------------------------------------------
+
+    def apply(self, system_cfg):
+        """Make the router run the controller's config.
+
+        The shape of it:
+
+          1. The controller's `system_cfg` is read (the udapi document a UXG is provisioned with).
+          2. It is translated into the EdgeOS command sets, and every change is checked against the
+             lock-out guard and the ownership rule before it becomes a command.
+          3. **Nothing is sent** unless the apply flag and at least one feature flag are on. With
+             the flags off the translation is reported and the router is left alone: the dry run.
+          4. With the flags on, the change is made in one commit-confirm transaction, verified, and
+             confirmed. The save is left to the operator.
+
+        The return value is what the agent expects of `apply()`: True when the router runs the
+        config, False when it refused part of it, and None when the push broke off. A push that was
+        held (a drift, a refusal by the guard) is False, and the reason is in `last_push`.
+        """
+        try:
+            config = cfg_.parse(system_cfg)
+        except cfg_.NotAConfig as exc:
+            log.info("edgeos: the controller's config was not read (%s); nothing was sent to %s", exc, self.host)
+            self.last_push = {"sent": False, "reason": str(exc)}
+            return False
+        cfg_.map_interfaces(config)
+        env = os.environ
+        # The guard must know this router's management address before it judges the config: the
+        # address is read off the router's own configuration, and without it the guard cannot tell a
+        # config that moves the management network from one that keeps it.
+        self._learn_management()
+        try:
+            result = translate_.translate(config, env, self.guard)
+        except Exception as exc:                      # noqa: BLE001 - the push must not break the agent
+            log.info("edgeos: the controller's config could not be translated (%s); nothing was sent to %s",
+                     exc, self.host)
+            self.last_push = {"sent": False, "reason": f"the config could not be translated: {exc}"}
+            return False
+        changes = result["changes"]
+        refused = result["refused"]
+        for item in refused:
+            log.info("edgeos: %s was not pushed: %s", item["feature"], item["reason"])
+        if not result["features"]["apply"]:
+            log.info("edgeos: the write path is off (EDGEOS_APPLY=%s, features on: %s); %d change(s) were "
+                     "rendered and none was sent to %s",
+                     env.get("EDGEOS_APPLY", "0"), ", ".join(result["features"]["enabled"]) or "none",
+                     len(changes), self.host)
+            self.last_push = {"sent": False, "dry_run": True, "changes": [c.as_dict() for c in changes],
+                              "refused": refused, "features": result["features"],
+                              "unsupported": result["unsupported"],
+                              "reason": "the write path is off: nothing was sent"}
+            return True
+        if not changes:
+            log.info("edgeos: the controller's config asks for nothing the agent writes; %s was not changed",
+                     self.host)
+            self.last_push = {"sent": False, "changes": [], "refused": refused,
+                              "features": result["features"],
+                              "unsupported": result["unsupported"],
+                              "reason": "there was nothing to change"}
+            return True
+        override = flags_.override_enabled(env)
+        # The drift check: a change somebody made by hand to an object the agent owns holds the
+        # push, unless the operator overrode it.
+        try:
+            differences = translate_.diff(changes, self._owned_objects())
+            translate_.check_drift(differences, override)
+        except Exception as exc:                      # noqa: BLE001 - a held push is not a crash
+            log.info("edgeos: the push was held (%s); nothing was sent to %s", exc, self.host)
+            self.last_push = {"sent": False, "held": True, "reason": str(exc),
+                              "changes": [c.as_dict() for c in changes], "refused": refused}
+            return False
+        # The push itself: one commit-confirm, verified, then confirmed.
+        # The router's own next hop: the WAN check of the verification pings it. Without it the check is not run,
+        # and a push is confirmed on two checks, not three: the report says so.
+        gateway = self._wan_gateway()
+        if not gateway:
+            log.info("edgeos: no default route's next hop was found on %s; the WAN ping is not part of the "
+                     "verification", self.host)
+        applier = apply_.Applier(self._write_session, override=override, gateway=gateway)
+        try:
+            outcome = asyncio.run(applier.apply(changes))
+        except apply_.NotConfirmed as exc:
+            log.info("edgeos: the change was committed but not confirmed (%s); the router goes back to the "
+                     "configuration it had", exc)
+            self.last_push = {"sent": True, "confirmed": False, "checks": exc.checks, "reason": str(exc)}
+            return False
+        except apply_.ApplyRefused as exc:
+            log.info("edgeos: the router refused the change (%s); nothing was committed", exc)
+            self.last_push = {"sent": False, "reason": str(exc)}
+            return False
+        log.info("edgeos: %d change(s) committed and confirmed on %s; %s", len(changes), self.host,
+                 outcome.get("reason"))
+        self.last_push = apply_.report(outcome)
+        return True
+
+    def _wan_gateway(self):
+        """The next hop of the router's default route, read from `show ip route`; None when it is not known."""
+        try:
+            answers, _files = asyncio.run(self._ask())
+            routes = parse.routes(answers["show ip route"])
+        except Exception as exc:                       # noqa: BLE001 - the push must not break
+            log.info("edgeos: the routes of %s could not be read (%s)", self.host, exc)
+            return None
+        for route in routes:
+            if route.get("prefix") == "0.0.0.0/0" and route.get("via") and live._is_address(route["via"]):
+                return route["via"]
+        return None
+
+    def _owned_objects(self):
+        """The agent's own objects as they are on the router now.
+
+        Only the objects the agent owns are returned: the router's own rules are never in this
+        list, so the drift check never says a hand-made rule drifted.
+
+        The three kinds the ownership model numbers are read from the seed (agent/edgeos_seed.py):
+        the firewall rules of each rule set, the NAT rules and the port-forwarding rules. The
+        fields compared are the ones the translator renders, so a difference in another field does
+        not hold the push.
+        """
+        current = self.read_config()
+        if not current:
+            return []
+        objects = []
+        for ruleset in (current.get("firewall") or {}).get("rulesets") or []:
+            for rule in ruleset.get("rules") or []:
+                objects.append({
+                    "kind": "firewall_rule",
+                    "number": rule.get("number"),
+                    "description": rule.get("description"),
+                    "fields": {f: rule.get(f) for f in ("action", "protocol")},
+                })
+        for rule in current.get("nat") or []:
+            objects.append({
+                "kind": "nat_rule",
+                "number": rule.get("number"),
+                "description": rule.get("description"),
+                "fields": {f: rule.get(f) for f in ("type", "outbound-interface")},
+            })
+        for rule in (current.get("port_forwards") or {}).get("rules") or []:
+            objects.append({
+                "kind": "port_forward",
+                "number": rule.get("number"),
+                "description": rule.get("description"),
+                "fields": {f: rule.get(f) for f in ("protocol", "original-port", "address", "port")},
+            })
+        owned, _foreign = edgeos_own.owned_objects(objects)
+        return owned
+
+    def _write_session(self):
+        """A session for the write path: the same login as the read path, on the same key.
+
+        The session's group is the one the transaction needs: `vyattacfg`, or the files the
+        transaction writes belong to the wrong group and no other administrator can change them.
+        """
+        return _WriteSession(self)
+
+    def write_plan(self):
+        """The login the write path uses, as plain data: the role, the method and the group.
+
+        This is what the agent's log says at start, and what the tests check. The role is `admin`
+        because EdgeOS has no role that can read the configuration and change it; the trade-off is
+        written down in agent/edgeos_access.py.
+        """
+        return access_.login_plan(os.environ)
+
+
+class _WriteSession:
+    """The write path's SSH session.
+
+    It is separate from the read session of agent/edgeos.py: the read session's command allow-list
+    has no write command on it at all, and a write must never be sent through it.
+    """
+
+    def __init__(self, backend):
+        self.backend = backend
+
+    async def __aenter__(self):
+        self._conn = await self.backend.pins.ssh(
+            self.backend.host, self.backend.port, username=self.backend.user,
+            client_keys=[self.backend.key], agent_path=None,
+            connect_timeout=SSH_TIMEOUT, login_timeout=SSH_TIMEOUT)
+        return apply_.Session(self._conn, group=access_.CONFIG_GROUP)
+
+    async def __aexit__(self, *exc):
+        self._conn.close()
+        return False

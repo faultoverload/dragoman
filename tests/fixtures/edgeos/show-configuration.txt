@@ -1,0 +1,477 @@
+$ show configuration
+firewall {
+    all-ping enable
+    broadcast-ping disable
+    group {
+        network-group LAN_NETWORKS {
+            description "LAN Networks"
+            network 198.18.0.0/8
+        }
+    }
+    ipv6-receive-redirects disable
+    ipv6-src-route disable
+    ip-src-route disable
+    log-martians enable
+    name WAN_IN {
+        default-action drop
+        description "packets from Internet to LAN & WLAN"
+        enable-default-log
+        rule 1 {
+            action accept
+            description "allow established sessions"
+            log disable
+            protocol all
+            state {
+                established enable
+                invalid disable
+                new disable
+                related enable
+            }
+        }
+        rule 2 {
+            action drop
+            description "drop invalid state"
+            log disable
+            protocol all
+            state {
+                established disable
+                invalid enable
+                new disable
+                related disable
+            }
+        }
+    }
+    name WAN_LOCAL {
+        default-action drop
+        description "packets from Internet to the router"
+        enable-default-log
+        rule 1 {
+            action accept
+            description "allow established session to the router"
+            log disable
+            protocol all
+            state {
+                established enable
+                invalid disable
+                new disable
+                related enable
+            }
+        }
+        rule 2 {
+            action drop
+            description "drop invalid state"
+            log enable
+            protocol all
+            state {
+                established disable
+                invalid enable
+                new disable
+                related disable
+            }
+        }
+    }
+    receive-redirects disable
+    send-redirects enable
+    source-validation disable
+    syn-cookies enable
+}
+interfaces {
+    ethernet eth0 {
+        address dhcp
+        description WAN
+        duplex auto
+        firewall {
+            in {
+                name WAN_IN
+            }
+            local {
+                name WAN_LOCAL
+            }
+        }
+        speed auto
+    }
+    ethernet eth1 {
+        address 198.18.1.1/27
+        description LAN
+        duplex auto
+        speed auto
+        vif 20 {
+            address 198.18.2.2/25
+            description Personal
+        }
+        vif 30 {
+            address 198.18.3.2/25
+            description Private/IoT
+            mtu 1500
+        }
+        vif 40 {
+            address 198.18.4.2/24
+            address dhcpv6
+            description Testing
+        }
+    }
+    ethernet eth2 {
+        address 192.168.2.1/24
+        description LAN2
+        disable
+        duplex auto
+        speed auto
+    }
+    loopback lo {
+    }
+    openvpn vtun0 {
+        description "Open VPN Server"
+        disable
+        encryption aes256
+        hash sha256
+        mode server
+        openvpn-option -comp-lzo
+        openvpn-option "--port 443"
+        openvpn-option --tls-server
+        openvpn-option "--comp-lzo yes"
+        openvpn-option --persist-key
+        openvpn-option --persist-tun
+        openvpn-option "--keepalive 10 120"
+        openvpn-option "--user nobody"
+        openvpn-option "--group nogroup"
+        server {
+            client <PUBLIC-IP> {
+            }
+            client ERLite {
+            }
+            client VPNClient {
+            }
+            name-server 198.18.3.1
+            push-route 198.18.3.0/25
+            subnet 198.19.10.0/24
+        }
+        tls {
+            ca-cert-file /config/auth/vpn/cacert.pem
+            cert-file /config/auth/vpn/host.pem
+            dh-file /config/auth/vpn/dh2048.pem
+            key-file /config/auth/vpn/host-decrypted.key
+        }
+    }
+}
+port-forward {
+    auto-firewall enable
+    hairpin-nat enable
+    lan-interface eth1.20
+    lan-interface eth1
+    rule 1 {
+        description Plex
+        forward-to {
+            address 198.18.1.6
+            port 32400
+        }
+        original-port 32400
+        protocol tcp_udp
+    }
+    rule 2 {
+        description WG-VPN
+        forward-to {
+            address 198.18.1.6
+            port 51820
+        }
+        original-port 51820
+        protocol tcp_udp
+    }
+    wan-interface eth0
+}
+service {
+    dhcp-server {
+        disabled false
+        hostfile-update disable
+        shared-network-name GuestLAN {
+            authoritative disable
+            subnet 198.18.3.0/25 {
+                default-router 198.18.3.2
+                dns-server 198.18.1.6
+                lease 86400
+                start 198.18.3.10 {
+                    stop 198.18.3.88
+                }
+                static-mapping Device-01 {
+                    ip-address 198.18.3.15
+                    mac-address 02:00:00:00:01:02
+                }
+                static-mapping Device-02 {
+                    ip-address 198.18.3.28
+                    mac-address 02:00:00:00:01:03
+                }
+                static-mapping AP-01 {
+                    ip-address 198.18.3.10
+                    mac-address 02:00:00:00:00:17
+                }
+            }
+        }
+        shared-network-name LAN {
+            authoritative disable
+            subnet 198.18.2.0/25 {
+                default-router 198.18.2.2
+                dns-server 198.18.1.6
+                domain-name example.home
+                lease 86400
+                start 198.18.2.10 {
+                    stop 198.18.2.75
+                }
+                static-mapping Printer1 {
+                    ip-address 198.18.2.38
+                    mac-address 02:00:00:00:01:04
+                }
+                static-mapping Sensor-01 {
+                    ip-address 198.18.2.31
+                    mac-address 02:00:00:00:00:06
+                }
+                static-mapping Sensor-02 {
+                    ip-address 198.18.2.17
+                    mac-address 02:00:00:00:00:05
+                }
+                static-mapping Phone-01 {
+                    ip-address 198.18.2.14
+                    mac-address 02:00:00:00:00:3a
+                }
+                static-mapping Phone-02 {
+                    ip-address 198.18.2.63
+                    mac-address 02:00:00:00:00:2b
+                }
+                static-mapping Phone-03 {
+                    ip-address 198.18.2.49
+                    mac-address 02:00:00:00:00:11
+                }
+                static-mapping Streamer-01 {
+                    ip-address 198.18.2.106
+                    mac-address 02:00:00:00:01:05
+                }
+                static-mapping Vacuum-01 {
+                    ip-address 198.18.2.76
+                    mac-address 02:00:00:00:01:06
+                }
+                static-mapping Weather-01 {
+                    ip-address 198.18.2.67
+                    mac-address 02:00:00:00:00:14
+                }
+                static-mapping Toy-01 {
+                    ip-address 198.18.2.33
+                    mac-address 02:00:00:00:01:07
+                }
+                static-mapping Thermostat-01 {
+                    ip-address 198.18.2.70
+                    mac-address 02:00:00:00:00:21
+                }
+                static-mapping AP-02 {
+                    ip-address 198.18.2.44
+                    mac-address 02:00:00:00:00:17
+                }
+                static-mapping SmartTV {
+                    ip-address 198.18.2.21
+                    mac-address 02:00:00:00:00:0c
+                }
+                static-mapping Light-01 {
+                    ip-address 198.18.2.105
+                    mac-address 02:00:00:00:01:08
+                }
+                static-mapping Sensor-03 {
+                    ip-address 198.18.2.72
+                    mac-address 02:00:00:00:00:1e
+                }
+                static-mapping Sensor-04 {
+                    ip-address 198.18.2.73
+                    mac-address 02:00:00:00:00:1d
+                }
+                static-mapping Laptop-01 {
+                    ip-address 198.18.2.36
+                    mac-address 02:00:00:00:01:09
+                }
+                static-mapping Proxy-01 {
+                    ip-address 198.18.2.60
+                    mac-address 02:00:00:00:00:09
+                }
+                static-mapping desktop-1 {
+                    ip-address 198.18.2.24
+                    mac-address 02:00:00:00:01:0a
+                }
+                static-mapping desktop-1-lan {
+                    ip-address 198.18.2.71
+                    mac-address 02:00:00:00:01:0b
+                }
+                static-mapping Speaker-01 {
+                    ip-address 198.18.2.37
+                    mac-address 02:00:00:00:01:0c
+                }
+                static-mapping desktop-2 {
+                    ip-address 198.18.2.68
+                    mac-address 02:00:00:00:00:16
+                }
+                static-mapping desktop-2-wifi {
+                    ip-address 198.18.2.18
+                    mac-address 02:00:00:00:01:0d
+                }
+                static-mapping Host-01 {
+                    ip-address 198.18.2.75
+                    mac-address 02:00:00:00:00:22
+                }
+                static-mapping Host-02 {
+                    ip-address 198.18.2.62
+                    mac-address 02:00:00:00:01:0e
+                }
+                static-mapping Speaker-02 {
+                    ip-address 198.18.2.56
+                    mac-address 02:00:00:00:01:0f
+                }
+                static-mapping Switch-01 {
+                    ip-address 198.18.2.48
+                    mac-address 02:00:00:00:00:31
+                }
+                static-mapping Light-02 {
+                    ip-address 198.18.2.51
+                    mac-address 02:00:00:00:01:10
+                }
+                unifi-controller 198.18.1.6
+            }
+        }
+        static-arp disable
+        use-dnsmasq disable
+    }
+    dns {
+        forwarding {
+            cache-size 150
+            listen-on eth1
+            listen-on eth2
+            listen-on vtun0
+        }
+    }
+    gui {
+        http-port 80
+        https-port 443
+        older-ciphers enable
+    }
+    nat {
+        rule 5000 {
+            description "masquerade for WAN"
+            log disable
+            outbound-interface eth0
+            type masquerade
+        }
+    }
+    snmp {
+        community <REDACTED> {
+            authorization ro
+        }
+    }
+    ssh {
+        port 22
+    }
+    unms {
+        connection <REDACTED>
+        disable
+    }
+}
+system {
+    analytics-handler {
+        send-analytics-report false
+    }
+    conntrack {
+        expect-table-size 4096
+        hash-size 4096
+        table-size 32768
+        tcp {
+            half-open-connections 512
+            loose enable
+            max-retrans 3
+        }
+    }
+    crash-handler {
+        send-crash-report false
+    }
+    domain-name example.home
+    host-name edge-router
+    login {
+        user dns-sync {
+            authentication {
+                encrypted-password <REDACTED>
+                plaintext-password <REDACTED>
+                public-keys dhcp-dns-sync {
+                    key <REDACTED>
+                    type ssh-ed25519
+                }
+            }
+            full-name ""
+            level admin
+        }
+        user dragoman {
+            authentication {
+                encrypted-password <REDACTED>
+                plaintext-password <REDACTED>
+                public-keys dragoman-agent {
+                    key <REDACTED>
+                    type ssh-ed25519
+                }
+            }
+            level admin
+        }
+        user ubnt {
+            authentication {
+                encrypted-password <REDACTED>
+            }
+            level admin
+        }
+    }
+    name-server 198.18.1.6
+    ntp {
+        server 0.ubnt.pool.ntp.org {
+        }
+        server 1.ubnt.pool.ntp.org {
+        }
+        server 2.ubnt.pool.ntp.org {
+        }
+        server 3.ubnt.pool.ntp.org {
+        }
+    }
+    offload {
+        hwnat disable
+        ipsec enable
+        ipv4 {
+            forwarding enable
+            gre enable
+            pppoe enable
+            vlan enable
+        }
+        ipv6 {
+            forwarding enable
+            pppoe enable
+        }
+    }
+    static-host-mapping {
+        host-name dns-host {
+            alias dns-host
+            inet 198.18.1.6
+        }
+    }
+    syslog {
+        global {
+            facility all {
+                level notice
+            }
+            facility protocols {
+                level debug
+            }
+        }
+    }
+    time-zone America/New_York
+    traffic-analysis {
+        dpi disable
+        export disable
+    }
+}
+traffic-control {
+    optimized-queue {
+        policy global
+    }
+}
+vpn {
+    ipsec {
+        allow-access-to-local-interface disable
+        auto-firewall-nat-exclude disable
+    }
+}

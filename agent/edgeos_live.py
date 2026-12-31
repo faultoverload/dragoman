@@ -1,6 +1,6 @@
 """The live gateway data: what the router is doing now, not what it is configured to do.
 
-This module is the
+The seed (edgeos_seed.py) is the router's configuration: what it would do. This module is the
 router's life: which clients are on which network, which leases it hands out, what its routing
 table holds, what state its WAN link is in, and how fast the traffic moves.
 
