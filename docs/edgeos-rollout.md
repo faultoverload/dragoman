@@ -238,7 +238,9 @@ reboot**: power-cycle the router before the save and it comes back with the conf
 
 **Turning the flag off again** is the other half of the rollback: with `EDGEOS_FEATURE_STATIC_ROUTES=0` the
 agent stops writing that kind of object, and the router's own object stays where it is (the agent never
-deletes a foreign object; the ownership rule is what says which objects are the agent's).
+deletes a foreign object; the ownership rule is what says which objects are the agent's, and for a static route it
+is the record, `edgeos-written.json`). To take the agent's routes off again, remove them in the controller first: the
+agent deletes what the controller no longer has, while the flag is on.
 
 ## Stage 4: the DNS forwarding
 
@@ -417,40 +419,56 @@ runs at the console or over SSH, by hand. The agent's own read path runs a small
 
 ## The drift check, at every stage
 
-The drift check reads the router's configuration again and compares it with the seed — the configuration
-the controller's view was built from. It is read-only: it names the differences and repairs nothing. A
-gateway that keeps its config is not written to at every start (`keeps_config`), so a hand-made change is
-drift rather than something the agent does again by itself.
+The agent compares the router's configuration with what it last wrote (`edgeos-written.json`, see
+[docs/edgeos.md](edgeos.md#drift-replacement-and-removal)) and with what the controller asks for now. It is read-only
+until a push is made; a hand-made change is drift rather than something the agent does again by itself.
 
 **Verify, at any stage:**
 
     # the agent's report, in the log:
-    docker compose logs dragoman | grep -i drift
+    docker compose logs dragoman | grep -iE 'held|drift|deletion'
 
-    # on the router, against the seed, by hand:
+    # on the router, by hand:
     show configuration commands | match dragoman:
-    # every object the agent owns, each with its "dragoman:" description
+    # every object the agent owns, each with its "dragoman:" description (static routes have none: see the record)
 
-**What it means.** A hand-made change to an object the agent owns is drift: the object the agent wrote is
-not the object that is there now. The agent does not write over it silently. The push **stops** and says so:
+    # the record, in the agent's state directory (the object count per kind):
+    python3 -c "import json,collections;d=json.load(open('edgeos-written.json'));print(collections.Counter(k.split('|')[0] for k in d['objects']))"
 
-    edgeos: the push was held (...); nothing was sent to 198.51.100.30
+**What it means.** A hand-made change to an object the agent owns is drift. The push **stops** and says so:
 
-and `last_push` carries `{"sent": False, "held": True, "reason": ...}`. The operator decides: either the
-agent's value is written back (`EDGEOS_OVERRIDE=1`, and the override is recorded in the push's report), or
-the hand-made value is adopted in the controller.
+    edgeos: the push was held (1 object(s) the agent owns were changed by hand and the push is held: ...); nothing was sent to 198.51.100.30
 
-**Three cases, and only one of them holds a push:**
+and `last_push` carries `{"sent": False, "held": True, "drift": [...], "reason": ...}`. The operator decides: either the
+controller's value is written over it (`EDGEOS_OVERRIDE=1`, recorded in the push's report), or the hand-made value is
+adopted in the controller.
 
-| Case | What it means | What the push does |
-|---|---|---|
-| **changed** | the object is there and it is not what the agent wrote | the push is **held** until the operator decides |
-| **missing** | the object is not on the router yet | nothing: this is what the first push always looks like |
-| **extra** | one of the agent's own that the controller no longer asks for | the push would delete it |
+**What the push does with each object:**
 
-**The override is the dangerous setting.** `EDGEOS_OVERRIDE=1` writes the agent's value back over a
-hand-made change. On a router whose configuration somebody looks after by hand, that is the setting that
-turns a careful change into a silent undo. Leave it at `0` and read the held push instead.
+| The router has | What the push does |
+|---|---|
+| nothing | writes the object |
+| what the controller asks for | nothing is sent; with nothing left to send no revert is armed |
+| what the agent wrote, and the controller changed it | replaces it (`delete` and `set` in one commit) |
+| something else (changed by hand, or no record) | the push is **held** until the operator decides |
+| an object of the agent's that the controller no longer has | deletes it, if it is still as the agent wrote it |
+
+**The override is the dangerous setting.** `EDGEOS_OVERRIDE=1` writes the controller's value over a hand-made
+change. On a router whose configuration somebody looks after by hand, that is the setting that turns a careful
+change into a silent undo. Leave it at `0` and read the held push instead.
+
+**Stage checks that follow from this** (each on the router you will test on):
+
+1. After the first confirmed push of a feature, `edgeos-written.json` exists (mode 600) and has the objects.
+2. Run the same config again: the log says `there was nothing to change`, and no revert is armed
+   (`ls /var/run/confirm.job` is absent on the router).
+3. Change the object in the controller (a forward's target port): one commit, `delete` then `set`, confirmed.
+4. Remove it in the controller: the router no longer has it, and the record no longer has it.
+5. Change one of the agent's objects by hand on the router: the next push is held with the object named.
+6. For a static route, first make one by hand on the router with the same destination: the agent leaves it alone
+   and says it is not the agent's; delete it by hand, and the agent writes its own.
+7. With the write path off, change the config in the controller; turn the write path on and restart (or wait):
+   the agent applies it by itself (`edgeos: the write path is on and the config given while it was off ...`).
 
 ## If the WAN is lost: the recovery
 

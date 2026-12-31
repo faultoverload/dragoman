@@ -380,8 +380,8 @@ when it would write over an object that is not the agent's:
     controller's), for the others only the change.
 
 The refusal says what is there and why it was not written over (`kind: foreign` in the push's report). The agent's own
-objects (the tag) are written again as before. Static routes are not covered: EdgeOS gives a route no description to tag,
-so the agent cannot tell its own from one made by hand (open; see the rollout, stage 3).
+objects (the tag) are written again as before. Static routes are owned by the record instead (EdgeOS gives a route no description to tag): a route the router has
+and the agent did not write is not written over (see "Drift, replacement and removal").
 
 **A push is made only against a router that was read.** If the configuration cannot be read or parsed, nothing
 can be compared with it: the ownership check above, the drift check and the management guard (which holds the management
@@ -565,20 +565,93 @@ nor the write path.
 further. The captures of 2026-12-24 do not hold the router's `access-group` configuration, so the
 exact set of commands an admin user can be limited to is not known.
 
-### Drift
+### What the agent last wrote, and what that is for
 
-A hand-made change to an object the agent owns is drift: the object the agent wrote is not the object
-that is there now (`agent/edgeos_drift.py`). The agent does not write over it silently. The push stops
-and says so, and the operator decides: either the agent's value is written back (`EDGEOS_OVERRIDE=1`), or the
-hand-made value is adopted in the controller. The override is recorded in the push's report.
+The agent keeps two small files in its state directory (mode 0600; `agent/edgeos_record.py`), next to the pushes the
+router reverted (`edgeos-reverted.json`):
 
-An object that is **missing** is not drift: it is an object that is not on the router yet, which is
-what the first push always looks like. An object that is **extra** is one of the agent's own that the
-controller no longer asks for, which the push would delete. Only a **changed** object holds the push.
+| File | What it holds | Written | Used for |
+|---|---|---|---|
+| `edgeos-written.json` | the firewall rules, NAT rules, port forwards and static routes the agent wrote, **as the router has them** (read back after a confirmed push) | after every confirmed push, and when the router already runs what the controller asks and there was no record | telling a change in the controller from a change by hand, deleting what the controller dropped, and owning static routes |
+| `edgeos-pending.json` | the digest of a push that was sent and whose end the agent has not heard | **before** the transaction is sent; removed when the outcome is known | not sending the same push again after a lost connection or a restart |
+| `edgeos-unapplied.json` | the controller's config that was given while the write path was off | on a dry run; removed when it is applied or replaced | applying it when the write path is turned on |
 
-The drift check reads the router's configuration again and compares it with the seed — the configuration
-the controller's view was built from. A gateway that keeps its config is not written to at every start
-(`keeps_config`), so a hand-made change is drift rather than something the agent does again by itself.
+Delete a file and the agent behaves as it would with none: it trusts nothing in it and holds where it cannot tell
+(below). They are state, not configuration: keep the state directory on a volume.
+
+### Drift, replacement and removal
+
+For each object of the four kinds the router has one of four things (`agent/edgeos_plan.py`):
+
+| The router has | The push does |
+|---|---|
+| nothing | writes the object |
+| what the controller asks for | nothing, and nothing is sent for it (a push with nothing left to send arms no revert) |
+| what the agent last wrote, and the controller has changed it | **replaces** it: `delete` and `set` in one commit, so a condition the controller dropped is gone too |
+| something else | **drift**: somebody changed it by hand, or the agent has no record of what it wrote. The push is held, with the reason, until the operator decides (`EDGEOS_OVERRIDE=1` writes the controller's value over it) |
+
+An object of the agent's that the controller **no longer has is deleted** (a forward removed in UniFi is closed on the
+router), if the router still has what the agent wrote. One that was changed by hand is not deleted: it is drift. A
+firewall or port-forward list is renumbered in the controller's order, so removing the middle forward moves the later
+ones up one number and deletes the last; all of it is one commit, so there is no moment with the list half done.
+
+Nothing is deleted from a feature that was refused (its translation is empty, which says nothing about what the
+controller wants), from a feature that is off, or from a section the controller's config does not have at all. Only
+the **IPv4 rule sets** `WAN_IN` and `WAN_LOCAL` are written; the same rule number in two rule sets is two objects.
+
+**Which static routes are the agent's.** A route has no description to put the tag in, so the record is what says: a
+route is the agent's when the record has it. A route the router has and the record does not is the router's own: it is
+not written over, replaced or deleted (the push says so, with the route), and the default route is never touched
+(the lock-out guard refuses it, and it is not in the record). So the agent never adopts a route that was on the
+router before it; to hand one over, delete it on the router and let the agent write it.
+
+**Without a record** (the state directory was lost, or this is the first push after an upgrade) the agent cannot tell a
+change in the controller from a change by hand, so any object that differs from what the controller asks holds the
+push, and nothing is deleted that has no tag. A router that already runs what the controller asks is recorded as it is.
+
+### A push whose answer was lost
+
+The push is written down (`edgeos-pending.json`) before it is sent. A script that ends with a status of its own (a
+refused `set`, an arm that failed, a refused commit) says it stopped before the commit, and the push is forgotten.
+A connection that is lost or times out while the script runs, a status the script does not give, or a confirm that may
+not have arrived, is **not** "nothing was committed": the push stays written down, `apply()` returns "broke off", and
+no push is sent until the router has settled (the revert window, five minutes, and a margin). Then the router shows
+which it was: if it runs what the controller asks, the push was applied; if not, it went back to its saved
+configuration and the same commands are held, as after any reverted push (an agent that restarts in between finds the
+file and does the same).
+
+### A config given while the write path was off
+
+With the write path off, `apply()` reports that nothing was sent and returns "applied" (there was nothing to apply),
+and the controller does not send the config again. So the config is kept (`edgeos-unapplied.json`), and when the write
+path is turned on the backend applies it by itself on its next tick, then again after a pause that doubles (5 to 60
+minutes) if the push did not go through. A config the controller sends while the write path is on replaces it.
+
+### What `apply()` returns
+
+`True` when the router runs what the controller asks for, or when the write path is off (nothing to do); `False` when a
+feature that is on was refused (the rest is still pushed), when the push was held (drift, the router unreadable, a
+push not yet settled, a reverted push), when the router refused it, or when it was not confirmed; and `None` when it
+broke off and its outcome is not known. A refusal of a feature that is **off** (the management network check runs for
+every config) is reported but does not make the push fail. `last_push` has the report: `changes`, `deletes`,
+`unchanged`, `drift`, `refused` and `skipped`.
+
+### What the agent leaves out, and says so
+
+  * **A second WAN.** The router has one WAN (`eth0`): a forward or a masquerade on another WAN of the controller (a
+    failover WAN) is listed as skipped, not written on the first.
+  * **Other rule sets.** The rules an operator made in `LAN_IN`, `WAN_OUT` and the like are listed as skipped (a rule
+    that drops one network's traffic is never silently absent). The controller's own chains and default rules are not
+    listed.
+  * **A condition with the value 0** (`dscp 0`, an ICMP type 0) is a condition, like any other; the rule is refused.
+
+### The write allow-list
+
+The allow-list in `agent/edgeos_access.py` is enforced on what is sent, at the one place that sends it
+(`Applier.apply`): every line must be one command for the shell (no `;`, `|`, `$(`, backquote or newline outside
+quotes) and a `set` or `delete` of a part of the configuration on the list: the vif interfaces, the DHCP scopes, the DNS
+forwarding, NAT rules, port forwards, static routes and the rules of the firewall's rule sets. Anything else (the login,
+the WAN's address, a rule set's default action, the SSH service) is refused and nothing is sent, not even the precheck.
 
 ## Running it
 
