@@ -132,7 +132,8 @@ def outdated(text, offers, had=None):
 class ConfigApply:
     """Which pushed config is applied and which is still owed.
 
-    The state dict (saved by the caller) holds `cfgversion`, the last config applied, and `pending_cfg` while a
+    The state dict (saved by the caller) holds `cfgversion`, the last config applied (or claimed: claim()),
+    `applied_cfg`, the last one really applied, and `pending_cfg` while a
     pushed one has failed: {"cfgversion", "error", "tries", "next_try"}. The controller sends a config it has not
     seen confirmed with every answer; a failed one is tried again only when its pause is over."""
 
@@ -146,18 +147,14 @@ class ConfigApply:
     def due(self, version, now=None):
         """Whether to apply a pushed config with this cfgversion now.
 
-        A version the agent already applied is not due again: the controller sends the config it has not seen
-        confirmed with every answer, so without this check a config that was applied would be pushed over and over.
-
-        If a different config is owed at that moment (v2 was refused, and the controller then sends v1 again, the one
-        that is applied), the controller has gone back to what the device has: the failed config is no longer owed, so
-        it is dropped here and the device stops reporting it in `commit_errors`. A failed config is still tried again
-        when its own pause is over.
+        A version the agent really applied (`applied_cfg`: `cfgversion` alone is also set by claim(), for a version
+        that came without a config) is not due again when nothing else is owed: the controller sends the config it
+        has not seen confirmed with every answer, so it would be pushed over and over. While another config is owed
+        (v2 was refused, and some of its lines may be on the device), the applied one is due: applying it again puts
+        back what part of v2 went in, and sets what the backend works towards (drift repair) to v1, not v2.
         """
         p = self.pending
-        if version and self.state.get("cfgversion") == version:
-            if p and p.get("cfgversion") != version:
-                self.state.pop("pending_cfg", None)
+        if not p and version and version == self.state.get("cfgversion") == self.state.get("applied_cfg"):
             return False
         if not p or p.get("cfgversion") != version:
             return True
@@ -173,7 +170,7 @@ class ConfigApply:
         now = time.time() if now is None else now
         if ok:
             if version:
-                self.state["cfgversion"] = version
+                self.state["cfgversion"] = self.state["applied_cfg"] = version
             self.state.pop("pending_cfg", None)
             return
         p = self.pending if self.pending and self.pending.get("cfgversion") == version else {"tries": 0}
