@@ -996,8 +996,6 @@ def validate(env):
         if env.get("TPLINK_LOGIN_FILE") and (env.get("TPLINK_USER") or env.get("TPLINK_PW")):
             errors.append("TPLINK_LOGIN_FILE: choose a file or login variables")
         if env.get("TPLINK_DRIVER") == "sg1024de-v2":
-            if env.get("TPLINK_APPLY") == "1":
-                errors.append("TPLINK_DRIVER=sg1024de-v2 only monitors the switch")
             if int(env["TPLINK_UPLINK"]) > 24:
                 errors.append("TPLINK_UPLINK: expected a port from 1 to 24")
             if env.get("TPLINK_PEER") and not (env.get("TPLINK_PEER_INDEX") and env.get("TPLINK_PEER_NAME")):

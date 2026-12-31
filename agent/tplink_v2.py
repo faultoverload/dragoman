@@ -82,7 +82,7 @@ def identity(get):
     return extract(info, r"\b((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\b")
 
 
-class LegacySwitch(polled.PolledBackend):
+class PortReader(polled.PolledBackend):
     label, docs = "tplink", "docs/tplink-v2.md"
     features = frozenset({"device-ssh"})
     read_only = True
@@ -93,7 +93,16 @@ class LegacySwitch(polled.PolledBackend):
         host = os.environ["TPLINK_HOST"]
         uplink = int(os.environ["TPLINK_UPLINK"])
         require(uplink in PORTS, "invalid uplink")
-        super().__init__(state_dir, mac, host, [f"port{i}" for i in PORTS], uplink, False, False, "")
+        super().__init__(
+            state_dir,
+            mac,
+            host,
+            [f"port{i}" for i in PORTS],
+            uplink,
+            not self.read_only and os.environ.get("TPLINK_APPLY") == "1",
+            False,
+            "",
+        )
         self.root = Path(state_dir) / "sg1024de-v2"
         self.root.mkdir(mode=0o700, exist_ok=True)
         self.last_uplink = None
@@ -105,15 +114,6 @@ class LegacySwitch(polled.PolledBackend):
             rows, _ = read_ports(get)
         self.telemetry(rows)
         return rows, {}, [], {}
-
-    def read_config(self):
-        raise polled.NotCompared("monitoring only")
-
-    def push(self, want, live):
-        raise PermissionError("monitoring only")
-
-    def _reconcile(self, drift=False):
-        return True
 
     def telemetry(self, rows):
         up = rows[self.uplink - 1]
@@ -165,3 +165,14 @@ class LegacySwitch(polled.PolledBackend):
         with history.open("a") as f:
             f.write(json.dumps(sample) + "\n")
         save(path, sample)
+
+
+class LegacySwitch(PortReader):
+    def read_config(self):
+        raise polled.NotCompared("monitoring only")
+
+    def push(self, want, live):
+        raise PermissionError("monitoring only")
+
+    def _reconcile(self, drift=False):
+        return True

@@ -4,7 +4,7 @@ This opt-in variant of the [Easy Smart backend](tplink.md) reads the old split s
 tables. It rejects other hardware and firmware signatures. The standard driver stays the default.
 Use a separate, persistent, private state directory for each switch. The web interface uses
 plain HTTP and a single login. Isolate management traffic and avoid concurrent web sessions.
-Use a Linux agent with a reliable path to the switch. This driver only reads the switch.
+Use a Linux agent with a reliable path to the switch. Start in read-only mode.
 
 ## Start with monitoring
 
@@ -68,3 +68,42 @@ The split tables were checked on a TL-SG1024DE v2 running 1.0.1 Build 20151221.
 UniFi Network showed all 24 ports with the original implementation. The controller version
 is omitted for privacy. The synthetic tests use a non-final uplink and simulated peer counters.
 Two live samples also confirmed real peer octets and access estimates with this driver.
+
+## Optional configuration through UniFi
+
+Use `TPLINK_READ_ONLY=0` with `TPLINK_APPLY=0` to compare settings without writing.
+The standard PolledBackend first-push hold, optional controller seeding, dry-run log,
+protection checks and drift repair apply here. See [first push](seed.md). If a read of
+configuration fails the port statistics still work. Review each difference, including
+speed settings and any tagged networks from an Allow All profile, before enabling writes.
+A profile can request a fixed speed even when the link currently negotiates that speed.
+
+Only set `TPLINK_APPLY=1` after keeping an independent backup and arranging local recovery.
+Use a separate state directory per device. Keep other administrators out during changes.
+An accepted batch can affect multiple ports, including previously idle ones.
+`TPLINK_UPLINK` and `TPLINK_PROTECT` ports are protected against edits and mirror selection.
+
+* Requires 802.1Q without aggregation and a complete set of port modes. Keep VLAN 1 untagged
+  everywhere. Its extra untagged membership is preserved, even on a port with a different
+  PVID. UniFi cannot represent both. Verify isolation separately. Other VLANs can be
+  tagged on multiple ports. Untagged members must agree with the PVIDs.
+* Pre-create VLANs in the switch UI. An unknown tagged VLAN is omitted with a note.
+  An unavailable native VLAN keeps the live membership of that port. The driver neither
+  deletes VLANs nor removes their last member. Use simple names up to 16 letters, digits,
+  underscores or hyphens. Check the dry run again after adding a VLAN.
+* The controller can change port state, speed, duplex, egress limits and one bidirectional
+  mirror. Use an enabled, disconnected destination and an enabled source.
+  Ingress limits and switch-wide loop prevention remain under the physical UI's control.
+* Before a write the driver checks the live switch, saves a local binary backup and verifies
+  its length and local read-back. This does not prove restorability. It widens memberships
+  before narrowing them and sets PVIDs last. It checks all managed fields and uplink status
+  before saving **the whole running configuration** to flash, then reads them again.
+* Rollback is best effort. A power loss or loss of management connectivity can interrupt it.
+  An interrupted or unverified transaction leaves `pending.json` in the driver's private state
+  directory and blocks further writes. Stop the agent, verify the physical switch, restore
+  the saved configuration through the web UI if needed and align the controller before
+  archiving the marker. Keep backups private and manage their retention locally.
+
+The shared writer was exercised against a simulated switch. The physical checks covered
+configuration reads and comparison only. Live batch changes, mirroring, failure recovery
+and throughput enforcement still need verification.

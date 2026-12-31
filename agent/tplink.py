@@ -281,6 +281,9 @@ def table(port, stats, count):
 
 def create_backend(state_dir, mac=None):
     if os.environ.get("TPLINK_DRIVER", "standard") == "sg1024de-v2":
+        if os.environ.get("TPLINK_READ_ONLY", "0") != "1":
+            from tplink_v2_write import ManagedSwitch
+            return ManagedSwitch(state_dir, mac)
         from tplink_v2 import LegacySwitch
         return LegacySwitch(state_dir, mac)
     return TplinkBackend(state_dir, mac)

@@ -37,7 +37,7 @@ class LegacyTest(unittest.TestCase):
         self.root = Path(directory.name)
         self.rows, _ = v.read_ports(pages().__getitem__)
 
-    def backend(self, read_only=False):
+    def backend(self, read_only=True):
         with (
             patch.dict(
                 os.environ,
