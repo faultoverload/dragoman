@@ -111,6 +111,11 @@ def host(v):
         raise ValueError("must be a host name or address")
 
 
+def dns_name(v):
+    if not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", v):
+        raise ValueError("must be a plain host name")
+
+
 def features(v):
     unknown = sorted(set(f for f in v.split(",") if f) - set(capabilities.FEATURES))
     if unknown:
@@ -845,6 +850,11 @@ SPEC = [
             "`1` lets the agent write its own value back over a change somebody made by hand to an object the "
             "agent owns. Without it the push is held and the report says so. The override is recorded in the "
             "push's report."),
+    Setting("EDGEOS_VERIFY_DNS_NAME", "a.root-servers.net", "edgeos", dns_name,
+            "The name the push's DNS check looks up through the router's own resolver before and after a change. "
+            "It must be a name the router's upstream resolvers answer (not `localhost`, which the router answers "
+            "from its hosts file, so the check would pass with the DNS forwarding broken). If the check fails "
+            "before the change, nothing is sent."),
 
     # Cisco 300 series backend (SSH command line, read-only)
     Setting("SG300_HOST", None, "sg300", host, "The switch's management address.", required=True),

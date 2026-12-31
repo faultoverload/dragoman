@@ -136,7 +136,7 @@ With the serial console attached and the family told:
    10 seconds for 6 minutes. Write down: when the router went down, when it answered again (the WAN outage), and
    the host name it came back with, which must be the old one. Watch the console as well.
 4. Check the verification commands in the shell the agent uses: `ssh <router> 'ping -c 3 -W 2 <gateway>'` must print a
-   `received` summary, and `ssh <router> 'host -W 5 localhost 127.0.0.1'` must say `has IPv4 address`. (`nslookup` is
+   `received` summary, and `ssh <router> 'host -W 5 a.root-servers.net 127.0.0.1'` must say `has address` (or the name you set in `EDGEOS_VERIFY_DNS_NAME`; not `localhost`, which the router answers without its resolver). (`nslookup` is
    not installed on EdgeOS, and the operational wrapper refuses `ping`.)
 
 Write the result into `docs/edgeos.md`, in "Still unproven on hardware". **Do not set `EDGEOS_APPLY=1` before steps 2
@@ -210,7 +210,8 @@ revert and then commits, then the three checks, then the confirm, and **not** `s
 | **the DNS lookup** | the router resolves a name with its own resolver | the DNS forwarding still works |
 | confirm | the scheduled revert is removed (`--action confirm`), and the job file is checked to be gone | only sent when all three checks passed, and only while the revert is still scheduled |
 
-All three checks must pass. If one fails, the agent sends nothing more: the router's own timer undoes the
+The same three checks run **before** the arm: if one fails then, nothing is armed and nothing is sent. All three
+checks must pass. If one fails after the commit, the agent sends nothing more: the router's own timer undoes the
 change and the push is reported as not confirmed
 (`"committed but not confirmed (...); the router goes back to the configuration it had"`). **The router does that by
 rebooting into its saved configuration: the WAN is down for the length of a boot.**
@@ -308,6 +309,14 @@ that was meant to be reachable.
 
 **Do this:** same as stage 3, with `EDGEOS_FEATURE_PORT_FORWARDS=1`. One rule first.
 
+What is written, and what is not: only a destination NAT rule **on a WAN interface** is a port forward. A rule on a
+LAN bridge (UniFi's "Redirect TCP/UDP traffic to port 53" is one) redirects the LAN's own traffic: it is not
+written, and the dry-run's `skipped` list and the log name it. A forward is written with everything the controller's
+rule says, or not at all: a rule with a limit on its source, a destination address, a negation or a protocol other than
+tcp, udp or tcp_udp makes the whole feature refuse (no forward at all is written, because EdgeOS's `port-forward rule`
+cannot hold the limit and the forward would be open to more than the controller's rule allows). Ports are a number, a
+range or a list.
+
 **Verify:**
 
     # on the router:
@@ -340,6 +349,16 @@ wrong takes the LAN with it. The NAT last, because it is the rule that makes the
 **7.1 The firewall.** The agent writes into the two EdgeOS rule sets, `WAN_IN` and `WAN_LOCAL`, and not
 into UniFi's zones: this router has rule sets, not zones, so a zone object from the controller has nothing to
 be written to and is refused with that reason.
+
+A rule is written with **every** condition the controller's rule has, or the feature is refused as a whole and no
+firewall rule is written: a rule without its conditions would match more than the controller's does (UniFi's "Allow
+Established/Related Traffic" written as `accept all` would open the router to the internet). The agent writes the
+action (accept, drop, reject), the protocol (all, tcp, udp, tcp_udp, icmp), the connection states (`state
+established enable`, ...), a source and a destination address, and a source and a destination port (with tcp, udp or
+tcp_udp). Anything else a rule says (a set of hosts, an interface, a negation, a rate limit, ICMP types, a target
+other than accept, return, drop or reject) refuses the feature, and the reason names the rule and the key. A rule that
+is switched off is left out. A rule for IPv6 only is not written (EdgeOS keeps IPv6 rules in `ipv6-name` sets, which
+the agent does not touch) and is listed in the dry run's `skipped`.
 
     # on the router:
     show configuration | match firewall

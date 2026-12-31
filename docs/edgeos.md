@@ -414,7 +414,12 @@ confirmed:
 |---|---|---|
 | **The management session** | a new SSH session to the router, over the management address, with the agent's own key, and `show version` | the management access still works: this is the check that matters most, because it is the one a lock-out breaks |
 | **The WAN gateway ping** | the router pings the gateway its default route points at (`ping -c 3 -W 2 <gateway>`) | the router's own way out still works |
-| **The DNS lookup** | the router asks its own resolver for a name (`host -W 5 localhost 127.0.0.1`, an answer of `has address` is a pass) | the DNS forwarding still works, and the router's own resolver still answers |
+| **The DNS lookup** | the router asks its own resolver for a name that is not local (`host -W 5 a.root-servers.net 127.0.0.1`, an answer of `has address` is a pass; `EDGEOS_VERIFY_DNS_NAME` names another) | the DNS forwarding still works, and the router's own resolver still answers. `localhost` would not do: the router answers it from its hosts file, so the check would pass with the forwarding broken |
+
+**The same checks run before anything is armed.** A router whose gateway does not answer a ping, or whose resolver
+does not answer, would fail them after the change too: the change would never be confirmed, the router would reboot
+into its saved configuration, and a retry would do it again. If a check fails before the change, the push is refused
+(`ApplyRefused`: nothing armed, nothing sent) and the report names the check.
 
 A check that fails is recorded and the next one is still tried, so the report says **which** of them
 failed. The verification is tried up to three times, two seconds apart, and it has to fit inside the
@@ -422,6 +427,14 @@ revert window.
 
 If any check fails, the agent sends **nothing more**: no confirm. The router's own timer reboots it into the saved
 configuration, and the push is reported as not confirmed.
+
+**The same commands are not sent again after that.** The agent keeps a digest of the commands of a push the router
+reverted in `edgeos-reverted.json` in its state directory (mode 0600, the last 20). While the controller sends a config
+that renders to the same commands, the push is **held** (`last_push["reverted"]`, and the log says why) and no
+session is opened: the controller's retries would otherwise reboot the router again every few minutes. A config that
+renders to other commands is tried. When the cause is found and fixed, delete the file to let the same commands go
+again. A push refused before the commit (the precheck, the checks before the change, a refused transaction) is not
+reverted, because nothing was committed, and is retried after the usual pause.
 
 **Found on the real router on 2026-12-29, all of which would have stopped every push:**
 

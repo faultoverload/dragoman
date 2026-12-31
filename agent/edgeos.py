@@ -21,6 +21,8 @@ tests/test_edgeos_write.py and the recorded-transcript fake is in tests/emulator
 """
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import re
@@ -731,6 +733,10 @@ class EdgeOSBackend(Backend):
         self.user = os.environ["EDGEOS_USER"]
         self.key = os.environ["EDGEOS_KEY"]
         self.hostname = os.environ.get("EDGEOS_HOSTNAME", "edge-router")
+        # The pushes whose change the router reverted: the digest of the commands, kept in the state directory. The
+        # same commands are not sent again (a failed check would reboot the router again, every retry).
+        self._reverted_path = os.path.join(state_dir, "edgeos-reverted.json")
+        self._reverted = self._load_reverted()
         self.pins = pin.Pins(state_dir, repin=os.environ.get("EDGEOS_REPIN", "0") == "1",
                              repin_var="EDGEOS_REPIN")
         self._reading = None
@@ -1097,6 +1103,8 @@ class EdgeOSBackend(Backend):
         refused = result["refused"]
         for item in refused:
             log.info("edgeos: %s was not pushed: %s", item["feature"], item["reason"])
+        for item in result.get("skipped") or []:
+            log.info("edgeos: %s: %r is not written: %s", item["feature"], item["name"], item["reason"])
         if not result["features"]["apply"]:
             log.info("edgeos: the write path is off (EDGEOS_APPLY=%s, features on: %s); %d change(s) were "
                      "rendered and none was sent to %s",
@@ -1104,7 +1112,7 @@ class EdgeOSBackend(Backend):
                      len(changes), self.host)
             self.last_push = {"sent": False, "dry_run": True, "changes": [c.as_dict() for c in changes],
                               "refused": refused, "features": result["features"],
-                              "unsupported": result["unsupported"],
+                              "unsupported": result["unsupported"], "skipped": result.get("skipped") or [],
                               "reason": "the write path is off: nothing was sent"}
             return True
         if not changes:
@@ -1133,12 +1141,28 @@ class EdgeOSBackend(Backend):
         if not gateway:
             log.info("edgeos: no default route's next hop was found on %s; the WAN ping is not part of the "
                      "verification", self.host)
-        applier = apply_.Applier(self._write_session, override=override, gateway=gateway)
+        digest = hashlib.sha256("\n".join(translate_.commands_of(changes)).encode()).hexdigest()
+        if digest in self._reverted:
+            reason = ("these commands were sent before and the router went back to the configuration it had, "
+                      "because the change was not confirmed: they are not sent again until the controller's config "
+                      f"changes (or {self._reverted_path} is deleted, after the cause has been found)")
+            log.info("edgeos: the push was held (%s); nothing was sent to %s", reason, self.host)
+            self.last_push = {"sent": False, "held": True, "reverted": True, "reason": reason,
+                              "changes": [c.as_dict() for c in changes], "refused": refused}
+            return False
+        try:
+            applier = apply_.Applier(self._write_session, override=override, gateway=gateway,
+                                     dns_name=env.get("EDGEOS_VERIFY_DNS_NAME") or apply_.DNS_PROBE)
+        except ValueError as exc:
+            log.info("edgeos: %s; nothing was sent to %s", exc, self.host)
+            self.last_push = {"sent": False, "reason": str(exc)}
+            return False
         try:
             outcome = asyncio.run(applier.apply(changes))
         except apply_.NotConfirmed as exc:
             log.info("edgeos: the change was committed but not confirmed (%s); the router goes back to the "
                      "configuration it had", exc)
+            self._remember_reverted(digest)
             self.last_push = {"sent": True, "confirmed": False, "checks": exc.checks, "reason": str(exc)}
             return False
         except apply_.ApplyRefused as exc:
@@ -1149,6 +1173,30 @@ class EdgeOSBackend(Backend):
                  outcome.get("reason"))
         self.last_push = apply_.report(outcome)
         return True
+
+    # The pushes the router reverted (see __init__); a backend built without __init__ has none.
+    _reverted = ()
+    _reverted_path = None
+
+    def _load_reverted(self):
+        """The digests of the pushes the router reverted, from the state directory (none when there is no file)."""
+        try:
+            with open(self._reverted_path) as fh:
+                return [str(d) for d in json.load(fh)][-20:]
+        except (OSError, ValueError, TypeError):
+            return []
+
+    def _remember_reverted(self, digest):
+        """Keep the digest of a push whose change the router reverts, so the same commands are not sent again."""
+        self._reverted = [*self._reverted, digest][-20:]
+        if not self._reverted_path:
+            return
+        try:
+            fd = os.open(self._reverted_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                json.dump(self._reverted, fh)
+        except OSError as exc:
+            log.info("edgeos: the reverted push could not be remembered (%s)", exc)
 
     def _wan_gateway(self):
         """The next hop of the router's default route, read from `show ip route`; None when it is not known."""
@@ -1180,11 +1228,23 @@ class EdgeOSBackend(Backend):
         objects = []
         for ruleset in (current.get("firewall") or {}).get("rulesets") or []:
             for rule in ruleset.get("rules") or []:
+                enabled = sorted(name for name, on in (rule.get("states") or {}).items() if on)
+                fields = {"action": rule.get("action"), "description": rule.get("description"),
+                          "protocol": rule.get("protocol")}
+                # Only what the translator renders is compared, so a rule that is as the agent wrote it has no drift.
+                for side in ("source", "destination"):
+                    part = rule.get(side) or {}
+                    if part.get("address"):
+                        fields[side] = part["address"]
+                    if part.get("port"):
+                        fields[f"{side}_port"] = part["port"]
+                if enabled:
+                    fields["state"] = ",".join(enabled)
                 objects.append({
                     "kind": "firewall_rule",
                     "number": rule.get("number"),
                     "description": rule.get("description"),
-                    "fields": {f: rule.get(f) for f in ("action", "protocol")},
+                    "fields": fields,
                 })
         for rule in current.get("nat") or []:
             objects.append({
@@ -1198,7 +1258,9 @@ class EdgeOSBackend(Backend):
                 "kind": "port_forward",
                 "number": rule.get("number"),
                 "description": rule.get("description"),
-                "fields": {f: rule.get(f) for f in ("protocol", "original-port", "address", "port")},
+                "fields": {"description": rule.get("description"), "protocol": rule.get("protocol"),
+                           "original-port": rule.get("original_port"),
+                           "forward-to": {"address": rule.get("address"), "port": rule.get("port")}},
             })
         owned, _foreign = edgeos_own.owned_objects(objects)
         return owned

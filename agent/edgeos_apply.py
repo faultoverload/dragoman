@@ -93,9 +93,11 @@ COMMIT_TIMEOUT = 60
 # How long the agent waits for the verification, in seconds. The three checks together must fit inside
 # the commit-confirm window, or the router undoes the change before the answer is in.
 VERIFY_TIMEOUT = 120
-# The name the DNS lookup asks for. A name that every resolver answers, so the check is about the
-# router's own resolver and not about the name.
-DNS_PROBE = "localhost"
+# The name the DNS lookup asks for. It is not `localhost`: the router answers that from its own hosts file, so a
+# lookup of it passes with the DNS forwarding broken. A name that is not local goes through the forwarder to the
+# resolvers the router uses, which is what a change to the DNS or the WAN can break. `a.root-servers.net` is
+# answered by every resolver, and EDGEOS_VERIFY_DNS_NAME names another for a network that cannot reach it.
+DNS_PROBE = "a.root-servers.net"
 # The number of attempts of the verification before the push is given up on.
 VERIFY_TRIES = 3
 # The seconds between two attempts of the verification.
@@ -368,7 +370,7 @@ class Applier:
     """
 
     def __init__(self, session_factory, minutes=COMMIT_MINUTES, gateway=None, override=False,
-                 tries=VERIFY_TRIES, wait=VERIFY_WAIT):
+                 tries=VERIFY_TRIES, wait=VERIFY_WAIT, dns_name=DNS_PROBE):
         # `session_factory` gives a new Session: a callable that returns an async context manager.
         self.session_factory = session_factory
         self.minutes = minutes
@@ -378,6 +380,10 @@ class Applier:
         # How many times the verification is tried, and how long it waits between two tries.
         self.tries = tries
         self.wait = wait
+        # The name the DNS check looks up. It goes into a shell command, so it must be a plain host name.
+        if not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", dns_name or ""):
+            raise ValueError(f"the name for the DNS check is not a host name: {dns_name!r}")
+        self.dns_name = dns_name
 
     async def _run_script(self, session, script):
         """Run a script on the router and give back (output, error, status)."""
@@ -420,12 +426,12 @@ class Applier:
         # 3. A DNS lookup through the router.
         try:
             async with self.session_factory() as session:
-                out, err, status = await session.run(f"host -W 5 {DNS_PROBE} 127.0.0.1", timeout=30)
+                out, err, status = await session.run(f"host -W 5 {self.dns_name} 127.0.0.1", timeout=30)
                 # `host` exits 0 for an NXDOMAIN too: the answer is what counts ("localhost. has IPv4 address ...").
                 ok = status == 0 and bool(re.search(r"has (IPv4 |IPv6 )?address", out or ""))
                 checks.append({"check": "dns_lookup", "ok": ok,
-                               "detail": f"the router resolves {DNS_PROBE}" if ok
-                               else f"the router did not resolve {DNS_PROBE}"})
+                               "detail": f"the router resolves {self.dns_name}" if ok
+                               else f"the router did not resolve {self.dns_name}"})
         except Exception as exc:
             checks.append({"check": "dns_lookup", "ok": False,
                            "detail": f"the lookup could not be run: {exc or type(exc).__name__}"})
@@ -458,6 +464,19 @@ class Applier:
             raise ApplyRefused(f"the router could not be checked before the push: {exc or type(exc).__name__}") from None
         if status != 0:
             raise ApplyRefused(_precheck_reason(status, out, err))
+        # The same checks, before anything is armed. A router whose WAN gateway does not answer, or whose resolver does
+        # not, would fail them after the change too, so the change would never be confirmed: the router would reboot
+        # into its saved configuration, and a retry would do it again. The checks that cannot pass now cannot tell
+        # the change from the state the router is in, so nothing is armed.
+        try:
+            before = await self._verify(self.session_factory)
+        except Exception as exc:
+            raise ApplyRefused(f"the checks could not be run before the push: {exc or type(exc).__name__}") from None
+        failing = [check for check in before if check["ok"] is False]
+        if failing:
+            raise ApplyRefused("the checks that confirm a push do not pass before it, so nothing was armed and nothing "
+                               "was sent (the router would be reverted by its own timer): "
+                               + "; ".join(check["detail"] for check in failing))
         script = wrapper_script(commands, self.minutes)
         started = _now()
         log.info("edgeos: %d command(s) in one armed commit, the router reverts in %d minutes unless confirmed",

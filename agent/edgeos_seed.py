@@ -328,6 +328,13 @@ def port_forwards(tree):
 
 # --- the firewall ----------------------------------------------------------------------
 
+def _side(node):
+    """The `source` or `destination` of a firewall rule: its address and its port, as text, or None for each."""
+    if node is None:
+        return {"address": None, "port": None}
+    return {"address": node.value_of("address"), "port": node.value_of("port")}
+
+
 def firewall(tree):
     """The firewall rulesets, as read-only information.
 
@@ -353,6 +360,8 @@ def firewall(tree):
                 "protocol": rule.value_of("protocol"),
                 "log": rule.bool_of("log", False),
                 "states": {s.key: bool(s.value in (None, "enable")) for s in (state.children if state else [])},
+                "source": _side(rule.child("source")),
+                "destination": _side(rule.child("destination")),
             })
         rulesets.append({
             "name": ruleset.name,

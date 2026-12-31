@@ -487,6 +487,7 @@ the two differ or when the code reads a variable that is not in it.
 | `EDGEOS_REPIN` | `0` | edgeos | `1` replaces the pinned SSH host key with what the router presents next, once per start; unset it afterwards. |
 | `EDGEOS_APPLY` | `0` | edgeos | `1` lets the agent push anything to the router at all. With it off the agent reads and nothing else, whatever the feature flags say. `0` is the default: the first run of the write path is a read-only seed. |
 | `EDGEOS_OVERRIDE` | `0` | edgeos | `1` lets the agent write its own value back over a change somebody made by hand to an object the agent owns. Without it the push is held and the report says so. The override is recorded in the push's report. |
+| `EDGEOS_VERIFY_DNS_NAME` | `a.root-servers.net` | edgeos | The name the push's DNS check looks up through the router's own resolver before and after a change. It must be a name the router's upstream resolvers answer (not `localhost`, which the router answers from its hosts file, so the check would pass with the DNS forwarding broken). If the check fails before the change, nothing is sent. |
 | `SG300_HOST` | required | sg300 | The switch's management address. |
 | `SG300_PORT` | `22` | sg300 | Its SSH port. |
 | `SG300_USER` | required | sg300 | Its login (`docs/sg300.md`). |

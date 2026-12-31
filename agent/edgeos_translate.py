@@ -70,12 +70,17 @@ ACTIONS = {name.lower(): action for name, action in {
 
 # The controller's protocols -> the EdgeOS protocols. `ALL` is `all` in EdgeOS.
 PROTOCOLS = {name.lower(): protocol for name, protocol in {
-    "ALL": "all", "IPV4": "all", "TCP": "tcp", "UDP": "udp", "TCP_AND_UDP": "tcp_udp",
-    "all": "all", "tcp": "tcp", "udp": "udp", "tcp_udp": "tcp_udp"}.items()}
+    "ALL": "all", "TCP": "tcp", "UDP": "udp", "TCP_AND_UDP": "tcp_udp", "ICMP": "icmp",
+    "all": "all", "tcp": "tcp", "udp": "udp", "tcp_udp": "tcp_udp", "icmp": "icmp"}.items()}
+
+# The connection states a rule may name, and the EdgeOS `state` keywords for them.
+STATES = ("established", "related", "invalid", "new")
+
+# A port, a range or a list of them: `80`, `8000-8010`, `80,443`.
+PORTS = re.compile(r"^\d{1,5}([-,]\d{1,5})*$")
 
 # The controller's port-forward protocols -> the EdgeOS ones.
-FORWARD_PROTOCOLS = {"tcp": "tcp", "udp": "udp", "tcp_udp": "tcp_udp", "TCP": "tcp", "UDP": "udp",
-                      "TCP_UDP": "tcp_udp", "any": "tcp_udp"}
+FORWARD_PROTOCOLS = {"tcp": "tcp", "udp": "udp", "tcp_udp": "tcp_udp", "tcp_and_udp": "tcp_udp"}
 
 # The EdgeOS keyword for a boolean that is on: `enable`. A boolean that is off is left out of the
 # command set (the router's own default then stands).
@@ -435,7 +440,23 @@ def port_forwards(config, state):
         if not port or not target:
             raise Refused(f"the port forward {rule.get('name')!r} has no port or no target address; the agent "
                           f"will not write a half a rule")
-        protocol = FORWARD_PROTOCOLS.get(str(rule.get("protocol") or "tcp_udp").lower(), "tcp_udp")
+        # A forward is written with everything the controller's rule says, or not at all. A condition the agent
+        # cannot write (a source limit, a destination address) would make the forward match more than the
+        # controller's rule does, and a forward is a hole in the router's firewall: no forward is written, and
+        # the reason names the rule.
+        if rule.get("unsupported"):
+            raise Refused(f"the port forward {rule.get('name')!r} has {', '.join(rule['unsupported'])}, which "
+                          f"EdgeOS's port-forward rule cannot hold; no port forward is written, because writing "
+                          f"it without would open the port to more than the controller's rule does")
+        protocol = FORWARD_PROTOCOLS.get(str(rule.get("protocol") or "tcp_udp").lower())
+        if protocol is None:
+            raise Refused(f"the port forward {rule.get('name')!r} has the protocol {rule.get('protocol')!r}, "
+                          f"which is not one EdgeOS has: tcp, udp or tcp_udp")
+        for what, value in (("port", port), ("target port", rule.get("forwarding_port_to") or port)):
+            if not PORTS.match(str(value)):
+                raise Refused(f"the port forward {rule.get('name')!r} has the {what} {value!r}, which is not a port, "
+                              f"a range or a list")
+        _address(target, f"the target of the port forward {rule.get('name')!r}")
         number = _rule_number(index, "port_forward")
         description = own.describe(rule.get("name") or f"port {port}")
         path = ("port-forward", ("rule", number))
@@ -553,11 +574,37 @@ def firewall(config, state):
         if ruleset not in (WAN_IN, WAN_LOCAL):
             raise Refused(f"the rule set {ruleset!r} is not one EdgeOS has: it has {WAN_IN} and {WAN_LOCAL}")
         for index, rule in enumerate(per_set[ruleset]):
+            # A rule is written with every condition the controller's rule has, or the feature is refused as a
+            # whole: a rule without its conditions matches more than the controller's does ("allow established" as
+            # "accept all" opens the router), and a policy with a rule missing is not the policy.
+            if rule.get("unsupported"):
+                raise Refused(f"the firewall rule {rule.get('name')!r} has {', '.join(rule['unsupported'])}, which "
+                              f"the agent cannot write; no firewall rule is written, because the rule set would "
+                              f"not be the controller's policy")
             action = ACTIONS.get(str(rule.get("action") or "").lower())
             if action is None:
                 raise Refused(f"the firewall rule {rule.get('name')!r} has the action {rule.get('action')!r}, "
                               f"which is not one EdgeOS has: accept, drop or reject")
-            protocol = PROTOCOLS.get(str(rule.get("protocol") or "ALL").lower(), "all")
+            protocol = PROTOCOLS.get(str(rule.get("protocol") or "all").lower())
+            if protocol is None:
+                raise Refused(f"the firewall rule {rule.get('name')!r} has the protocol {rule.get('protocol')!r}, "
+                              f"which the agent does not write (all, tcp, udp, tcp_udp or icmp); no firewall "
+                              f"rule is written")
+            states = list(rule.get("states") or [])
+            for state_name in states:
+                if state_name not in STATES:
+                    raise Refused(f"the firewall rule {rule.get('name')!r} has the connection state "
+                                  f"{state_name!r}, which EdgeOS does not have; no firewall rule is written")
+            ports = {}
+            for side in ("source", "destination"):
+                value = rule.get(f"{side}_port")
+                if value is None:
+                    continue
+                if protocol not in ("tcp", "udp", "tcp_udp") or not PORTS.match(str(value)):
+                    raise Refused(f"the firewall rule {rule.get('name')!r} has the {side} port {value!r} with the "
+                                  f"protocol {protocol}: a port needs tcp, udp or tcp_udp and a port, a range or a "
+                                  f"list; no firewall rule is written")
+                ports[side] = str(value)
             number = _rule_number(index, "firewall_rule")
             description = own.describe(rule.get("name") or f"rule {index + 1}")
             path = ("firewall", ("name", ruleset), ("rule", number))
@@ -568,6 +615,10 @@ def firewall(config, state):
             destination = rule.get("destination")
             if destination:
                 fields["destination"] = str(destination)
+            if states:
+                fields["state"] = ",".join(sorted(states))
+            for side, value in ports.items():
+                fields[f"{side}_port"] = value
             _check(state, path, fields)
             commands = [
                 f"set firewall name {_t(ruleset)} rule {number} action {_q(action)}",
@@ -578,6 +629,10 @@ def firewall(config, state):
                 commands.append(f"set firewall name {_t(ruleset)} rule {number} source address {_q(source)}")
             if destination:
                 commands.append(f"set firewall name {_t(ruleset)} rule {number} destination address {_q(destination)}")
+            for state_name in sorted(states):
+                commands.append(f"set firewall name {_t(ruleset)} rule {number} state {state_name} 'enable'")
+            for side, value in ports.items():
+                commands.append(f"set firewall name {_t(ruleset)} rule {number} {side} port {_q(value)}")
             out.append(Change("firewall_rule", path, fields, commands, number=number,
                               description=description, feature="firewall"))
     return out
@@ -614,6 +669,7 @@ def translate(config, env, ctx=None):
       * `refused`: the things that were refused, each with its reason.
       * `features`: the flags: what was on, what was off, and whether the push is armed at all.
       * `unsupported`: the features EdgeOS cannot express, with their reasons.
+      * `skipped`: the parts of the controller's config that are not written, with the reason for each.
 
     Nothing is sent anywhere. The caller decides whether to send the changes (agent/edgeos_apply.py),
     and it does not send them unless the apply flag is on and at least one feature flag is on.
@@ -662,6 +718,9 @@ def translate(config, env, ctx=None):
         "refused": refused,
         "features": state,
         "unsupported": flags.unsupported_report(),
+        # What the controller's config has that the parser left out on purpose (a redirect on the LAN, an IPv6
+        # rule): reported, never written.
+        "skipped": list(config.get("skipped") or []),
         "apply": state["apply"],
     }
 

@@ -70,8 +70,41 @@ CHAIN_POST = "POSTROUTING"
 
 # The controller's firewall targets -> the EdgeOS actions. The lookup is case-insensitive: the
 # controller writes ACCEPT and DROP, and the EdgeOS actions are accept and drop.
-TARGETS = {"accept": "accept", "return": "accept", "drop": "drop", "reject": "reject",
-           "log": "accept"}
+TARGETS = {"accept": "accept", "return": "accept", "drop": "drop", "reject": "reject"}
+
+# The keys of a firewall rule and of a NAT rule the translator writes. Any other key that says something (a
+# non-empty value) is a condition the agent cannot express, and a rule with one is refused: writing it without
+# the condition would make it match more than the controller's rule does.
+FILTER_SUPPORTED = {"id", "description", "target", "protocol", "ipVersion", "connectionState", "source",
+                    "destination", "enabled"}
+NAT_SUPPORTED = {"id", "description", "chain", "target", "protocol", "ipVersion", "enabled", "log", "destination",
+                 "translation", "inInterface"}
+
+
+def _empty(value):
+    """Whether a rule's value says nothing: false, none, an empty string, list or object, or all of these inside."""
+    if value is None or value is False or value == "" or value == 0 and value is not True:
+        return True
+    if isinstance(value, (list, tuple)):
+        return all(_empty(v) for v in value)
+    if isinstance(value, dict):
+        return all(_empty(v) for v in value.values())
+    return False
+
+
+def _unsupported(rule, supported, nested=None):
+    """The keys of a rule that carry a condition the agent does not write, as `key` or `key.subkey`."""
+    out = []
+    for key, value in rule.items():
+        if key in ("negateInInterface", "negateOutInterface") and _empty(value):
+            continue
+        if key not in supported:
+            if not _empty(value):
+                out.append(key)
+            continue
+        if key in (nested or {}) and isinstance(value, dict):
+            out.extend(f"{key}.{sub}" for sub, inner in value.items() if sub not in nested[key] and not _empty(inner))
+    return sorted(out)
 
 
 class NotAConfig(Exception):
@@ -337,6 +370,9 @@ def parse(system_cfg):
 
     # --- the NAT rules ---------------------------------------------------------------------
     port_forwards = []
+    skipped = []
+    wan_names = {str((i.get("identification") or {}).get("id") or "") for i in _section(data, SECTION_INTERFACES)
+                 if _is_wan(i, members)}
     nat = {"masquerade": False, "interface": None}
     for rule in _section(data, SECTION_NAT):
         if rule.get("enabled") is False:
@@ -353,16 +389,34 @@ def parse(system_cfg):
             port = translation.get("port")
             destination = rule.get("destination") or {}
             original = destination.get("port")
+            in_interface = str((rule.get("inInterface") or {}).get("id") or "")
+            name = rule.get("description") or f"port {original}"
             if not address or not original:
+                skipped.append({"feature": "port_forwards", "name": name,
+                                "reason": "a destination NAT rule with no translated address or no port"})
+                continue
+            if in_interface not in wan_names:
+                # A DNAT rule on a LAN interface (or on none) redirects the LAN's own traffic. It is not a
+                # forward from the WAN, and writing it as one would open the router to the internet.
+                skipped.append({"feature": "port_forwards", "name": name,
+                                "reason": f"a destination NAT rule on {in_interface or 'every interface'}, not on a "
+                                          f"WAN interface: a redirect of the LAN's own traffic, which is not "
+                                          f"written as a port forward"})
                 continue
             port_forwards.append({
-                "name": rule.get("description") or f"port {original}",
+                "name": name,
                 "forwarding_ip": address,
                 "forwarding_port": original,
                 "forwarding_port_to": port or original,
                 "protocol": str(rule.get("protocol") or "tcp_udp"),
-                "forwarding_networks": str((rule.get("inInterface") or {}).get("id") or ""),
+                "forwarding_networks": in_interface,
+                "unsupported": _unsupported(rule, NAT_SUPPORTED, {"destination": {"port"}, "translation": {"address", "port"},
+                                                                  "inInterface": {"id"}}),
             })
+        elif target not in ("MASQUERADE", "DNAT") or chain not in (CHAIN_PRE, CHAIN_POST):
+            skipped.append({"feature": "nat", "name": rule.get("description") or f"nat rule {rule.get('id')}",
+                            "reason": f"a {target or 'no-target'} rule on the {chain or 'no'} chain, which the agent "
+                                      f"does not write"})
 
     # --- the static routes -----------------------------------------------------------------
     routes = []
@@ -397,22 +451,41 @@ def parse(system_cfg):
         for rule in ruleset.get("rules") or []:
             if not isinstance(rule, dict):
                 continue
-            action = TARGETS.get(str(rule.get("target") or "").lower())
+            if rule.get("enabled") is False:
+                continue
+            target = str(rule.get("target") or "")
+            action = TARGETS.get(target.lower())
+            unsupported = _unsupported(rule, FILTER_SUPPORTED, {"source": {"address", "port"},
+                                                                "destination": {"address", "port"}})
             if action is None:
+                unsupported.append(f"target {target or '(none)'}")
+            version = str(rule.get("ipVersion") or "both").lower()
+            if version == "v6only":
+                # EdgeOS keeps IPv6 rules in `ipv6-name` sets, which the agent does not write: the rule is
+                # reported, not written, and the router's own IPv6 rules are left as they are.
+                skipped.append({"feature": "firewall", "name": rule.get("description") or f"rule {rule.get('id')}",
+                                "reason": "an IPv6-only rule: the agent writes IPv4 rule sets only"})
                 continue
             entry = {
                 "name": rule.get("description") or f"rule {rule.get('id')}",
                 "action": action,
                 "ruleset": name,
-                "protocol": str(rule.get("protocol") or "ALL"),
+                "protocol": str(rule.get("protocol") or "all"),
                 "index": _int(rule.get("id")) or 0,
+                "states": [str(s).lower() for s in rule.get("connectionState") or []],
+                "ip_version": version,
+                "unsupported": unsupported,
             }
-            source = (rule.get("source") or {}).get("address")
-            if source:
-                entry["source"] = source
-            destination = (rule.get("destination") or {}).get("address")
-            if destination:
-                entry["destination"] = destination
+            source = rule.get("source") or {}
+            if source.get("address"):
+                entry["source"] = source["address"]
+            if source.get("port"):
+                entry["source_port"] = str(source["port"])
+            destination = rule.get("destination") or {}
+            if destination.get("address"):
+                entry["destination"] = destination["address"]
+            if destination.get("port"):
+                entry["destination_port"] = str(destination["port"])
             firewall.append(entry)
 
     # The sections the agent did not read. They are named, never ignored silently.
@@ -431,6 +504,7 @@ def parse(system_cfg):
         "routes": routes,
         "nat": nat,
         "firewall": firewall,
+        "skipped": skipped,
         "unknown": unknown,
         # The names the controller used, so the caller can map them onto the router's own.
         "controller_wan": (wan or {}).get("interface"),

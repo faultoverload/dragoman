@@ -737,8 +737,13 @@ class ApplyTest(unittest.TestCase):
         self.assertFalse(result["changed"])
         self.assertFalse(result["confirmed"])
 
-    def _session(self, answers, asked=None):
-        """A fake session that answers from a dict and records what it was asked."""
+    def _session(self, answers, asked=None, after=None):
+        """A fake session that answers from a dict and records what it was asked.
+
+        `after` replaces some answers once the transaction (the arm and the commit) was sent, so a check can pass
+        before the change and fail after it, which is what a change that breaks the router does.
+        """
+        sent = asked if asked is not None else []
 
         class Fake:
             async def __aenter__(self):
@@ -748,24 +753,25 @@ class ApplyTest(unittest.TestCase):
                 return False
 
             async def run(self, command, timeout=None):
-                if asked is not None:
-                    asked.append(command)
-                for needle, answer in answers.items():
+                sent.append(command)
+                committed = any("commit-confirm" in earlier for earlier in sent[:-1]) or "commit-confirm" in command
+                for needle, answer in {**answers, **(after if committed and after else {})}.items():
                     if needle in command:
                         return answer
                 return ("", "", 0)
 
         return Fake()
 
-    def _factory(self, answers, asked=None):
-        return lambda: self._session(answers, asked)
+    def _factory(self, answers, asked=None, after=None):
+        sent = asked if asked is not None else []      # one record for every session of this factory
+        return lambda: self._session(answers, sent, after)
 
     def test_a_good_push_is_committed_confirmed_and_not_saved(self):
         asked = []
         answers = {
             "show version": ("Version: v3.0.1", "", 0),
             "ping -c 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
-            "host -W 5": ("localhost. has IPv4 address 127.0.0.1\nlocalhost. has IPv6 address ::1", "", 0),
+            "host -W 5": ("a.root-servers.net has address 198.41.0.4", "", 0),
             "no revert is scheduled": ("", "", 0),
         }
         applier = apply_.Applier(self._factory(answers, asked), gateway="198.18.1.254")
@@ -782,7 +788,7 @@ class ApplyTest(unittest.TestCase):
     def test_a_failed_management_session_is_not_confirmed(self):
         # The transaction's session works; the verification's new session does not. That is the case
         # the check is for: the change is committed, and the agent cannot reach the router any more.
-        opened = []
+        committed = []
 
         class Session:
             def __init__(self, broken):
@@ -798,14 +804,15 @@ class ApplyTest(unittest.TestCase):
 
             async def run(self, command, timeout=None):
                 if "--action commit-confirm" in command:
+                    committed.append(True)
                     return ("", "", 0)
-                return ("Version: v3.0.1", "", 0)
+                return ("Version: v3.0.1\n3 packets transmitted, 3 received\na.root-servers.net has address 198.41.0.4",
+                        "", 0)
 
         def factory():
-            # The first session is the transaction's; every one after it is the verification's.
-            broken = len(opened) > 1       # the first session is the precheck's, the second the transaction's
-            opened.append(True)
-            return Session(broken)
+            # Every session opens before the transaction (the precheck, the checks before the change) and the
+            # transaction's own does; the ones after it are the verification's, and those do not open.
+            return Session(bool(committed))
 
         applier = apply_.Applier(factory, gateway="198.18.1.254")
         with self.assertRaises(apply_.NotConfirmed) as caught:
@@ -820,10 +827,11 @@ class ApplyTest(unittest.TestCase):
         asked = []
         answers = {
             "show version": ("Version: v3.0.1", "", 0),
-            "ping -c 3": ("100% packet loss", "", 1),
-            "host -W 5": ("localhost. has IPv4 address 127.0.0.1\nlocalhost. has IPv6 address ::1", "", 0),
+            "ping -c 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
+            "host -W 5": ("a.root-servers.net has address 198.41.0.4", "", 0),
         }
-        applier = apply_.Applier(self._factory(answers, asked), gateway="198.18.1.254")
+        after = {"ping -c 3": ("100% packet loss", "", 1)}
+        applier = apply_.Applier(self._factory(answers, asked, after), gateway="198.18.1.254")
         with self.assertRaises(apply_.NotConfirmed):
             asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
         self.assertFalse(any("no revert is scheduled" in command for command in asked))
@@ -833,9 +841,10 @@ class ApplyTest(unittest.TestCase):
         answers = {
             "show version": ("Version: v3.0.1", "", 0),
             "ping -c 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
-            "host -W 5": ("Host localhost. not found: 3(NXDOMAIN)", "", 1),
+            "host -W 5": ("a.root-servers.net has address 198.41.0.4", "", 0),
         }
-        applier = apply_.Applier(self._factory(answers, asked), gateway="198.18.1.254")
+        after = {"host -W 5": ("Host a.root-servers.net not found: 3(NXDOMAIN)", "", 1)}
+        applier = apply_.Applier(self._factory(answers, asked, after), gateway="198.18.1.254")
         with self.assertRaises(apply_.NotConfirmed):
             asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
         self.assertFalse(any("no revert is scheduled" in command for command in asked))
@@ -868,7 +877,7 @@ class ApplyTest(unittest.TestCase):
         answers = {
             "show version": ("Version: v3.0.1", "", 0),
             "ping -c 3": ("--- gw ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss", "", 0),
-            "host -W 5": ("localhost. has IPv4 address 127.0.0.1\nlocalhost. has IPv6 address ::1", "", 0),
+            "host -W 5": ("a.root-servers.net has address 198.41.0.4", "", 0),
         }
         applier = apply_.Applier(self._factory(answers), gateway="198.18.1.254")
         result = asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
@@ -877,10 +886,11 @@ class ApplyTest(unittest.TestCase):
     def test_a_ping_that_got_nothing_back_is_not_confirmed(self):
         answers = {
             "show version": ("Version: v3.0.1", "", 0),
-            "ping -c 3": ("3 packets transmitted, 0 received, 100% packet loss", "", 0),
-            "host -W 5": ("localhost. has IPv4 address 127.0.0.1\nlocalhost. has IPv6 address ::1", "", 0),
+            "ping -c 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
+            "host -W 5": ("a.root-servers.net has address 198.41.0.4", "", 0),
         }
-        applier = apply_.Applier(self._factory(answers), gateway="198.18.1.254", tries=1)
+        after = {"ping -c 3": ("3 packets transmitted, 0 received, 100% packet loss", "", 0)}
+        applier = apply_.Applier(self._factory(answers, after=after), gateway="198.18.1.254", tries=1)
         with self.assertRaises(apply_.NotConfirmed):
             asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
 
@@ -889,7 +899,7 @@ class ApplyTest(unittest.TestCase):
         answers = {
             "show version": ("Version: v3.0.1", "", 0),
             "ping -c 3": ("3 packets transmitted, 3 received", "", 0),
-            "host -W 5": ("localhost. has IPv4 address 127.0.0.1\nlocalhost. has IPv6 address ::1", "", 0),
+            "host -W 5": ("a.root-servers.net has address 198.41.0.4", "", 0),
         }
         applier = apply_.Applier(self._factory(answers, asked), gateway="198.18.1.254", minutes=5)
         clock = iter([0.0, 400.0, 400.0, 400.0, 400.0])
@@ -909,7 +919,7 @@ class ApplyTest(unittest.TestCase):
         answers = {
             "show version": ("Version: v3.0.1", "", 0),
             "ping -c 3": ("3 packets transmitted, 3 received, 0% packet loss", "", 0),
-            "host -W 5": ("localhost. has address 127.0.0.1", "", 0),
+            "host -W 5": ("a.root-servers.net has address 198.41.0.4", "", 0),
         }
         applier = apply_.Applier(self._factory(answers, asked), gateway="198.18.1.254")
         result = asyncio.run(applier.apply([translate.Change("x", ("a",), {"b": "c"}, ["set a b c"])]))
@@ -1186,7 +1196,7 @@ class SessionTest(unittest.TestCase):
     def test_ping_and_host_are_ordinary_programs(self):
         # The operational wrapper answers `ping` with "Invalid command" on EdgeOS 3.0.1, and nslookup is not
         # installed there. Both were found on the real router.
-        for command in ("ping -c 3 -W 2 198.18.1.254", "host -W 5 localhost 127.0.0.1"):
+        for command in ("ping -c 3 -W 2 198.18.1.254", "host -W 5 a.root-servers.net 127.0.0.1"):
             call, _ = self._run(command)
             self.assertEqual(call["line"], command)
 
@@ -1210,7 +1220,7 @@ class SessionTest(unittest.TestCase):
 
             async def run(self, command, timeout=None):
                 asked.append(command)
-                return "Version: v3.0.1\nlocalhost. has IPv4 address 127.0.0.1\n3 packets transmitted, 3 received", "", 0
+                return "Version: v3.0.1\na.root-servers.net has address 198.41.0.4\n3 packets transmitted, 3 received", "", 0
 
         applier.session_factory = Fake
         checks = asyncio.run(applier._verify(Fake))
@@ -1229,7 +1239,7 @@ class SessionTest(unittest.TestCase):
 
             async def run(self, command, timeout=None):
                 if command.startswith("host"):
-                    return "Host localhost. not found: 3(NXDOMAIN)", "", 0
+                    return "Host a.root-servers.net not found: 3(NXDOMAIN)", "", 0
                 return "Version: v3.0.1\n3 packets transmitted, 3 received", "", 0
 
         checks = asyncio.run(apply_.Applier(Fake, gateway="198.18.1.254")._verify(Fake))
