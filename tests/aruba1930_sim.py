@@ -30,7 +30,8 @@ def bitmap(*ports, trk=False):
     return val.to_bytes(SIZE, "big")
 
 
-def mib(poe_off=(), vlans=(1, 10, 20, 70), extra_lag=(), env=True, temp=73, fan_state=1, psu_state=1):
+def mib(poe_off=(), vlans=(1, 10, 20, 70), extra_lag=(), env=True, temp=73, fan_state=1, psu_state=1,
+        cpu=11, lbd=True, igmp=True):
     """Build a fresh 52-port JL686A MIB table matching real Phase 1 captures (sanitized)."""
     m = {
         f"{snmp.UPTIME}.0": 123456,
@@ -43,6 +44,14 @@ def mib(poe_off=(), vlans=(1, 10, 20, 70), extra_lag=(), env=True, temp=73, fan_
         f"{LLDP}.3.1.0": 4,
         f"{LLDP}.3.2.0": bytes.fromhex("020000000010"),
     }
+    if igmp:
+        m |= {f"{a.IGMP_ENABLE}.0": 1, f"{a.IGMP_QUERIER_GLOBAL}.0": 1}
+        for v in (1, 10, 20, 70):
+            m |= {f"{a.IGMP_VLAN_ENABLE}.{v}": 1, f"{a.IGMP_QUERIER_VLAN}.{v}": 1}
+    if cpu is not None:
+        m |= {f"{a.CPU_ENABLE}.0": 1, f"{a.CPU_1M}.0": cpu}
+    if lbd:
+        m[f"{a.LBD_ENABLE}.0"] = 1
     if env:
         m |= {
             f"{a.FAN_DESCR}.67109249": b"fan1_unit1", f"{a.FAN_STATE}.67109249": fan_state,
@@ -70,7 +79,12 @@ def mib(poe_off=(), vlans=(1, 10, 20, 70), extra_lag=(), env=True, temp=73, fan_
             f"{D1Q}.5.1.1.{i}": 70 if i == 35 else 1,
             # Non-LAG ports report their own ifIndex on Instant On 1930.
             f"{snmp.LAG_OF}.{i}": 1000 if i in extra_lag else i,
+            f"{a.SW_AUTONEG}.{i}": 2 if i > COPPER else 1,
+            f"{a.SW_SPEED}.{i}": 0,
+            f"{a.SW_DUPLEX}.{i}": 3,
         }
+        if lbd:
+            m |= {f"{a.LBD_ADMIN}.{i}": 2, f"{a.LBD_OPER}.{i}": 1}
     for i in range(1000, 1016):
         m |= {f"{IF}.2.{i}": f"TRK{i - 999}".encode(), f"{IF}.3.{i}": 161, f"{IF}.7.{i}": 1, f"{IF}.8.{i}": 6,
               f"{D1D}.1.4.1.2.{i}": i}
@@ -148,6 +162,14 @@ class Switch(threading.Thread):
             if o.startswith(a.ALIAS + ".") and isinstance(v, bytes) and len(v) > 64:
                 return 8
 
+        # Enforce swIfSpeedAdminMode only writable while auto-neg is disabled (error 10 otherwise)
+        for o, v in binds:
+            if o.startswith(a.SW_SPEED + "."):
+                idx = o.rpartition(".")[2]
+                auto_val = oids.get(f"{a.SW_AUTONEG}.{idx}", self.mib.get(f"{a.SW_AUTONEG}.{idx}", 1))
+                if auto_val != 2 or v not in (0, 10, 100, 1000):
+                    return 10
+
         # Enforce Q-BRIDGE-MIB RowStatus creation & destruction
         for o, v in binds:
             if o.startswith(a.ROW + "."):
@@ -192,7 +214,14 @@ class Switch(threading.Thread):
             req = [(snmp.text_oid(list(snmp.items(b))[0][1]), snmp.value(*list(snmp.items(b))[1]))
                    for _, b in snmp.items(binds_raw[1])]
             err = 0
-            if kind == 0xA3:
+            if kind == 0xA0:
+                if c != self.ro:
+                    continue
+                out = b"".join(
+                    snmp.tlv(0x30, snmp.ber_oid(o) + (self._encode_val(self.mib[o]) if o in self.mib else snmp.tlv(0x80, b"")))
+                    for o, _ in req
+                )
+            elif kind == 0xA3:
                 if c != self.rw:
                     continue
                 self.sets.append(req)

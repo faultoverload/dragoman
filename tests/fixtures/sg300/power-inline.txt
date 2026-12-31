@@ -1,0 +1,21 @@
+$ show power inline
+ 
+Port based power-limit mode
+Inrush Test: Enable
+Legacy Mode: Enable
+
+Unit  Power  Nominal Power   Consumed Power   Usage Threshold   Traps   Temp (C) 
+---- ------- ------------- ------------------ --------------- --------- -------- 
+ 1     On      62 Watts       4 Watts (6%)          95         Disable     56    
+
+
+  Port      Powered Device         State          Status    Priority   Class   
+-------- -------------------- ---------------- ------------ -------- --------- 
+  gi1                               Auto        Searching     low     class4   
+  gi2                               Auto            On        low     class3   
+  gi3                               Auto        Searching     low     class4   
+  gi4                               Auto        Searching     low     class4   
+  gi5                               Auto        Searching     low     class4   
+  gi6                               Auto        Searching     low     class4   
+  gi7                               Auto        Searching     low     class4   
+  gi8                               Auto        Searching     low     class4   

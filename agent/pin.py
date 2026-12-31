@@ -32,6 +32,8 @@ import asyncssh
 log = logging.getLogger("dragoman.pin")
 LOUD_EVERY = 300   # seconds between repeats of the same mismatch error (each read would log it otherwise)
 CLOSE_TIMEOUT = 5  # seconds an SSH connection gets to close
+# The clock the SSH gap is read from (a name of its own, so a test can move it without moving the event loop's).
+_monotonic = time.monotonic
 
 
 class PinMismatch(ConnectionError):
@@ -46,6 +48,14 @@ class Pins:
         self.repin_var = repin_var   # the setting the log tells the operator to use
         self.repinned = set()   # identities re-pinned in this run (CISCO_REPIN acts once per identity)
         self.lock = threading.Lock()
+        # A switch that answers a connection that follows the last one too closely with the plain text "Protocol
+        # mismatch." (the SG300 does, about one connect in twenty; found 2026-12-29: none in 30 connects 3 s apart).
+        # asyncssh reads the text as a packet length and fails with "Max packet size exceeded". It happens before any
+        # login, so nothing has been sent: `ssh_gap` seconds are left between two connections to the same switch,
+        # and a connect that still fails that way is tried `ssh_retries` more times. Off (0) unless a backend sets them.
+        self.ssh_gap = 0.0
+        self.ssh_retries = 0
+        self._touched = {}      # ident -> the time of the last connect or close
         self._said = {}
         self._refused = set()   # identities whose last connection was refused (the health check reports them)
         try:
@@ -120,6 +130,19 @@ class Pins:
             return sorted(self._refused)
 
     # --- SSH -----------------------------------------------------------------------------------------------
+    def touch(self, ident):
+        with self.lock:
+            self._touched[ident] = _monotonic()
+
+    async def gap(self, ident):
+        """Wait until `ssh_gap` seconds have passed since the last connect or close to ident."""
+        if self.ssh_gap <= 0:
+            return
+        with self.lock:
+            wait = self._touched.get(ident, float("-inf")) + self.ssh_gap - _monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+
     def ssh(self, host, port=22, **kw):
         """asyncssh.connect() with the host key pinned; awaitable and usable with `async with`, like connect()."""
         return _PinnedSSH(self, host, port, kw)
@@ -144,12 +167,31 @@ class _PinnedSSH:
         self.pins, self.host, self.port, self.kw = pins, host, port, kw
         self.conn = None
 
+    async def _connect(self, ident, known):
+        """asyncssh.connect(), `ssh_gap` seconds after the last use of the switch, tried again when the switch answers
+        with text instead of an SSH packet (see Pins.__init__). Only that error is retried: it comes before any login."""
+        tries = 1 + self.pins.ssh_retries
+        for attempt in range(1, tries + 1):
+            await self.pins.gap(ident)
+            try:
+                conn = await asyncssh.connect(self.host, self.port, known_hosts=known, **self.kw)
+            except asyncssh.ProtocolError as exc:
+                self.pins.touch(ident)
+                if "Max packet size exceeded" not in str(exc) or attempt == tries:
+                    raise
+                log.info("pin: %s answered with text instead of an SSH packet (attempt %d of %d); trying again",
+                         ident, attempt, tries)
+                await asyncio.sleep(max(self.pins.ssh_gap, 1.0))
+                continue
+            self.pins.touch(ident)
+            return conn
+
     async def _open(self):
         ident = f"ssh {self.host}:{self.port}"
         want = self.pins.expected(ident)
         known = ([asyncssh.import_public_key(want)], [], []) if want else None
         try:
-            conn = await asyncssh.connect(self.host, self.port, known_hosts=known, **self.kw)
+            conn = await self._connect(ident, known)
         except asyncssh.HostKeyNotVerifiable as exc:
             self.pins.mismatch(ident, f"pin: REFUSED {ident}: its host key is not the pinned "
                                       f"{self.pins.pins.get(ident, {}).get('fingerprint')} ({exc}). Someone may be "
@@ -188,6 +230,7 @@ class _PinnedSSH:
             await asyncio.wait_for(self.conn.wait_closed(), CLOSE_TIMEOUT)
         except (OSError, asyncssh.Error):   # a timeout is an OSError
             self.conn.abort()
+        self.pins.touch(f"ssh {self.host}:{self.port}")
 
 
 class _PinnedHTTPS(http.client.HTTPSConnection):

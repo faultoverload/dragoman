@@ -1,0 +1,10 @@
+$ show system
+System Description:                       SG300-10PP 10-Port Gigabit PoE+ Managed Switch
+System Up Time (days,hour:min:sec):       277,16:26:57
+System Contact:                           
+System Name:                              switch000007
+System Location:                          
+System MAC Address:                       02:00:00:00:00:07
+System Object ID:                         1.3.6.1.4.1.9.6.1.83.10.2
+
+Fans Status:                              N/A

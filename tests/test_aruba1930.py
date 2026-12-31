@@ -15,12 +15,14 @@ import snmp
 from tests import aruba1930_sim as sim
 
 
-def make_cfg(vlans=(1, 10, 20, 70), ports=None):
+def make_cfg(vlans=(1, 10, 20, 70), ports=None, igmp=(1, 10, 20, 70), querier=(1, 10, 20, 70)):
     """Build a UniFi system_cfg matching the simulated JL686A baseline, with per-port overrides."""
     ports = ports or {}
     lines = []
     for k, v in enumerate(vlans, 1):
-        lines += [f"switch.vlan.{k}.id={v}", f"switch.vlan.{k}.status=enabled", f"switch.vlan.{k}.mode=exclude"]
+        lines += [f"switch.vlan.{k}.id={v}", f"switch.vlan.{k}.status=enabled", f"switch.vlan.{k}.mode=exclude",
+                  f"switch.vlan.{k}.igmp_snooping={'true' if v in igmp else 'false'}",
+                  f"switch.vlan.{k}.igmp_querier_status={'true' if v in querier else 'false'}"]
     for n in range(1, sim.PORTS + 1):
         ov = ports.get(n, {})
         native = ov.get("native", 70 if n == 35 else 1)
@@ -38,6 +40,12 @@ def make_cfg(vlans=(1, 10, 20, 70), ports=None):
             lines.append(f"switch.port.{n}.status=disabled")
         if "poe" in ov:
             lines.append(f"switch.port.{n}.poe={ov['poe']}")
+        if ov.get("loop"):
+            lines.append(f"switch.port.{n}.keepalive=enabled")
+        if "speed" in ov:
+            mbps, full = ov["speed"]
+            lines += [f"switch.port.{n}.autoneg=disabled", f"switch.port.{n}.speed={mbps}",
+                      f"switch.port.{n}.duplex={'full' if full else 'disabled'}"]
     return "\n".join(lines)
 
 
@@ -60,8 +68,8 @@ class Aruba1930Test(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         b = a.Aruba1930Backend(d.name)
-        b.first.release()
         b.tick()
+        b.first.release()
         return b
 
     def test_stranger_gate(self):
@@ -144,7 +152,8 @@ class Aruba1930Test(unittest.TestCase):
         self.assertEqual(self.sw.mib[f"{a.POWER}.1.2"], a.POE_ON)
         self.assertNotIn("cycle", b._note)
 
-    def test_hold_if_new_when_poe_enabled(self):
+    def test_hold_if_new_on_upgrade(self):
+        """An upgrade that newly detects loop-protection, igmp-snooping, or port-speed holds the config."""
         b = self.make(SNMP_POE="0")
         self.assertNotIn("poe", b.offers)
         # Upgrade: turn SNMP_POE=1 on same state_dir -> must hold next config
@@ -155,6 +164,37 @@ class Aruba1930Test(unittest.TestCase):
         }):
             b2 = a.Aruba1930Backend(self.state)
         self.assertTrue(b2.first.held)
+
+        # Simulate upgrading from PR #241 (only poe recorded; loop-protection, igmp-snooping, port-speed unseen).
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        with open(os.path.join(d.name, "aruba1930-note.json"), "w") as fh:
+            json.dump({"offers": ["device-ssh", "overheating", "poe", "vlan-access", "vlan-tagging"]}, fh)
+        with mock.patch.dict(os.environ, {
+            "SNMP_HOST": "127.0.0.1", "SNMP_PORT": str(self.sw.port), "SNMP_COMMUNITY": "public",
+            "SNMP_UPLINK": "52", "SNMP_POE": "1",
+            "ARUBA1930_CONTROL": "1", "ARUBA1930_APPLY": "1", "ARUBA1930_WRITE_COMMUNITY": "write",
+        }):
+            b3 = a.Aruba1930Backend(d.name)
+            b3.first.release()
+            self.assertFalse(b3.first.held)   # not detected yet in __init__
+            b3.tick()                         # read_state() detects them and triggers hold
+            self.assertTrue(b3.first.held)
+            self.assertTrue({"loop-protection", "igmp-snooping", "port-speed"} <= b3.offers)
+
+        # Plain restart on the same state_dir with nothing new must NOT re-hold and must still apply changes.
+        with mock.patch.dict(os.environ, {
+            "SNMP_HOST": "127.0.0.1", "SNMP_PORT": str(self.sw.port), "SNMP_COMMUNITY": "public",
+            "SNMP_UPLINK": "52", "SNMP_POE": "1",
+            "ARUBA1930_CONTROL": "1", "ARUBA1930_APPLY": "1", "ARUBA1930_WRITE_COMMUNITY": "write",
+            "ARUBA1930_PROTECT": "1,52", "ARUBA1930_MGMT_VLAN": "untagged",
+        }):
+            b4 = a.Aruba1930Backend(d.name)
+            b4.first.release()
+            b4.tick()
+            self.assertFalse(b4.first.held)
+            self.assertIs(b4.apply(make_cfg(ports={2: {"name": "AfterRestart"}})), True)
+            self.assertEqual(self.sw.mib[f"{a.ALIAS}.2"], b"AfterRestart")
 
     def test_refusals(self):
         b = self.make(ARUBA1930_PROTECT="1,3-49,51-52", ARUBA1930_MAX_PORTS="1", ARUBA1930_MGMT_VLAN="")
@@ -311,6 +351,146 @@ class Aruba1930Test(unittest.TestCase):
             with self.assertRaisesRegex(TimeoutError, "longer than"):
                 b2.read_state()
         self.assertIsNone(b2.client.end)
+
+    def test_cpu_utilization_and_loop_protection(self):
+        b = self.make(ARUBA1930_PROTECT="1,52")
+        self.assertEqual(b.system()["cpu"], "11")
+        # 101 means "not measured" -> omitted
+        self.sw.mib[f"{a.CPU_1M}.0"] = 101
+        b._read_t = 0
+        b.tick()
+        self.assertNotIn("cpu", b.system())
+
+        # Loop detection warning fires once on change and clears when inactive again.
+        self.sw.mib[f"{a.LBD_OPER}.2"] = 3   # loopDetected
+        with self.assertLogs("dragoman.snmp", level="INFO") as logs:
+            b._read_t = 0
+            b.tick()
+            b._read_t = 0
+            b.tick()
+        warns = [ln for ln in logs.output if "loop detected" in ln]
+        self.assertEqual(len(warns), 1)
+        self.assertIn("[2]", warns[0])
+        self.sw.mib[f"{a.LBD_OPER}.2"] = 1
+        with self.assertLogs("dragoman.snmp", level="INFO") as logs:
+            b._read_t = 0
+            b.tick()
+        self.assertTrue(any("loop protection cleared" in ln for ln in logs.output))
+
+        # Enable and disable per-port loop protection on port 2; refuse on protected port 1.
+        self.assertIs(b.apply(make_cfg(ports={2: {"loop": True}})), True)
+        self.assertEqual(self.sw.mib[f"{a.LBD_ADMIN}.2"], 1)
+        self.assertIn("loop-protection", b.offers)
+        caps = b.capabilities()
+        self.assertTrue(caps["switch_caps"]["feature_caps"] & 1048576)   # SW_KEEPALIVE_LOOP_PROTECTION
+        self.assertTrue(caps["sys_error_caps"] & 2)                      # SYSERR_OVERHEATING
+        self.assertIs(b.apply(make_cfg()), True)
+        self.assertEqual(self.sw.mib[f"{a.LBD_ADMIN}.2"], 2)
+        self.sw.sets.clear()
+        self.assertIs(b.apply(make_cfg(ports={1: {"loop": True}})), False)
+        self.assertEqual(self.sw.sets, [])
+
+    def test_port_speed_and_duplex(self):
+        b = self.make(ARUBA1930_PROTECT="1,52")
+        # Force 100M full on port 2 -> separate SETs (autoneg=2, speed=100, duplex=3)
+        self.assertIs(b.apply(make_cfg(ports={2: {"speed": (100, True)}})), True)
+        self.assertEqual((self.sw.mib[f"{a.SW_AUTONEG}.2"], self.sw.mib[f"{a.SW_SPEED}.2"],
+                          self.sw.mib[f"{a.SW_DUPLEX}.2"]), (2, 100, 3))
+        # SFP+ port 52 keeps its native autoneg=2, speed=0 untouched (treated as auto/None)
+        self.assertEqual((self.sw.mib[f"{a.SW_AUTONEG}.52"], self.sw.mib[f"{a.SW_SPEED}.52"]), (2, 0))
+        # Switch to 100M half
+        self.assertIs(b.apply(make_cfg(ports={2: {"speed": (100, False)}})), True)
+        self.assertEqual(self.sw.mib[f"{a.SW_DUPLEX}.2"], 2)
+        # Restore to auto
+        self.assertIs(b.apply(make_cfg()), True)
+        self.assertEqual((self.sw.mib[f"{a.SW_AUTONEG}.2"], self.sw.mib[f"{a.SW_SPEED}.2"],
+                          self.sw.mib[f"{a.SW_DUPLEX}.2"]), (1, 0, 3))
+        # Refuse forced speed on protected copper port 1
+        self.sw.sets.clear()
+        self.assertIs(b.apply(make_cfg(ports={1: {"speed": (100, True)}})), False)
+        self.assertEqual(self.sw.sets, [])
+
+        # SFP+ cages (50, uplink 52) and any port reading auto=2, speed=0 (e.g. a 1G SFP module) stay untouched.
+        data_1g_sfp = sim.mib()
+        data_1g_sfp[f"{snmp.IFX}.15.49"] = 1000   # 1G module in SFP+ cage 49 (numeric name, < 10G)
+        b_sfp = self.make(data_1g_sfp, ARUBA1930_PROTECT="1,52")
+        b_sfp.read_config()
+        self.assertNotIn(49, b_sfp._raw.speed)
+        self.assertNotIn(50, b_sfp._raw.speed)
+        self.assertNotIn(52, b_sfp._raw.speed)
+        self.assertIn(2, b_sfp._raw.speed)
+        for sfp in (49, 50, 52):
+            self.sw.sets.clear()
+            self.assertIs(b_sfp.apply(make_cfg(ports={sfp: {"speed": (1000, True)}})), True)
+            self.assertEqual(self.sw.sets, [])
+            self.assertEqual((self.sw.mib[f"{a.SW_AUTONEG}.{sfp}"], self.sw.mib[f"{a.SW_SPEED}.{sfp}"]), (2, 0))
+            self.assertIs(b_sfp.apply(make_cfg()), True)
+            self.assertEqual((self.sw.mib[f"{a.SW_AUTONEG}.{sfp}"], self.sw.mib[f"{a.SW_SPEED}.{sfp}"]), (2, 0))
+
+    def test_undo_of_a_speed_change_that_stops_halfway(self):
+        def port():
+            return tuple(self.sw.mib[f"{column}.2"] for column in (a.SW_AUTONEG, a.SW_SPEED, a.SW_DUPLEX))
+        forced = make_cfg(ports={2: {"speed": (100, True)}})
+        # Auto-negotiation is off already when the speed or the duplex is refused.
+        for column, refused in ((a.SW_SPEED, 100), (a.SW_DUPLEX, 2)):
+            b = self.make(bad=lambda o, v, c=column, r=refused: 10 if (o, v) == (f"{c}.2", r) else None)
+            self.assertIs(b.apply(make_cfg(ports={2: {"speed": (100, column == a.SW_SPEED)}})), False)
+            self.assertEqual(port(), (1, 0, 3))
+        # Back to auto: the speed is cleared already when auto-negotiation is refused.
+        refuse = []
+        b = self.make(bad=lambda o, v: 10 if refuse and (o, v) == (f"{a.SW_AUTONEG}.2", 1) else None)
+        self.assertIs(b.apply(forced), True)
+        refuse.append(True)
+        self.assertIs(b.apply(make_cfg()), False)
+        self.assertEqual(port(), (2, 100, 3))
+
+    def test_igmp_snooping_and_querier_sync(self):
+        b = self.make(ARUBA1930_PROTECT="1,52")
+        self.assertIn("igmp-snooping", b.offers)
+        self.assertTrue(b.capabilities()["switch_caps"]["feature_caps"] & 256)   # SW_IGMP_SNOOPING
+        # Cached system_cfg without igmp_snooping keys must leave switch IGMP state untouched.
+        stale_cfg = "\n".join(ln for ln in make_cfg().split("\n") if "igmp_snooping" not in ln)
+        self.sw.sets.clear()
+        self.assertIs(b.apply(stale_cfg), True)
+        self.assertEqual(self.sw.sets, [])
+        # Turn IGMP snooping off on VLAN 20; querier rows stay untouched.
+        self.assertIs(b.apply(make_cfg(igmp=(1, 10, 70), querier=())), True)
+        self.assertEqual(self.sw.mib[f"{a.IGMP_ENABLE}.0"], 1)
+        self.assertEqual(self.sw.mib[f"{a.IGMP_VLAN_ENABLE}.20"], 2)
+        self.assertEqual(self.sw.mib[f"{a.IGMP_QUERIER_GLOBAL}.0"], 1)
+        self.assertEqual(self.sw.mib[f"{a.IGMP_QUERIER_VLAN}.20"], 1)
+        # Turn IGMP snooping off globally
+        self.assertIs(b.apply(make_cfg(igmp=(), querier=())), True)
+        self.assertEqual(self.sw.mib[f"{a.IGMP_ENABLE}.0"], 2)
+        # Restore
+        self.assertIs(b.apply(make_cfg()), True)
+        self.assertEqual(self.sw.mib[f"{a.IGMP_ENABLE}.0"], 1)
+        self.assertEqual(self.sw.mib[f"{a.IGMP_VLAN_ENABLE}.20"], 1)
+
+    def test_get_oids_raises_on_no_answer_and_respects_deadline(self):
+        """Lost answers must raise ConnectionError (not read as snooping off) and respect client.end."""
+        b = self.make()
+        # No answer -> ConnectionError (not {})
+        sock = mock.Mock()
+        sock.recvfrom.side_effect = TimeoutError()
+        b.client._sock, b.client._peer = sock, ("127.0.0.1", self.sw.port)
+        with mock.patch.multiple(snmp, TIMEOUT=0.05, TRIES=1):
+            with self.assertRaises(ConnectionError):
+                a.get_oids(b.client, [f"{a.IGMP_ENABLE}.0"])
+        # Unrelated sender packet is ignored until timeout -> ConnectionError
+        sock = mock.Mock()
+        sock.recvfrom.return_value = (b"junk", ("192.0.2.99", 161))
+        b.client._sock, b.client._peer = sock, ("127.0.0.1", self.sw.port)
+        with mock.patch.multiple(snmp, TIMEOUT=0.05, TRIES=1):
+            with self.assertRaises(ConnectionError):
+                a.get_oids(b.client, [f"{a.IGMP_ENABLE}.0"])
+        # Past client.end -> TimeoutError immediately
+        b.client.end = 1
+        try:
+            with self.assertRaisesRegex(TimeoutError, "longer than"):
+                a.get_oids(b.client, [f"{a.IGMP_ENABLE}.0"])
+        finally:
+            b.client.end = None
 
     def test_settings_validation(self):
         base = {"DEVICE_MAC": "74:83:c2:00:00:31", "DEVICE_BACKEND": "snmp", "SNMP_HOST": "192.0.2.10",

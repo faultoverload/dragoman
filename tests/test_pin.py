@@ -195,3 +195,114 @@ class TLSPinTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SmallPacketTest(unittest.TestCase):
+    def test_a_switch_that_opens_a_channel_with_128_byte_packets_is_accepted(self):
+        # Found on a real SG300 (and read on a 3750G): it answers the channel open with a maximum packet size of 128
+        # bytes, which asyncssh refuses ("Invalid maximum packet size") below 1 KiB and OpenSSH accepts.
+        import asyncssh.connection
+        self.assertLessEqual(asyncssh.connection._MIN_ACCEPTED_MAX_PKTSIZE, 128)
+
+
+class ReconnectGapTest(unittest.TestCase):
+    """The SG300 answers a connection that follows the last one too closely with the plain text "Protocol mismatch."
+    (found 2026-12-29: about one connect in twenty, none in thirty connects 3 s apart). asyncssh reads the text as a
+    packet length and fails with "Max packet size exceeded", before any login."""
+
+    def setUp(self):
+        from unittest import mock
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.pins = pin.Pins(self.tmp.name)
+        self.now = [1000.0]
+        self.slept = []
+
+        async def sleep(seconds):
+            self.slept.append(seconds)
+            self.now[0] += seconds
+
+        self.patches = [mock.patch.object(pin, "_monotonic", lambda: self.now[0]),
+                        mock.patch.object(pin.asyncio, "sleep", sleep)]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    class Conn:
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+        def get_server_host_key(self):
+            raise AssertionError("pinned already")
+
+    def open(self, outcomes):
+        """Run one pinned connect against asyncssh.connect() answering `outcomes` in turn; (result, calls)."""
+        from unittest import mock
+        calls = []
+
+        async def connect(*args, **kw):
+            calls.append(self.now[0])
+            outcome = outcomes[len(calls) - 1]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        # A pinned identity, so the connection is not asked for its key.
+        self.pins.pins["ssh sw:22"] = {"value": "ssh-ed25519 AAAA", "fingerprint": "x", "pinned": "now"}
+        with mock.patch.object(pin.asyncssh, "connect", connect), \
+                mock.patch.object(pin.asyncssh, "import_public_key", lambda k: object()):
+            import asyncio
+            try:
+                return asyncio.run(self.pins.ssh("sw", 22)._open()), calls
+            except Exception as exc:        # noqa: BLE001 - the test reads what was raised
+                return exc, calls
+
+    def test_a_connect_that_gets_text_back_is_tried_again(self):
+        self.pins.ssh_retries = 3
+        conn = self.Conn()
+        got, calls = self.open([asyncssh.ProtocolError("Max packet size exceeded"), conn])
+        self.assertIs(got, conn)
+        self.assertEqual(len(calls), 2)
+
+    def test_the_retries_end_and_the_error_is_raised(self):
+        self.pins.ssh_retries = 2
+        err = asyncssh.ProtocolError("Max packet size exceeded")
+        got, calls = self.open([err, err, err])
+        self.assertIsInstance(got, asyncssh.ProtocolError)
+        self.assertEqual(len(calls), 3)
+
+    def test_no_retries_by_default(self):
+        got, calls = self.open([asyncssh.ProtocolError("Max packet size exceeded"), self.Conn()])
+        self.assertIsInstance(got, asyncssh.ProtocolError)
+        self.assertEqual(len(calls), 1)
+
+    def test_another_protocol_error_is_not_retried(self):
+        self.pins.ssh_retries = 3
+        got, calls = self.open([asyncssh.ProtocolError("Bad packet"), self.Conn()])
+        self.assertIsInstance(got, asyncssh.ProtocolError)
+        self.assertEqual(len(calls), 1)
+
+    def test_two_connections_are_a_gap_apart(self):
+        self.pins.ssh_gap = 3.0
+        _, calls = self.open([self.Conn()])
+        self.assertEqual(self.slept, [])            # the first one waits for nothing
+        self.now[0] += 1.0                           # a second connection, one second after the first
+        _, calls2 = self.open([self.Conn()])
+        self.assertAlmostEqual(calls2[0] - calls[0], 3.0, places=3)
+
+    def test_a_connection_that_follows_after_the_gap_does_not_wait(self):
+        self.pins.ssh_gap = 3.0
+        self.open([self.Conn()])
+        self.now[0] += 10.0
+        self.slept.clear()
+        self.open([self.Conn()])
+        self.assertEqual(self.slept, [])
+
+    def test_the_sg300_backend_asks_for_the_gap_and_the_retries(self):
+        import sg300
+        self.assertGreaterEqual(sg300.PRODUCTION_SSH_GAP, 3.0)
+        self.assertEqual(sg300.SSH_GAP, 0.0, "tests.util turns the gap off for the emulator")
+        self.assertGreaterEqual(sg300.SSH_RETRIES, 1)

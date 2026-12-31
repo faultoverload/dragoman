@@ -48,6 +48,23 @@ SENSOR_MAX = f"{ENV}.3.1.2"                       # rlEnvPhySensorMaxValue (C)
 FAN_TEMP = f"{ENV}.5.1.1.2"                       # rlEnvFanDataTemp (unit temperature, C)
 ENV_STATES = {1: "normal", 2: "warning", 3: "critical", 4: "shutdown", 5: "notPresent", 6: "notFunctioning",
               7: "notAvailable", 8: "backingUp", 9: "readingFailed"}
+# Re-rooted HPE-MNG / HPE-LBD-MIB (hpe-mng.mib, hpe-lbd.mib).
+CPU_ENABLE = "1.3.6.1.4.1.11.2.1.6"               # rlCpuUtilEnable (1 = true)
+CPU_1M = "1.3.6.1.4.1.11.2.1.8"                   # rlCpuUtilDuringLastMinute (0..100; 101 = not measured)
+LBD_ENABLE = "1.3.6.1.4.1.11.2.127.1"             # rlLbdEnable (1 = true)
+LBD_ADMIN = "1.3.6.1.4.1.11.2.127.4.1.1"          # rlLbdPortAdminStatus (1 = enabled, 2 = disabled)
+LBD_OPER = "1.3.6.1.4.1.11.2.127.4.1.2"           # rlLbdPortOperStatus (1 = inactive, 2 = active, 3 = loopDetected)
+# Re-rooted HPE-INTERFACES-MIB (hpe-interfaces.mib). Note: swIfSpeedAdminMode uses Mbps on 3.4.3.0 (0 = auto),
+# not bps as the MIB description states.
+SW_DUPLEX = "1.3.6.1.4.1.11.2.43.1.1.3"           # swIfDuplexAdminMode (1 = none, 2 = half, 3 = full)
+SW_SPEED = "1.3.6.1.4.1.11.2.43.1.1.15"           # swIfSpeedAdminMode (Mbps; 0 = auto)
+SW_AUTONEG = "1.3.6.1.4.1.11.2.43.1.1.16"         # swIfSpeedDuplexAutoNegotiation (1 = enabled, 2 = disabled)
+FORCED_SPEEDS = {10, 100, 1000}                   # verified Mbps values for copper ports (10G SFP+ not yet probed)
+# Re-rooted HPE-MACMULTICAST-MIB (hpe-macmulticast.mib).
+IGMP_ENABLE = "1.3.6.1.4.1.11.2.55.2.2"           # rlIgmpSnoopEnable (1 = true, 2 = false)
+IGMP_QUERIER_GLOBAL = "1.3.6.1.4.1.11.2.55.2.13"  # rlIgmpSnoopQuerierEnable (1 = true, 2 = false)
+IGMP_QUERIER_VLAN = "1.3.6.1.4.1.11.2.55.2.12.1.2"  # rlIgmpSnoopQuerierAdminEnable.<vlan> (4094 rows -> use GET)
+IGMP_VLAN_ENABLE = "1.3.6.1.4.1.11.2.55.5.5.1.3.1"  # rlIgmpMldSnoopVlanEnable.ipv4.<vlan> (4094 rows -> use GET)
 CONFIRM = 20                                      # seconds to wait for a change to read back
 SAVE_TIMEOUT = 60                                 # seconds: synchronous flash save (~3.3 s on JL686A)
 SAVE_EVERY = 300                                  # seconds between retries of a failed save
@@ -63,10 +80,20 @@ def stranger(descr, oid):
             f"{oid or 'nothing'} (sysObjectID)")
 
 
+def is_sfp(ifs, i):
+    """True for SFP+ cages (matching SnmpBackend.read_state), which keep auto-neg=2 and are left untouched."""
+    mbps = ifs.get("speed", {}).get(i, 0)
+    name = snmp.label(ifs.get("name", {}).get(i)) or snmp.label(ifs.get("descr", {}).get(i))
+    return mbps >= 10000 or bool(re.search(r"sfp|ten|xg|10g", name, re.I))
+
+
+DYNAMIC_OFFERS = frozenset({"overheating", "loop-protection", "igmp-snooping", "port-speed"})
+
+
 class Raw:
     """What the switch runs, as read: {VLAN: (egress, untagged)}, PVIDs, admin states, names, LAG members, PoE admin."""
 
-    def __init__(self, walk, ports, base, pse=None):
+    def __init__(self, walk, ports, base, pse=None, get=None, copper=None):
         egress, plain = walk(EGRESS), walk(UNTAGGED)
         sizes = {len(v) for v in (*egress.values(), *plain.values())}
         if len(sizes) != 1 or set(egress) != set(plain):
@@ -90,9 +117,34 @@ class Raw:
         self.pse = dict(pse or {})
         power = walk(POWER) if self.pse else {}
         self.poe = {n: power[k] for n, k in self.pse.items() if k in power}
+        lbd_on = walk(LBD_ENABLE).get("0") == 1
+        lbd_admin = walk(LBD_ADMIN) if lbd_on else {}
+        self.lbd = {n: lbd_admin[i] == 1 for n, i in self.index.items() if i in lbd_admin}
+        autoneg, spd, dup = walk(SW_AUTONEG), walk(SW_SPEED), walk(SW_DUPLEX)
+        self.autoneg = {n: autoneg[i] for n, i in self.index.items() if i in autoneg}
+        self.speed = {
+            n: (int(spd[i]), dup.get(i, 3) != 2) if autoneg.get(i) == 2 and isinstance(spd.get(i), int) and spd[i] > 0 else None
+            for n, i in self.index.items()
+            if i in autoneg and i in spd and (copper is None or n in copper)
+            and not (autoneg.get(i) == 2 and spd.get(i) == 0)
+        }
+        # Targeted GET for IGMP snooping (the per-VLAN tables contain all 4094 VLANs).
+        self.igmp = None
+        self.querier_global = None
+        self.snoop = None
+        if get is not None:
+            vids = sorted(self.vlans)
+            oids = [f"{IGMP_ENABLE}.0"] + [f"{IGMP_VLAN_ENABLE}.{v}" for v in vids]
+            got = get(oids)
+            if got.get(f"{IGMP_ENABLE}.0") in (1, 2):
+                self.igmp = got[f"{IGMP_ENABLE}.0"] == 1
+                self.querier_global = None
+                # Querier settings are left untouched (UniFi sends igmp_querier_status=false without igmp-snooping-advanced).
+                self.snoop = frozenset((v, False) for v in vids if got.get(f"{IGMP_VLAN_ENABLE}.{v}") == 1)
 
     def same(self, other):
-        return all(getattr(self, k) == getattr(other, k) for k in ("vlans", "pvid", "on", "alias", "poe"))
+        return all(getattr(self, k) == getattr(other, k)
+                   for k in ("vlans", "pvid", "on", "alias", "poe", "lbd", "autoneg", "speed", "igmp", "snoop"))
 
 
 def target(want, raw):
@@ -180,6 +232,42 @@ def poe_op(raw, n, mode):
     return f"port {n}: PoE {'off' if mode == POE_OFF else 'on'}", [(f"{POWER}.{raw.pse[n]}", integer(mode))]
 
 
+def lbd_op(raw, n, on):
+    return f"port {n}: loop protection {'on' if on else 'off'}", [(f"{LBD_ADMIN}.{raw.index[n]}", integer(1 if on else 2))]
+
+
+def speed_ops(raw, n, want):
+    """Force (mbps, full) or restore auto (None) on `n`. Separate SETs match verified JL686A swIfTable ordering:
+    clear speed/duplex while auto-neg is still disabled (the switch returns SNMP error 10 if auto-neg=1 first)."""
+    i = raw.index[n]
+    if want is None:
+        return [
+            (f"port {n}: speed clear", [(f"{SW_SPEED}.{i}", integer(0))]),
+            (f"port {n}: duplex full", [(f"{SW_DUPLEX}.{i}", integer(3))]),
+            (f"port {n}: speed auto", [(f"{SW_AUTONEG}.{i}", integer(1))]),
+        ]
+    mbps, full = want
+    return [
+        (f"port {n}: auto-neg off", [(f"{SW_AUTONEG}.{i}", integer(2))]),
+        (f"port {n}: speed {mbps}", [(f"{SW_SPEED}.{i}", integer(mbps))]),
+        (f"port {n}: duplex {'full' if full else 'half'}", [(f"{SW_DUPLEX}.{i}", integer(3 if full else 2))]),
+    ]
+
+
+def igmp_ops(old_igmp, old_snoop, want_igmp, want_snoop, vlans):
+    """Sync global and per-VLAN IGMP snooping toggles (querier settings stay under switch control)."""
+    ops = []
+    want_on = {v for v, _ in want_snoop}
+    old_on = {v for v, _ in old_snoop}
+    if want_igmp != old_igmp:
+        ops.append((f"IGMP snooping: {'on' if want_igmp else 'off'}", [(f"{IGMP_ENABLE}.0", integer(1 if want_igmp else 2))]))
+    for v in sorted(vlans):
+        if (v in want_on) != (v in old_on):
+            ops.append((f"VLAN {v}: IGMP snooping {'on' if v in want_on else 'off'}",
+                        [(f"{IGMP_VLAN_ENABLE}.{v}", integer(1 if v in want_on else 2))]))
+    return ops
+
+
 def operations(want, raw):
     ops = moves(raw, raw.vlans, target(want, raw), raw.pvid, {n: p.native for n, p in want.ports.items()})
     for n, p in want.ports.items():
@@ -189,6 +277,12 @@ def operations(want, raw):
             ops.append(state_op(raw, n, p.enabled))
         if n in raw.poe and p.poe is not None and p.poe != (raw.poe[n] == POE_ON):
             ops.append(poe_op(raw, n, POE_ON if p.poe else POE_OFF))
+        if n in raw.lbd and p.loop != raw.lbd[n]:
+            ops.append(lbd_op(raw, n, p.loop))
+        if n in raw.speed and p.speed != raw.speed[n]:
+            ops += speed_ops(raw, n, p.speed)
+    if None not in (raw.igmp, raw.snoop, want.igmp, want.snoop):
+        ops += igmp_ops(raw.igmp, raw.snoop, want.igmp, want.snoop, set(raw.vlans) | set(want.vlans))
     return ops
 
 
@@ -199,6 +293,13 @@ def restore(now, raw):
     ops += [name_op(raw, n, raw.alias[n]) for n in raw.alias if raw.alias[n] != now.alias[n]]
     ops += [state_op(raw, n, raw.on[n]) for n in raw.on if raw.on[n] != now.on[n]]
     ops += [poe_op(raw, n, raw.poe[n]) for n in raw.poe if n in now.poe and raw.poe[n] != now.poe[n]]
+    ops += [lbd_op(raw, n, raw.lbd[n]) for n in raw.lbd if n in now.lbd and raw.lbd[n] != now.lbd[n]]
+    # A copper port whose change stopped halfway reads auto-neg 2, speed 0: it is not in now.speed, as an SFP+ port is not.
+    for n in raw.speed:
+        if n in now.autoneg and (raw.autoneg[n], raw.speed[n]) != (now.autoneg[n], now.speed.get(n)):
+            ops += speed_ops(raw, n, raw.speed[n])
+    if None not in (raw.igmp, raw.snoop, now.igmp, now.snoop):
+        ops += igmp_ops(now.igmp, now.snoop, raw.igmp, raw.snoop, set(raw.vlans))
     return ops + [(f"VLAN {v}: delete again", [(f"{ROW}.{v}", integer(6))]) for v in made]
 
 
@@ -213,6 +314,8 @@ def refusals(want, live, raw, uplink, up, protect, most, mgmt=""):
         out.append(f"port {uplink} is the uplink and would be turned off")
     if w.native != have.native:
         out.append(f"port {uplink} is the uplink and its untagged VLAN would change from {have.native} to {w.native}")
+    if w.speed != have.speed:
+        out.append(f"port {uplink} is the uplink and its forced speed would change")
     lost = have.tagged - w.tagged
     if mgmt == "untagged":
         pass
@@ -236,7 +339,8 @@ def refusals(want, live, raw, uplink, up, protect, most, mgmt=""):
     odd_hit = sorted(n for n in changed if live.ports[n].odd)
     if odd_hit:
         out.append(f"ports {odd_hit} have a VLAN setup UniFi cannot express: change them on the switch first")
-    cut = [n for n, (p, h) in changed.items() if (p.native, p.enabled, p.poe) != (h.native, h.enabled, h.poe)]
+    cut = [n for n, (p, h) in changed.items()
+           if (p.native, p.enabled, p.poe, p.speed) != (h.native, h.enabled, h.poe, h.speed)]
     if len(cut) > most:
         out.append(f"{len(cut)} ports would change their untagged VLAN, state or PoE at once; the limit is {most} "
                    "(ARUBA1930_MAX_PORTS)")
@@ -270,6 +374,54 @@ def read_env(walk):
                 name = snmp.label(descr.get(k)) or f"{label_prefix} {k}"
                 alerts.append(f"{name}: {ENV_STATES.get(st, f'state {st}')}")
     return out, alerts
+
+
+def read_cpu(walk):
+    """Return {"cpu": "<pct>"} from rlCpuUtilDuringLastMinute when measurement is enabled and in 0..100."""
+    if walk(CPU_ENABLE).get("0") != 1:
+        return {}
+    val = walk(CPU_1M).get("0")
+    return {"cpu": str(val)} if isinstance(val, int) and 0 <= val <= 100 else {}
+
+
+def get_oids(client, oids):
+    """Targeted SNMPv2c GetRequest (0xA0) in chunks of 32 OIDs, reusing `client`'s unconnected UDP socket."""
+    out = {}
+    end_all = client.end or time.monotonic() + snmp.READ_TIME
+    for start in range(0, len(oids), 32):
+        chunk = oids[start:start + 32]
+        names = b"".join(tlv(0x30, ber_oid(o) + tlv(5, b"")) for o in chunk)
+        number = random.randrange(1, 1 << 31)
+        pkt = tlv(0x30, ber_int(1) + tlv(4, client.community.encode()) +
+                  tlv(0xA0, ber_int(number) + ber_int(0) + ber_int(0) + tlv(0x30, names)))
+        answered = False
+        for _ in range(snmp.TRIES):
+            if time.monotonic() > end_all:
+                raise TimeoutError(f"the switch's tables take longer than {snmp.READ_TIME} s")
+            sock = client._socket()
+            try:
+                sock.sendto(pkt, client._peer)
+                end = min(end_all, time.monotonic() + snmp.TIMEOUT)
+                while (left := end - time.monotonic()) > 0:
+                    sock.settimeout(left)
+                    try:
+                        data, sender = sock.recvfrom(65535)
+                    except TimeoutError:
+                        client._reset_socket()
+                        break
+                    if sender == client._peer and (got := snmp.response(data, number)) is not None:
+                        out.update((o, v) for o, v in got if v is not None)
+                        answered = True
+                        break
+            except OSError:
+                client._reset_socket()
+            if answered:
+                break
+        if not answered:
+            if time.monotonic() > end_all:
+                raise TimeoutError(f"the switch's tables take longer than {snmp.READ_TIME} s")
+            raise ConnectionError("no SNMP answer (address, community, or the switch's SNMP access list)")
+    return out
 
 
 class ArubaWriter(Writer):
@@ -355,7 +507,8 @@ class Aruba1930Backend(GS348TBackend):
         self.writer = ArubaWriter(self.host, self.client.address[1], community) if self.apply_enabled else None
         self._raw, self._save_t, self._stranger = None, 0, "the switch has not said what it is"
         self._want = self._live = None
-        self._has_temp, self._env_alerts = False, []
+        self._has_temp = self._has_lbd = self._has_igmp = self._has_speed = False
+        self._env_alerts, self._loop_ports = [], []
         self.saved = os.path.join(state_dir, "aruba1930-saved")
         self._journal = os.path.join(state_dir, "aruba1930-note.json")
         try:
@@ -369,7 +522,15 @@ class Aruba1930Backend(GS348TBackend):
 
     @property
     def offers(self):
-        return self.features | ({"poe"} if self.poe else set()) | ({"overheating"} if self._has_temp else set())
+        return (self.features
+                | ({"poe"} if self.poe else set())
+                | ({"overheating"} if self._has_temp else set())
+                | ({"loop-protection"} if self._has_lbd else set())
+                | ({"igmp-snooping"} if self._has_igmp else set())
+                | ({"port-speed"} if self._has_speed else set()))
+
+    def _copper_ports(self):
+        return {n for n, i in enumerate(self.ports, 1) if not is_sfp(self._ifs, i)}
 
     def capabilities(self):
         return capabilities.inform_fields(self.offers - {"poe"}, **self.limits)
@@ -377,6 +538,7 @@ class Aruba1930Backend(GS348TBackend):
     @snmp.in_time
     def read_state(self):
         rows, sys_info, lldp, _ = super().read_state()
+        sys_info = {**sys_info, **read_cpu(self._extra)}
         env, alerts = read_env(self._extra)
         self._has_temp = bool(env.get("has_temperature"))
         if alerts != self._env_alerts:
@@ -385,6 +547,22 @@ class Aruba1930Backend(GS348TBackend):
             elif self._env_alerts:
                 log.info("snmp: %s hardware sensors are normal again", self.host)
             self._env_alerts = alerts
+        lbd_on = self._extra(LBD_ENABLE).get("0") == 1
+        oper = self._extra(LBD_OPER) if lbd_on else {}
+        self._has_lbd = bool(oper)
+        self._has_igmp = self._extra(IGMP_ENABLE).get("0") in (1, 2)
+        sw_autoneg, sw_speed, copper = self._extra(SW_AUTONEG), self._extra(SW_SPEED), self._copper_ports()
+        self._has_speed = any(i in sw_autoneg and i in sw_speed and not (sw_autoneg.get(i) == 2 and sw_speed.get(i) == 0)
+                              for n, i in enumerate(self.ports, 1) if n in copper)
+        self._hold_if_new(probed=True)
+        if lbd_on:
+            looped = sorted(n for n, i in enumerate(self.ports, 1) if oper.get(i) == 3)
+            if looped != self._loop_ports:
+                if looped:
+                    log.info("WARNING: %s loop detected on ports %s", self.host, looped)
+                elif self._loop_ports:
+                    log.info("snmp: %s loop protection cleared on ports %s", self.host, self._loop_ports)
+                self._loop_ports = looped
         return rows, sys_info, lldp, env
 
     def _write_note(self, **change):
@@ -396,14 +574,18 @@ class Aruba1930Backend(GS348TBackend):
             os.fsync(fh.fileno())
         os.replace(self._journal + ".tmp", self._journal)
 
-    def _hold_if_new(self):
-        """Hold the next config when PoE is offered for the first time so UniFi's default PoE-on never energizes a port."""
-        new = set(self.offers) - set(self._note.get("offers", self.features)) - {"overheating"}
+    def _hold_if_new(self, probed=False):
+        """Hold the next config when a new controllable feature appears. Never drop dynamically probed offers at
+        start-up (before the first read), so a plain restart does not re-hold an already-running switch."""
+        seen = set(self._note.get("offers", self.features))
+        new = set(self.offers) - seen - {"overheating"}
         if new and not self.first.held:
             log.info("snmp: new for the controller: %s. Its config is held until it matches %s", ", ".join(sorted(new)), self.host)
             self.first.forgotten()
-        if self._note.get("offers") != sorted(self.offers):
-            self._write_note(offers=sorted(self.offers))
+        keep = (seen & DYNAMIC_OFFERS) if not probed else set()
+        updated = sorted(set(self.offers) | keep)
+        if self._note.get("offers") != updated:
+            self._write_note(offers=updated)
 
     def adopt_guard(self, login, url=None):
         return self.first.refusal(login, url, "ARUBA1930_APPLY") if self.apply_enabled else None
@@ -418,11 +600,24 @@ class Aruba1930Backend(GS348TBackend):
         base = self._bridge()
         if self.poe:
             self._read_poe(base)
-        self._raw = Raw(self.client.walk, self.ports, base, self._poe_keys if self.poe else None)
-        live = live._replace(ports={
-            n: p if n not in self._raw.poe else p._replace(poe=self._raw.poe[n] == POE_ON)
-            for n, p in live.ports.items()
-        })
+        self._raw = Raw(self.client.walk, self.ports, base, self._poe_keys if self.poe else None,
+                        get=lambda oids: get_oids(self.client, oids), copper=self._copper_ports())
+        self._has_lbd = bool(self._raw.lbd)
+        self._has_igmp = self._raw.igmp is not None
+        self._has_speed = bool(self._raw.speed)
+        self._hold_if_new(probed=True)
+        live = live._replace(
+            igmp=self._raw.igmp,
+            snoop=self._raw.snoop,
+            ports={
+                n: p._replace(
+                    poe=self._raw.poe[n] == POE_ON if n in self._raw.poe else p.poe,
+                    loop=self._raw.lbd.get(n, p.loop),
+                    speed=self._raw.speed.get(n, p.speed),
+                )
+                for n, p in live.ports.items()
+            },
+        )
         self._live = live
         return live
 
@@ -430,13 +625,41 @@ class Aruba1930Backend(GS348TBackend):
         want, live = SnmpBackend.fit(self, want, notes), self._live
         asked = dict(line.partition("=")[::2] for line in (self._cfg or "").split("\n"))
         modes = backend.poe_modes(asked, [n for n, p in live.ports.items() if p.poe is not None and f"switch.port.{n}.poe" in asked])
+        igmp_want, snoop_want = want.igmp, want.snoop
+        if self._has_igmp:
+            # Leave switch IGMP state alone if cached system_cfg predates SW_IGMP_SNOOPING.
+            if any(re.fullmatch(r"switch\.vlan\.[0-9]+\.igmp_snooping", k) for k in asked):
+                snooping = []
+                for k, v in asked.items():
+                    m = re.fullmatch(r"switch\.vlan\.([0-9]+)\.id", k)
+                    if not m or asked.get(f"switch.vlan.{m[1]}.status", "enabled") != "enabled":
+                        continue
+                    vid = portcfg.ascii_int(v, 1, 4094)
+                    if vid is not None and asked.get(f"switch.vlan.{m[1]}.igmp_snooping") == "true":
+                        snooping.append((vid, False))
+                igmp_want, snoop_want = bool(snooping), frozenset(snooping)
+            else:
+                igmp_want, snoop_want = live.igmp, live.snoop
         ports = {}
         for n, p in want.ports.items():
             have = live.ports[n]
             # Keep PoE unchanged for disabled ports or non-PoE SFP+ ports.
             poe_want = modes[n] == "auto" if modes.get(n) in ("auto", "off") and p.enabled and have.poe is not None else have.poe
-            ports[n] = p._replace(name=(p.name or "")[:NAME_MAX].rstrip() or None, poe=poe_want)
-        self._want = want._replace(ports=ports)
+            loop_want = (asked.get(f"switch.port.{n}.keepalive") == "enabled") if self._has_lbd else have.loop
+            speed_want = have.speed
+            if n in self._raw.speed:
+                if asked.get(f"switch.port.{n}.autoneg") == "disabled" and asked.get(f"switch.port.{n}.speed"):
+                    req_spd = portcfg.ascii_int(asked[f"switch.port.{n}.speed"], 1, 10 ** 6)
+                    if req_spd in FORCED_SPEEDS:
+                        speed_want = (req_spd, asked.get(f"switch.port.{n}.duplex") != "disabled")
+                        notes[:] = [note for note in notes if f"port {n}: forced speed" not in note]
+                else:
+                    speed_want = None
+            ports[n] = p._replace(name=(p.name or "")[:NAME_MAX].rstrip() or None, poe=poe_want, loop=loop_want,
+                                  speed=speed_want)
+        if self._has_lbd:
+            notes[:] = [note for note in notes if "loop protection" not in note]
+        self._want = want._replace(ports=ports, igmp=igmp_want, snoop=snoop_want)
         return self._want
 
     def refused(self, want, live):
