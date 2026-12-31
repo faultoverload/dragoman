@@ -23,7 +23,7 @@ import portcfg
 
 EX_CONFIG = 78   # sysexits.h: configuration error
 # A variable with one of these prefixes that is not in SPEC is a typo or a leftover, never ignored silently.
-PREFIXES = ("DEVICE_", "SWITCH_", "PLC_", "CISCO_", "ROUTEROS_", "SWOS_", "TPLINK_", "ZYXEL_", "HORACO_", "RTLP_", "JUNOS_", "FASTIRON_", "EDGESWITCH_", "SG200_", "SG300_", "SG350_", "SNMP_", "GS348T_", "CATALYST_", "ARUBA1930_", "EPC_", "NETGEAR_", "MOBILITYEXPRESS_", "LINUXBRIDGE_", "CONTROLLER_", "HEARTBEAT_")
+PREFIXES = ("DEVICE_", "SWITCH_", "PLC_", "CISCO_", "ROUTEROS_", "SWOS_", "TPLINK_", "ZYXEL_", "HORACO_", "RTLP_", "JUNOS_", "FASTIRON_", "EDGESWITCH_", "SG200_", "SG300_", "SG350_", "SNMP_", "EDGEOS_", "GS348T_", "CATALYST_", "ARUBA1930_", "EPC_", "NETGEAR_", "MOBILITYEXPRESS_", "LINUXBRIDGE_", "CONTROLLER_", "HEARTBEAT_")
 
 
 class Setting(NamedTuple):
@@ -220,7 +220,7 @@ SPEC = [
     Setting("STATE_DIR", "/state", "all", None,
             "Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the "
             "switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000)."),
-    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "routeros", "swos", "swos_full", "tplink", "zyxel", "netgear_web", "horaco", "rtlplayground", "junos", "fastiron", "edgeswitch", "sg350", "sg300", "snmp", "engenius", "sg200", "netgear_nsdp",
+    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "routeros", "swos", "swos_full", "tplink", "zyxel", "netgear_web", "horaco", "rtlplayground", "junos", "fastiron", "edgeswitch", "sg350", "sg300", "snmp", "engenius", "sg200", "netgear_nsdp", "edgeos",
                                              "mobilityexpress", "linuxbridge", "homeplug"),
             "`sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a "
             "MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), "
@@ -235,7 +235,7 @@ SPEC = [
             "`docs/sg350.md`), `sg300` (a Cisco 300 series on firmware 1.x over SSH, read-only, `docs/sg300.md`), `linuxbridge` (a Linux bridge, read-only, `docs/linuxbridge.md`), `snmp` (TP-Link Omada, Netgear "
             "and others, read-only but for the GS348T and older Catalysts, `docs/snmp.md`), `netgear_nsdp` (a Netgear "
             "ProSAFE Plus over NSDP, `docs/netgear-nsdp.md`) or `mobilityexpress` (an access point of a Cisco Mobility Express, "
-            "`docs/mobilityexpress.md`)."),
+            "`docs/mobilityexpress.md`), `edgeos` (an EdgeRouter, presented to the controller as a UniFi gateway, read-only, `docs/edgeos.md`)."),
     Setting("SWITCH_TYPE", None, "general", None,
             "Instead of `DEVICE_BACKEND`, with the four below: general names for the chosen switch's own settings "
             "(\"Settings in a file\", above).", empty_ok=True),
@@ -770,6 +770,24 @@ SPEC = [
     Setting("MOBILITYEXPRESS_REPIN", "0", "mobilityexpress", flag,
             "`1` replaces the pinned SSH host key with what the Mobility Express presents next, once per start; unset it "
             "afterwards."),
+    # EdgeOS backend (read-only): an EdgeRouter presented to the controller as a UniFi gateway
+    Setting("EDGEOS_HOST", None, "edgeos", host, "The router's management address.", required=True),
+    Setting("EDGEOS_PORT", "22", "edgeos", integer(1, 65535), "Its SSH port."),
+    Setting("EDGEOS_USER", None, "edgeos", None,
+            "Its login. The router's own users are read from its configuration (`docs/edgeos.md`).",
+            required=True),
+    Setting("EDGEOS_KEY", None, "edgeos", None,
+            "The path of its SSH private key. Key authentication only: this backend never sends a password.",
+            required=True),
+    Setting("EDGEOS_HOSTNAME", "edge-router", "edgeos", None,
+            "The hostname the controller is told. The EdgeOS hostname is not in the captures, so it is set "
+            "here rather than read."),
+    Setting("EDGEOS_FIRMWARE", "4.0.0", "edgeos", None,
+            "The firmware version the controller is told, when the router's own version does not suit it."),
+    Setting("EDGEOS_REPIN", "0", "edgeos", flag,
+            "`1` replaces the pinned SSH host key with what the router presents next, once per start; unset it "
+            "afterwards."),
+
     # Cisco 300 series backend (SSH command line, read-only)
     Setting("SG300_HOST", None, "sg300", host, "The switch's management address.", required=True),
     Setting("SG300_PORT", "22", "sg300", integer(1, 65535), "Its SSH port."),
@@ -795,7 +813,7 @@ SPEC = [
 BY_NAME = {s.name: s for s in SPEC}
 SCOPES = {"all": "all", "general": "most", "real": "all but sim", "sim": "sim", "cisco": "cisco", "routeros": "routeros",
           "swos": "swos", "swos_full": "swos_full", "swos_any": "swos, swos_full", "tplink": "tplink", "zyxel": "zyxel", "netgear_web": "netgear_web", "horaco": "horaco", "rtlplayground": "rtlplayground", "junos": "junos", "fastiron": "fastiron", "edgeswitch": "edgeswitch", "sg350": "sg350",
-          "sg200": "sg200", "sg300": "sg300", "netgear_nsdp": "netgear_nsdp", "snmp": "snmp", "engenius": "engenius",
+          "sg200": "sg200", "sg300": "sg300", "netgear_nsdp": "netgear_nsdp", "snmp": "snmp", "edgeos": "edgeos", "engenius": "engenius",
           "mobilityexpress": "mobilityexpress", "linuxbridge": "linuxbridge", "homeplug": "homeplug", "image": "health check"}
 
 
@@ -963,7 +981,7 @@ def validate(env):
                 errors.append(f"{name}: expected an address of the neighbouring switch")
         if not env.get("SG200_UPLINK_MAC") and (env.get("SG200_UPLINK_SOURCE") or env.get("SG200_UPLINK_VLAN")):
             errors.append("SG200_UPLINK_SOURCE and SG200_UPLINK_VLAN need SG200_UPLINK_MAC and SG200_UPLINK_PORT")
-    if backend in ("routeros", "swos", "swos_full", "tplink", "zyxel", "netgear_web", "horaco", "rtlplayground", "junos", "fastiron", "edgeswitch", "sg200", "sg350", "snmp", "netgear_nsdp", "mobilityexpress", "linuxbridge"):
+    if backend in ("routeros", "swos", "swos_full", "tplink", "zyxel", "netgear_web", "horaco", "rtlplayground", "junos", "fastiron", "edgeswitch", "sg200", "sg350", "snmp", "netgear_nsdp", "mobilityexpress", "linuxbridge", "edgeos"):
         can = OPTIONAL.get(backend, frozenset())
         off = sorted({f for f in env.get("DEVICE_FEATURES_OFF", "").split(",") if f} - can)
         if off:

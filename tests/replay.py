@@ -23,6 +23,7 @@ The approach (replaying a controller's recorded replies through the real loop) f
 import io
 import json
 import os
+import shutil
 import tempfile
 import threading
 import types
@@ -61,6 +62,22 @@ def text(ref):
         with open(os.path.join(REPLAY_DIR, ref[1:])) as fh:
             return fh.read()
     return ref
+
+
+def saved_key(state_dir):
+    """The authkey the agent holds on disk, or the default key when it holds none.
+
+    A controller that adopted a device knows its key and keeps it across its own restarts, so
+    the replayed controller uses the key the agent saved rather than the public default one.
+    Without this the harness would expect the wrong key after an agent restart.
+    """
+    try:
+        with open(os.path.join(state_dir, "state.json")) as fh:
+            saved = json.load(fh)
+    except (FileNotFoundError, ValueError):
+        return inform.DEFAULT_KEY
+    key = saved.get("authkey")
+    return key if inform.valid_key(key) else inform.DEFAULT_KEY
 
 
 class Backend(dragoman.Ports):
@@ -137,38 +154,58 @@ class Result:
             self.state = {}
 
 
-def replay(name, testcase, sequence=None):
+def replay(name, testcase, sequence=None, backend=None, state_dir=None):
     """Run the sequence `name` through dragoman.main() (or `sequence`, (meta, steps) given inline); returns a Result.
-    `testcase` captures the logs."""
+    `testcase` captures the logs.
+
+    `backend` is the backend the agent drives: the recording simulated switch by default, and a
+    backend of the caller's own (the EdgeOS backend, say) when the sequence is about a gateway
+    rather than a switch. The backend is built by the caller and passed in, so the harness does
+    not have to know what kind of device it is talking to.
+
+    `state_dir` is where the agent keeps its state. It is a fresh temporary directory by default;
+    a caller that passes one keeps it, so the agent can be run twice over the same state: that is
+    what an agent restart is, from the controller's point of view.
+    """
     meta, steps = sequence or load(name)
     start = meta.get("start", {})
-    with tempfile.TemporaryDirectory() as state_dir:
-        if start.get("adopted"):
-            with open(os.path.join(state_dir, "state.json"), "w") as fh:
-                json.dump({"authkey": start["authkey"], "cfgversion": start["cfgversion"], "adopted": True,
-                           "inform_url": dragoman.INFORM_URL}, fh)
-            if start.get("system_cfg"):
-                with open(os.path.join(state_dir, "system_cfg.txt"), "w") as fh:
-                    fh.write(text(start["system_cfg"]))
-        key = start.get("authkey", inform.DEFAULT_KEY) if start.get("adopted") else inform.DEFAULT_KEY
-        ctl = Controller(steps, key, dragoman.MAC)
-        backend = Backend()
-        auth = DeviceAuth()
+    owned = state_dir is None
+    state_dir = state_dir or tempfile.mkdtemp()
+    try:
+        return _replay(meta, steps, start, testcase, backend, state_dir)
+    finally:
+        if owned:
+            shutil.rmtree(state_dir, ignore_errors=True)
 
-        def start_sshd(on_adopt, *args, **kwargs):
-            ctl.on_adopt = on_adopt
 
-        clock = types.SimpleNamespace(**{k: getattr(threading, k) for k in ("Lock", "Thread")}, Event=InstantEvent)
-        with mock.patch.multiple(dragoman, STATE_DIR=state_dir, STATE_FILE=os.path.join(state_dir, "state.json"),
-                                 AUTH=auth, DEVICE=oneoff.Device(dragoman.VERSION), post=ctl.post,
-                                 local_ip=lambda: DEVICE_IP, Ports=lambda: backend, threading=clock), \
-                mock.patch.object(dragoman.sshd, "start", start_sshd), \
-                mock.patch.object(dragoman.logging, "basicConfig"), \
-                mock.patch.dict(os.environ, {"DEVICE_BACKEND": "sim"}), \
-                testcase.assertLogs("dragoman", "INFO") as logs:
-            try:
-                dragoman.main()
-            except End:
-                pass
-        testcase.assertEqual(ctl.steps, [], "the agent stopped informing before the sequence ended")
-        return Result(ctl, backend, state_dir, auth, "\n".join(logs.output))
+def _replay(meta, steps, start, testcase, backend, state_dir):
+    """One run of the agent over `state_dir`. See replay()."""
+    if start.get("adopted"):
+        with open(os.path.join(state_dir, "state.json"), "w") as fh:
+            json.dump({"authkey": start["authkey"], "cfgversion": start["cfgversion"], "adopted": True,
+                       "inform_url": dragoman.INFORM_URL}, fh)
+        if start.get("system_cfg"):
+            with open(os.path.join(state_dir, "system_cfg.txt"), "w") as fh:
+                fh.write(text(start["system_cfg"]))
+    key = start.get("authkey", inform.DEFAULT_KEY) if start.get("adopted") else saved_key(state_dir)
+    ctl = Controller(steps, key, dragoman.MAC)
+    backend = backend if backend is not None else Backend()
+    auth = DeviceAuth()
+
+    def start_sshd(on_adopt, *args, **kwargs):
+        ctl.on_adopt = on_adopt
+
+    clock = types.SimpleNamespace(**{k: getattr(threading, k) for k in ("Lock", "Thread")}, Event=InstantEvent)
+    with mock.patch.multiple(dragoman, STATE_DIR=state_dir, STATE_FILE=os.path.join(state_dir, "state.json"),
+                             AUTH=auth, DEVICE=oneoff.Device(dragoman.VERSION), post=ctl.post,
+                             local_ip=lambda: DEVICE_IP, Ports=lambda: backend, threading=clock), \
+            mock.patch.object(dragoman.sshd, "start", start_sshd), \
+            mock.patch.object(dragoman.logging, "basicConfig"), \
+            mock.patch.dict(os.environ, {"DEVICE_BACKEND": "sim"}), \
+            testcase.assertLogs("dragoman", "INFO") as logs:
+        try:
+            dragoman.main()
+        except End:
+            pass
+    testcase.assertEqual(ctl.steps, [], "the agent stopped informing before the sequence ended")
+    return Result(ctl, backend, state_dir, auth, "\n".join(logs.output))

@@ -4,7 +4,7 @@
 It speaks the inform protocol (inform.py) like a real switch: it reports in with the default key until the
 controller adopts it, takes the authkey and config the controller sends (setparam), then keeps reporting what its
 backend reads: made-up but plausible port counters from the simulated switch here, a real switch's from
-the module DEVICE_BACKEND names (docs/backends.md). This module itself touches no hardware.
+the module DEVICE_BACKEND names (docs/backends.md; the gateway, edgeos.py, is not a switch). This module itself touches no hardware.
 
 The payload copies the fields a real USW-Pro-24-PoE sends (captured from a live switch and decoded with
 tools/decode-pcap.py); every identifying value is invented. State (key, cfgversion, the controller's
@@ -416,6 +416,18 @@ def stack_inform(body, ports):
 
 
 def payload(state, ports, ip):
+    """The inform payload of this device.
+
+    A backend that presents a **gateway** (not a switch) says so by having a `gateway_payload`
+    method: the payload is then the one the controller expects of a UniFi gateway (the network
+    table, the routes, the leases, the udapi version), with the agent's own fields laid over it
+    (the MAC the controller finds the device by, the inform URL as an IP literal, the cfgversion
+    the agent has applied). A switch backend has no such method and gets the switch payload
+    below, as before.
+    """
+    gateway = getattr(ports, "gateway_payload", None)
+    if gateway is not None:
+        return gateway_payload(state, ports, ip, gateway)
     now = time.time()
     table = RATES.apply(LEARN.apply(ports.table(), now), now, stale=getattr(ports, "table_stale", False))
     for row in table:
@@ -478,6 +490,45 @@ def caps_fields(ports):
     udapi_caps: the agent runs no UDAPI config plane, and Network 10.6.109 stores the claims without them
     (docs/protocol.md)."""
     return ports.capabilities()
+
+
+def gateway_payload(state, ports, ip, build):
+    """The inform payload of a gateway, from the backend's own `gateway_payload`, with the agent's own
+    fields laid over it.
+
+    The backend builds the payload the controller expects of a UniFi gateway (the network table, the
+    routes, the leases, the udapi version). Four fields are the **agent's** and not the device's, and
+    the agent lays them over the backend's, because the controller believes the agent and not the
+    device:
+
+      * `mac`: the MAC the controller finds the device by (DEVICE_MAC). It must be the same MAC in
+        every inform, and it is the agent's, not the router's.
+      * `inform_url`: the URL the controller is told to come back to, as an IP literal (the controller
+        refuses a hostname there).
+      * `cfgversion`: the config the agent has applied, and `commit_errors` while a pushed config is
+        owed (lifecycle.ConfigApply). A gateway that does not report the version it applied looks
+        like a device that never applies anything.
+      * `state` and `default`: 2 once adopted, 1 while it is not.
+
+    A backend whose gateway payload is None (the device could not be read yet) gets the identity
+    fields only: the controller then sees the device as pending and knows nothing of it, which is
+    what a gateway that cannot be read is. The inform still goes out, because a device that says
+    nothing is a device the controller shows as disconnected.
+    """
+    body = build(state, ip, lifecycle.ip_literal(state["inform_url"]))
+    if body is None:
+        body = {"model": MODEL, "model_display": MODEL_DISPLAY, "hostname": HOSTNAME,
+                "ip": ip, "netmask": "255.255.255.0", "time": int(time.time()),
+                "uptime": int(time.time() - BOOT), "inform_min_interval": 15}
+    body = dict(body)
+    body["mac"] = MAC
+    body["inform_url"] = lifecycle.ip_literal(state["inform_url"])
+    body.update(lifecycle.ConfigApply(state).report())
+    body["discovery_response"] = False
+    adopted = state.get("adopted", False)
+    body["default"] = not adopted
+    body["state"] = 2 if adopted else 1
+    return body
 
 
 def local_ip():

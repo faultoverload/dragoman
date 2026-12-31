@@ -1,0 +1,8 @@
+$ show version
+Version:      v3.0.1
+Build ID:     5862409
+Build on:     09/24/25 14:07
+Copyright:    2012-2023 Ubiquiti, Inc.
+HW model:     EdgeRouter Lite 3-Port
+HW S/N:       <SERIAL>
+Uptime:       10:48:44 up 277 days, 16:29,  0 users,  load average: 0.08, 0.03, 0.01

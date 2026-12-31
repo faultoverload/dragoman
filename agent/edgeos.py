@@ -1,0 +1,869 @@
+"""EdgeOS backend: an EdgeRouter Lite presented to the controller as a UniFi gateway (UXG).
+
+  read     over SSH, key authentication only, and only the commands on the allow-list below. The output
+           comes from the EdgeRouter's own `show` commands and from a few reads of /proc and /sys
+  model    UXG, the UniFi Gateway Lite: a UniFi OS gateway, which the 10.6.x controller provisions with the
+           "udapi" config format. The USG (UGW3) would also be accepted, but 10.6.x is the last line that
+           supports it (docs/edgeos.md)
+  ports    the UXG numbers its ports the other way round from the USG: eth0 is the LAN and eth1 the WAN.
+           The EdgeRouter's eth0 is its WAN and eth1 its LAN, so the two are swapped in the port table
+  write    none. This backend is read-only: a config the controller sends is not applied.
+
+An EdgeRouter is often the network's only router and its WAN edge, so the module refuses anything but a read: the
+command allow-list is checked in the code that sends the command, not only in the caller. The parsers are in
+edgeos_parse.py; the tests are in tests/test_edgeos.py and the recorded-transcript fake is in tests/emulator/edgeos.py.
+"""
+
+import asyncio
+import logging
+import os
+import re
+import time
+
+import asyncssh
+
+import edgeos_live as live
+import edgeos_parse as parse
+import pin
+from backend import Backend
+from polled import STALE_MAX
+
+log = logging.getLogger("dragoman.edgeos")
+
+SSH_TIMEOUT = 30          # seconds for the connection and the login
+COMMAND_TIMEOUT = 30      # seconds one command, or one file, may take before the read is given up
+READ_TIMEOUT = 120        # seconds a whole reading may take: the connection, every command, every file
+READ_EVERY = 30           # seconds between readings
+MAX_OUTPUT = 4 * 1024 * 1024    # characters of one command
+
+# The only commands this module may send. Every one of them is a read: a `show`, or a read of a file in
+# /proc or /sys. A command that is not on this list is refused before it reaches the router, and the refusal
+# is logged. The list is a whitelist on purpose: this is the network's only router.
+OP_WRAPPER = "/opt/vyatta/bin/vyatta-op-cmd-wrapper"
+ALLOWED = (
+    "show version",
+    "show system uptime",
+    "show system memory",
+    "show hardware cpu",
+    "show interfaces",
+    "show interfaces detail",
+    "show interfaces ethernet eth0 physical",
+    "show interfaces ethernet eth1 physical",
+    "show interfaces ethernet eth2 physical",
+    "show arp",
+    "show dhcp leases",
+    "show dhcp statistics",
+    "show ip route",
+    "show ubnt offload",
+)
+# The reads of /proc and /sys. These are files, not commands, and they are named in full so that nothing
+# else can be read.
+ALLOWED_FILES = (
+    "/proc/net/dev",
+    "/proc/meminfo",
+    "/proc/loadavg",
+    "/proc/cpuinfo",
+    "/sys/class/thermal/thermal_zone0/temp",
+)
+
+# The commands the reading needs; the answer of any of these must be there.
+NEEDED = (
+    "show version",
+    "show system uptime",
+    "show system memory",
+    "show interfaces detail",
+    "show interfaces ethernet eth0 physical",
+    "show interfaces ethernet eth1 physical",
+    "show interfaces ethernet eth2 physical",
+    "show ip route",
+)
+
+# The UXG model this backend presents (docs/edgeos.md).
+MODEL = "UXG"
+MODEL_DISPLAY = "Gateway Lite"
+# The firmware the controller is told about, when the operator pins one.
+FIRMWARE = os.environ.get("EDGEOS_FIRMWARE", "4.0.0")
+# The udapi features and schema versions the gateway claims. The set is the prior art's (amd989/unifi-gateway,
+# NOTICE); it says which config sections the controller sends, and the write path must re-check it against a
+# real controller. Nothing here is a udapi feature the EdgeRouter has: the agent runs no udapi config plane.
+#
+# A controller sends the sections a device claims in `udapi_version.versionDetail`, so every section the
+# agent's parser reads is named here. The schema numbers are the prior art's, except for the sections the
+# captured UniFi OS gateway of 2026-12-24 carries its own number for (tests/fixtures/controller/
+# udapi-net-cfg.json): `interfaces` 20, `firewall/filter` 3, `firewall/nat` 7, `routes/static` 1,
+# `services/dhcpServers` 2, `services/dnsForwarder` 4, `vlans` 1. A number the agent cannot honour is
+# left out rather than claimed: the agent does not run a udapi config plane, so it must not ask for a
+# section it cannot read.
+UDAPI_VERSION_DETAIL = {
+    "interfaces": 20,
+    "services/dhcpServers": 2,
+    "services/dnsForwarder": 4,
+    "vlans": 1,
+    "routes/static": 1,
+    "firewall/filter": 3,
+    "firewall/nat": 7,
+    "routes/tables": 1,
+    "services/ntpClient": 1,
+    "services/sshServer": 1,
+    "services/systemLog": 1,
+    "services/lldp": 1,
+    "system/users": 1,
+}
+# The controller's media names by link speed (Mb/s): the prior art's table.
+MEDIA_BY_SPEED = {10: "FE", 100: "FE", 1000: "GE", 2500: "2.5GE", 10000: "10GE"}
+
+# The EdgeRouter's physical ports, in the order the agent presents them. The UXG's own numbering is eth0 for
+# the LAN and eth1 for the WAN, so the EdgeRouter's eth0 (its WAN) is the UXG's eth1.
+PORTS = (
+    # (edgeos name, uxg name, role, uxg port_idx)
+    ("eth0", "eth1", "wan", 2),
+    ("eth1", "eth0", "lan", 1),
+    ("eth2", "eth2", "lan", 3),
+)
+
+
+class CommandRefused(ValueError):
+    """A command that is not on the allow-list, or that the router refused."""
+
+
+class EdgeError(ValueError):
+    """The router's answer is not what the parsers were written for."""
+
+
+def check_command(command):
+    """Raise CommandRefused unless `command` is on the allow-list. The check happens before the command is
+    sent, so a command that would change the router never leaves the agent."""
+    if command in ALLOWED:
+        return command
+    raise CommandRefused(f"not sent, as this backend only reads: {command[:80]!r}")
+
+
+def check_file(path):
+    """Raise CommandRefused unless `path` is one of the files this backend may read."""
+    if path in ALLOWED_FILES:
+        return path
+    raise CommandRefused(f"not read, as this backend only reads the files on its list: {path[:80]!r}")
+
+
+class Cli:
+    """One login on the router, over SSH. The commands come from the allow-list."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    async def __aenter__(self):
+        # Found on the real router (2026-12-28): create_process() returns an interactive shell, which has no
+        # run(); the reads go over one exec channel each, through EdgeOS's own operational-mode wrapper (a plain
+        # `show version` is "command not found" in a non-interactive vbash).
+        return self
+
+    async def __aexit__(self, *exc):
+        return None
+
+    async def run(self, command):
+        """The output of one read-only command. Raises CommandRefused for anything not on the allow-list, and
+        TimeoutError when the router does not answer within COMMAND_TIMEOUT: a command that hangs must not stop
+        the informs."""
+        check_command(command)
+        out = await asyncio.wait_for(
+            self.conn.run(f"{OP_WRAPPER} {command}", check=False, encoding="utf-8", errors="replace"),
+            COMMAND_TIMEOUT)
+        text = out.stdout or ""
+        if len(text) > MAX_OUTPUT:
+            raise EdgeError(f"{command}: endless output")
+        return text
+
+    async def read_file(self, path):
+        """The content of one file in /proc or /sys. TimeoutError when the router does not answer within
+        COMMAND_TIMEOUT."""
+        check_file(path)
+        out = await asyncio.wait_for(self.conn.run(f"cat {path}", check=False, encoding="utf-8", errors="replace"),
+                                     COMMAND_TIMEOUT)
+        return out.stdout or ""
+
+
+class EdgeOS:
+    """The router's readings, taken over SSH.
+
+    `session` is anything with the two coroutines the backend needs: run(command) and read_file(path). The
+    recorded-transcript fake in tests/emulator/edgeos.py is one, so the parsers can be tested against the
+    real output of this device without the device.
+    """
+
+    def __init__(self, session):
+        self.session = session
+
+    async def _ask(self, commands):
+        out = {}
+        for command in commands:
+            out[command] = await self.session.run(command)
+        return out
+
+    async def read(self):
+        """Everything the inform needs, read now. Raises OSError or EdgeError when the router does not answer."""
+        answers = await self._ask(ALLOWED)
+        files = {}
+        for path in ALLOWED_FILES:
+            try:
+                files[path] = await self.session.read_file(path)
+            except TimeoutError:           # a router that stops answering is a failed read, not an empty file
+                raise
+            except Exception as exc:       # a file that is not there (no thermal zone) is not a failure
+                log.debug("edgeos: %s not read (%s)", path, exc)
+                files[path] = ""
+        return answers, files
+
+
+# --- the readings, as plain data -------------------------------------------------------------------------
+
+def build(answers, files):
+    """The whole reading, as plain data. Pure: the answer of each command in, the reading out."""
+    detail = parse.interfaces_detail(answers["show interfaces detail"])
+    # The VLAN ids: from /proc/net/dev, which names the VLAN interfaces (eth1.20 is VLAN 20). The
+    # capture's `ip -d link` says the same thing, but that is a command and not on the allow-list,
+    # while the file is.
+    vlans = parse.net_dev(files.get("/proc/net/dev", ""))
+    if not vlans:
+        # The file was not readable: the interface names carry the ids as well.
+        vlans = {name: int(name.rsplit(".", 1)[1]) for name in detail
+                 if re.fullmatch(r"eth\d+\.\d+", name)}
+    physical = {}
+    for edgeos_name, _uxg, _role, _idx in PORTS:
+        key = f"show interfaces ethernet {edgeos_name} physical"
+        physical[edgeos_name] = parse.physical(answers[key], edgeos_name)
+
+    brief = parse.interfaces_brief(answers["show interfaces"])
+    arp = parse.arp(answers["show arp"])
+    leases = parse.dhcp_leases(answers["show dhcp leases"])
+    pool_stats = parse.dhcp_statistics(answers["show dhcp statistics"])
+    version = parse.version(answers["show version"])
+    memory = parse.memory(answers["show system memory"])
+    up = parse.uptime(answers["show system uptime"])
+    load = parse.load_average(answers["show system uptime"])
+    routes = parse.routes(answers["show ip route"])
+    offload = parse.offload(answers["show ubnt offload"])
+    cpu = parse.hardware_cpu(answers["show hardware cpu"])
+    # The CPU's own description, from the file under the CLI's feet.
+    cpuinfo = parse.cpuinfo(files.get("/proc/cpuinfo", ""))
+    # The thermal zone, if this device has one. The EdgeRouter Lite has none: the `cat` fails and
+    # the reading says so, rather than the payload carrying a made-up temperature.
+    thermal = parse.temperature(files.get("/sys/class/thermal/thermal_zone0/temp", ""))
+
+    # The devices that are not interfaces of the router: the loopback and the internal queue.
+    interfaces = {name: info for name, info in detail.items()
+                  if name not in ("lo", "imq0") and not name.startswith("imq")}
+
+    return {
+        "version": version,
+        "uptime": up,
+        "load": load,
+        "memory": memory,
+        "detail": interfaces,
+        "physical": physical,
+        "brief": brief,
+        "vlans": vlans,
+        "arp": arp,
+        "leases": leases,
+        "pool_stats": pool_stats,
+        "routes": routes,
+        "offload": offload,
+        "cpu": cpu,
+        "cpuinfo": cpuinfo,
+        "temperature": thermal,
+    }
+
+
+WAN_PORTS = tuple(name for name, _uxg, role, _idx in PORTS if role == "wan")
+
+
+def on_wan(iface):
+    """Whether `iface` is the WAN port, or a VLAN interface of it (eth0, eth0.100). What the router's ARP table
+    holds there is the provider's equipment, not a client of the router."""
+    return iface.split(".")[0] in WAN_PORTS
+
+
+def _clients(reading):
+    """The clients the router knows about: {mac: {ip, vlan, name, source}}.
+
+    Two sources, merged: the DHCP leases (which say who asked for an address, and until when) and the ARP
+    table (which says who is on which interface right now). A MAC in both takes the lease's address. The ARP
+    entries of the WAN port are left out: the provider's gateway is not a client on the LAN.
+    """
+    clients = {}
+    for lease in reading["leases"]:
+        clients[lease["mac"]] = {"ip": lease["ip"], "vlan": None, "name": lease["name"], "source": "dhcp"}
+    for iface, entries in reading["arp"].items():
+        if on_wan(iface):
+            continue
+        vlan = reading["vlans"].get(iface)
+        for entry in entries:
+            mac = entry["mac"]
+            found = clients.get(mac)
+            if found:
+                found.setdefault("vlan", vlan)
+                continue
+            clients[mac] = {"ip": entry["ip"], "vlan": vlan, "name": None, "source": "arp"}
+    # The VLAN of a leased client comes from the network its address is in.
+    for mac, client in clients.items():
+        if client["vlan"] is None:
+            client["vlan"] = vlan_of(client["ip"], reading)
+    return clients
+
+
+def _mask(prefix):
+    """The four octet masks of a prefix length: /24 is [255, 255, 255, 0], /25 is [255, 255, 255, 128]."""
+    bits = max(0, min(32, int(prefix)))
+    out = []
+    for i in range(4):
+        left = bits - i * 8          # the bits of this octet that are in the network
+        out.append((0xFF << (8 - left)) & 0xFF if 0 < left < 8 else (0xFF if left >= 8 else 0))
+    return out
+
+
+def _same_network(one, other, prefix):
+    """Whether two IPv4 addresses are in the same network of that prefix length."""
+    mask = _mask(prefix)
+    return all((one[i] & mask[i]) == (other[i] & mask[i]) for i in range(4))
+
+
+def vlan_of(address, reading):
+    """The VLAN id whose network holds `address`, or None."""
+    try:
+        octets = [int(o) for o in address.split(".")]
+    except (AttributeError, ValueError):
+        return None
+    if len(octets) != 4:
+        return None
+    for name, info in reading["detail"].items():
+        vlan = reading["vlans"].get(name)
+        if vlan is None:
+            continue
+        for cidr in info["addresses"]:
+            if "/" not in cidr:
+                continue
+            addr, prefix = cidr.split("/")
+            try:
+                a = [int(o) for o in addr.split(".")]
+            except ValueError:
+                continue
+            if len(a) != 4:
+                continue
+            if _same_network(octets, a, int(prefix)):
+                return vlan
+    return None
+
+
+def networks(reading):
+    """The networks the router serves: one entry per interface with an address, and one per VLAN."""
+    out = []
+    for name, info in sorted(reading["detail"].items()):
+        addresses = [a for a in info["addresses"] if "/" in a]
+        if not addresses:
+            continue
+        vlan = reading["vlans"].get(name)
+        out.append({
+            "name": name,
+            "description": info["description"] or name,
+            "addresses": addresses,
+            "vlan": vlan,
+            "up": info["state"] == "up" and info["link"],
+            "mac": info["mac"],
+            "counters": info["counters"],
+            "speed": reading["physical"].get(name, {}).get("speed", 0),
+            "full": reading["physical"].get(name, {}).get("full", True),
+        })
+    return out
+
+
+def port_table(reading, clients):
+    """The inform's port_table: one entry per physical port, in the UXG's numbering."""
+    table = []
+    for edgeos_name, uxg_name, role, idx in PORTS:
+        info = reading["detail"].get(edgeos_name, {})
+        speed = reading["physical"].get(edgeos_name, {}).get("speed", 0)
+        entry = {
+            "port_idx": idx,
+            "name": uxg_name,
+            "ifname": edgeos_name,
+            "media": MEDIA_BY_SPEED.get(speed, "GE"),
+            "speed": speed,
+            "full_duplex": reading["physical"].get(edgeos_name, {}).get("full", True),
+            "up": bool(info.get("state") == "up" and info.get("link")),
+            "enable": bool(info.get("admin", True)),
+            "is_uplink": role == "wan",
+            "mac": info.get("mac") or "00:00:00:00:00:00",
+            "rx_bytes": info.get("counters", {}).get("rx_bytes", 0),
+            "tx_bytes": info.get("counters", {}).get("tx_bytes", 0),
+            "rx_packets": info.get("counters", {}).get("rx_packets", 0),
+            "tx_packets": info.get("counters", {}).get("tx_packets", 0),
+            "rx_errors": info.get("counters", {}).get("rx_errors", 0),
+            "tx_errors": info.get("counters", {}).get("tx_errors", 0),
+            "rx_dropped": info.get("counters", {}).get("rx_dropped", 0),
+            "tx_dropped": info.get("counters", {}).get("tx_dropped", 0),
+            "rx_multicast": info.get("counters", {}).get("rx_multicast", 0),
+        }
+        if role == "lan":
+            # A UniFi OS gateway reports its clients here: the controller reads the USG's network_table
+            # host_table for the USG only, and without this shows every client as offline.
+            entry["mac_table"] = [
+                {"mac": mac, "ip": client["ip"], "vlan": client["vlan"] or 0, "age": 0, "uptime": 0,
+                 "static": False, **({"hostname": client["name"]} if client["name"] else {})}
+                for mac, client in sorted(clients.items())
+            ]
+        table.append(entry)
+    # UniFi expects the ports in the order of their port_idx, the first one first.
+    return sorted(table, key=lambda entry: entry["port_idx"])
+
+
+def if_table(reading, rates=None):
+    """The inform's if_table: one entry per interface, with its address and counters.
+
+    `rates` is the throughput from edgeos_live: {interface: {"rx_bps": ..., "tx_bps": ...}}.
+    An interface without a measured rate gets 0, which is what the controller reads as "no
+    traffic": the rate is only known from the second reading on.
+    """
+    rates = rates or {}
+    # The UXG's names for the physical ports. The port table already uses them; the controller reads the WAN's
+    # address from the entry named by the inform's `uplink` (the UXG's eth1), so that entry has to be the
+    # EdgeRouter's WAN (its eth0) and not its LAN. A VLAN interface (eth1.20) keeps the router's own name, as it
+    # does in the network_table.
+    uxg_name = {edgeos_name: uxg for edgeos_name, uxg, _role, _idx in PORTS}
+    out = []
+    for name, info in sorted(reading["detail"].items()):
+        addresses = [a for a in info["addresses"] if "/" in a]
+        ipv4 = [a for a in addresses if not a.startswith("fe80:") and ":" not in a]
+        ipv6 = [a for a in addresses if ":" in a]
+        speed = reading["physical"].get(name, {}).get("speed", 0)
+        entry = {
+            "name": uxg_name.get(name, name),
+            "ifname": name,
+            "mac": info.get("mac") or "00:00:00:00:00:00",
+            "up": bool(info.get("state") == "up" and info.get("link")),
+            "full_duplex": reading["physical"].get(name, {}).get("full", True),
+            "speed": speed,
+            "enable": bool(info.get("admin", True)),
+            "num_port": 1,
+            "uptime": reading.get("uptime") or 0,
+        }
+        if ipv4:
+            entry["ip"], prefix = ipv4[0].split("/")
+            entry["netmask"] = _netmask(int(prefix))
+        if ipv6:
+            entry["ipv6"] = [a.split("/")[0] for a in ipv6]
+        c = info.get("counters", {})
+        rate = rates.get(name) or {}
+        entry.update({
+            "rx_bytes": c.get("rx_bytes", 0), "tx_bytes": c.get("tx_bytes", 0),
+            "rx_packets": c.get("rx_packets", 0), "tx_packets": c.get("tx_packets", 0),
+            "rx_errors": c.get("rx_errors", 0), "tx_errors": c.get("tx_errors", 0),
+            "rx_dropped": c.get("rx_dropped", 0), "tx_dropped": c.get("tx_dropped", 0),
+            "rx_multicast": c.get("rx_multicast", 0),
+            "rx_bps": rate.get("rx_bps", 0), "tx_bps": rate.get("tx_bps", 0),
+            "drops": c.get("rx_dropped", 0) + c.get("tx_dropped", 0),
+        })
+        out.append(entry)
+    return out
+
+
+def _netmask(prefix):
+    """The dotted netmask of a prefix length."""
+    bits = int(prefix)
+    value = ((1 << bits) - 1) << (32 - bits) if bits else 0
+    return ".".join(str((value >> shift) & 0xFF) for shift in (24, 16, 8, 0))
+
+
+def network_table(reading, clients, counts=None, rates=None):
+    """The inform's network_table: one entry per network the router serves.
+
+    `counts` is the client count of each network (edgeos_live.client_counts) and `rates` the
+    throughput per interface. The lease count of a network is the one the DHCP server reports
+    (`show dhcp statistics`), not the number of clients seen: the two are different things and
+    the controller reads the first.
+    """
+    counts = counts or {}
+    rates = rates or {}
+    out = []
+    for net in networks(reading):
+        address = net["addresses"][0]
+        c = net["counters"]
+        rate = rates.get(net["name"]) or {}
+        entry = {
+            "name": net["name"],
+            "address": address,
+            "addresses": net["addresses"],
+            "mac": net["mac"] or "00:00:00:00:00:00",
+            "mtu": "1500",
+            "speed": str(net["speed"]),
+            "duplex": "full" if net["full"] else "half",
+            "autoneg": "true",
+            "l1up": "true" if net["up"] else "false",
+            "up": "true" if net["up"] else "false",
+            "stats": {
+                "rx_bytes": str(c.get("rx_bytes", 0)), "tx_bytes": str(c.get("tx_bytes", 0)),
+                "rx_packets": str(c.get("rx_packets", 0)), "tx_packets": str(c.get("tx_packets", 0)),
+                "rx_errors": str(c.get("rx_errors", 0)), "tx_errors": str(c.get("tx_errors", 0)),
+                "rx_dropped": str(c.get("rx_dropped", 0)), "tx_dropped": str(c.get("tx_dropped", 0)),
+                "rx_multicast": str(c.get("rx_multicast", 0)), "multicast": str(c.get("rx_multicast", 0)),
+                "rx_bps": rate.get("rx_bps", 0), "tx_bps": rate.get("tx_bps", 0),
+            },
+        }
+        if net["vlan"] is not None:
+            entry["vlan"] = net["vlan"]
+        # The hosts of this network: the clients whose address is in it.
+        hosts = [mac for mac, client in clients.items()
+                 if in_network(client["ip"], net["addresses"])]
+        entry["host_table"] = [
+            {"mac": mac, "ip": clients[mac]["ip"], "vlan": clients[mac]["vlan"] or 0, "age": 0,
+             "uptime": 0, "static": False}
+            for mac in sorted(hosts)
+        ]
+        # The lease count: the DHCP server's own figure when it serves this network, and the
+        # number of clients the router knows about otherwise.
+        counted = counts.get(net["name"]) or {}
+        entry["active_dhcp_lease_count"] = counted.get("dhcp_lease_count", len(hosts))
+        entry["client_count"] = counted.get("clients", len(hosts))
+        out.append(entry)
+    return out
+
+
+def in_network(address, addresses):
+    """Whether `address` is in one of the CIDR networks."""
+    try:
+        octets = [int(o) for o in address.split(".")]
+    except (AttributeError, ValueError):
+        return False
+    if len(octets) != 4:
+        return False
+    for cidr in addresses:
+        if "/" not in cidr:
+            continue
+        addr, prefix = cidr.split("/")
+        try:
+            a = [int(o) for o in addr.split(".")]
+        except ValueError:
+            continue
+        if len(a) != 4:
+            continue
+        if _same_network(octets, a, int(prefix)):
+            return True
+    return False
+
+
+def inform_routes(reading):
+    """The inform's routes: [{pfx, nh}] from the router's routing table."""
+    out = []
+    for route in reading["routes"]:
+        nh = [{"intf": route["intf"], "t": "C>*" if route["kind"] == "C" else "S>*"}]
+        if route["via"]:
+            nh[0]["via"] = route["via"]
+        if route["metric"] is not None:
+            nh[0]["metric"] = f"{route['metric']}/0"
+        out.append({"pfx": route["prefix"], "nh": nh})
+    return out
+
+
+def active_leases(reading):
+    """The inform's ipv4_active_leases: [{mac, ip, hostname, leaseExpiry}]."""
+    out = []
+    for lease in reading["leases"]:
+        entry = {"mac": lease["mac"], "ip": lease["ip"]}
+        if lease["expiry"] is not None:
+            entry["leaseExpiry"] = lease["expiry"]
+        if lease["name"]:
+            entry["hostname"] = lease["name"]
+        out.append(entry)
+    return out
+
+
+def gateway_payload(reading, state, ip, inform_url, hostname="edge-router", rates=None):
+    """The whole inform payload of a UniFi gateway (UXG), as the controller expects it.
+
+    The fields and their names come from the prior art (amd989/unifi-gateway, NOTICE) and from
+    docs/edgeos.md; the values come from the router's own readings.
+
+    `rates` is the throughput from edgeos_live (the change of the counters between two readings).
+    """
+    import edgeos_live as live
+    clients = _clients(reading)
+    counts = live.client_counts(reading)
+    rates = rates or {}
+    version = reading["version"]
+    memory = reading.get("memory") or {}
+    up = reading.get("uptime") or 0
+    total = memory.get("total") or 0
+    used = memory.get("used") or 0
+    lan = reading["detail"].get("eth1", {})
+    lan_addresses = [a for a in lan.get("addresses", []) if "/" in a and ":" not in a]
+    lan_ip, lan_prefix = (lan_addresses[0].split("/") if lan_addresses else ("0.0.0.0", "24"))
+    wan = reading["detail"].get("eth0", {})
+    wan_state = live.wan_state(reading)
+    offload = reading.get("offload") or {}
+
+    payload = {
+        # identity
+        "mac": lan.get("mac") or "00:00:00:00:00:00",
+        "serial": version.get("serial") or (lan.get("mac") or "").replace(":", ""),
+        "model": MODEL,
+        "model_display": MODEL_DISPLAY,
+        "version": version.get("version", FIRMWARE),
+        "hostname": hostname,
+        "ip": lan_ip,
+        "netmask": _netmask(int(lan_prefix)),
+        "inform_url": inform_url,
+        # the inform's own state
+        "default": not state.get("adopted", False),
+        "state": 2 if state.get("adopted") else 1,
+        "discovery_response": False,
+        "time": int(state.get("now") or 0),
+        "uptime": up,
+        # the gateway's own tables
+        "port_table": port_table(reading, clients),
+        "if_table": if_table(reading, rates),
+        "network_table": network_table(reading, clients, counts, rates),
+        "routes": inform_routes(reading),
+        "ipv4_active_leases": active_leases(reading),
+        # The live figures the first reading did not carry. They are the router's own
+        # numbers, and the controller has no other source for them.
+        "wan_state": wan_state,
+        "client_counts": counts,
+        "dhcp_leases": live.lease_table(reading),
+        "routing_table": live.routing_table(reading),
+        "system-stats": {
+            # EdgeOS has no command that gives a CPU percentage: the value is left at 0 rather than invented.
+            "cpu": "0.0",
+            "mem": f"{100 * used / total:.1f}" if total else "0.0",
+            "uptime": str(up),
+        },
+        "sys_stats": {
+            "loadavg_1": reading["load"][0] if reading.get("load") else 0,
+            "loadavg_5": reading["load"][1] if len(reading.get("load") or []) > 1 else 0,
+            "loadavg_15": reading["load"][2] if len(reading.get("load") or []) > 2 else 0,
+            "mem_total": total,
+            "mem_used": used,
+            "mem_free": memory.get("free", 0),
+        },
+        # WAN health. The EdgeRouter has no latency command in the captures, so the figures are 0: the
+        # controller then shows the WAN without a latency, which is honest.
+        "uptime_stats": {
+            "WAN": {
+                "uptime": up if wan_state.get("up") else 0,
+                "availability": 0,
+                "latency_average": 0,
+                "time_period": 300,
+                "monitors": [],
+                "alerting_monitors": [],
+            }
+        },
+        # What this gateway cannot do, said plainly. `has_dpi` is not hardcoded: it is what `show ubnt offload`
+        # says about the Traffic Analysis module on this router, so the claim cannot drift from the device.
+        "has_dpi": offload.get("dpi") == "enabled",
+        "has_fan": False,
+        # The temperature sensor, or its absence, is read from the device too: this router has no
+        # thermal zone, so the capture answers with the shell's error and the claim is False.
+        "has_temperature": reading.get("temperature") is not None,
+        "has_eth1": True,
+        "isolated": False,
+        "locating": False,
+        "uplink": "eth1",       # the UXG's WAN port
+        "config_network_wan": {"type": "dhcp"},
+        "speedtest-status": {
+            "latency": 0, "rundate": 0, "runtime": 0,
+            "status_download": 0, "status_ping": 0, "status_summary": 0, "status_upload": 0,
+            "xput_download": 0, "xput_upload": 0,
+        },
+        # The udapi features the gateway claims. Without them the controller sends no udapi config sections
+        # at all (the prior art says so); the write path decides what may be claimed.
+        "udapi_version": {"versionDetail": dict(UDAPI_VERSION_DETAIL)},
+        "fw_caps": 3,
+        "required_version": "4.0.0",
+    }
+    return payload
+
+
+# --- the backend -------------------------------------------------------------------------------------------
+
+class EdgeOSBackend(Backend):
+    """The EdgeRouter, presented to the controller as a UniFi gateway.
+
+    Read-only: the backend reads the router and reports it. It never changes it: a config the controller
+    sends is not applied (Backend.apply does nothing), and the only commands it may send are on the allow-list
+    of check_command().
+    """
+
+    label, docs = "edgeos", "docs/edgeos.md"
+    # The agent's own device login (devauth.py), which every backend runs: `device-ssh` is that, not the switch's
+    # own console. No switch feature is claimed: this backend changes nothing the controller's switch
+    # features would act on, so the controller is offered nothing it could not act on.
+    features = frozenset({"device-ssh"})
+    _failing_since = 0       # when the reads began to fail; 0 while they work
+    _warned = False          # whether the log has said that the agent stopped informing
+
+    def __init__(self, state_dir, mac=None):
+        self.host = os.environ["EDGEOS_HOST"]
+        self.port = int(os.environ.get("EDGEOS_PORT", "22"))
+        self.user = os.environ["EDGEOS_USER"]
+        self.key = os.environ["EDGEOS_KEY"]
+        self.hostname = os.environ.get("EDGEOS_HOSTNAME", "edge-router")
+        self.pins = pin.Pins(state_dir, repin=os.environ.get("EDGEOS_REPIN", "0") == "1",
+                             repin_var="EDGEOS_REPIN")
+        self._reading = None
+        self._error = None
+        self._last = 0.0
+        # The throughput: the counters of the last reading, and the rates worked out from them.
+        self._rates = live.Rates()
+        log.info("edgeos backend: %s, read-only; the only commands it may send are on its allow-list", self.host)
+
+
+    # --- the read side -----------------------------------------------------------------------------------------
+
+    async def _ask(self):
+        """One SSH session, and one reading."""
+        async with self.pins.ssh(self.host, self.port, username=self.user,
+                                  client_keys=[self.key], agent_path=None,
+                                  connect_timeout=SSH_TIMEOUT, login_timeout=SSH_TIMEOUT) as conn:
+            async with Cli(conn) as cli:
+                return await EdgeOS(cli).read()
+
+    @property
+    def read_only(self):
+        """This backend never changes the router."""
+        return True
+
+    def apply(self, system_cfg):
+        """Read-only: the controller's config is not applied, and the log says so. True, as for the other
+        read-only backends (linuxbridge, snmp): the controller is told its config is taken, so it does not
+        send it again and again; the router is left as it is."""
+        log.info("edgeos: the controller's config was not applied to %s: this backend is read-only", self.host)
+        return True
+
+    def read(self):
+        """The reading, taken now. Raises OSError or EdgeError when the router does not answer."""
+        try:
+            answers, files = asyncio.run(asyncio.wait_for(self._ask(), READ_TIMEOUT))
+        except asyncssh.Error as exc:
+            raise ConnectionError(str(exc) or type(exc).__name__) from None
+        except (OSError, TimeoutError) as exc:
+            raise ConnectionError(str(exc) or type(exc).__name__) from None
+        return build(answers, files)
+
+    def tick(self):
+        """Refresh the reading, at most every READ_EVERY seconds. Must not raise."""
+        now = time.time()
+        if now - self._last < READ_EVERY:
+            return
+        self._last = now
+        try:
+            self._reading = self.read()
+            self._error = None
+            if self._failing_since:
+                log.info("edgeos: reads of %s work again after %d s", self.host, int(now - self._failing_since))
+            self._failing_since, self._warned = 0, False
+            # The throughput, from this reading and the one before it.
+            self._rates.apply(self._reading, now)
+        except Exception as exc:
+            self._error = str(exc) or type(exc).__name__
+            self._failing_since = self._failing_since or now
+            if now - self._failing_since < STALE_MAX:
+                log.info("edgeos: reading of %s failed (%s); the last one is kept", self.host, self._error)
+            elif not self._warned:
+                self._warned = True
+                log.info("WARNING: reads of %s have failed for %d s (%s): not informing until one works, so the "
+                         "controller shows the router disconnected", self.host, int(now - self._failing_since),
+                         self._error)
+
+    def table(self):
+        """The port table, in the shape the agent expects of a switch: one dict per UniFi port.
+
+        The gateway's own port_table is in gateway_payload(); this is the same ports as the agent's rate
+        bookkeeping expects.
+        """
+        reading = self._reading or {}
+        clients = _clients(reading)
+        rows = []
+        for entry in port_table(reading, clients):
+            rows.append({
+                "port_idx": entry["port_idx"],
+                "name": entry["name"],
+                "up": entry["up"],
+                "enable": entry["enable"],
+                "speed": entry["speed"],
+                "media": entry["media"],
+                "full_duplex": entry["full_duplex"],
+                "is_uplink": entry["is_uplink"],
+                "mac": entry["mac"],
+                "rx_bytes": entry["rx_bytes"],
+                "tx_bytes": entry["tx_bytes"],
+                "rx_packets": entry["rx_packets"],
+                "tx_packets": entry["tx_packets"],
+                "rx_errors": entry["rx_errors"],
+                "tx_errors": entry["tx_errors"],
+                "rx_dropped": entry["rx_dropped"],
+                "tx_dropped": entry["tx_dropped"],
+                "rx_multicast": entry["rx_multicast"],
+                "mac_table": entry.get("mac_table", []),
+                "mac_table_count": len(entry.get("mac_table", [])),
+            })
+        return rows
+
+    def system(self):
+        """{uptime, cpu, mem_total, mem_used}: what the router reports."""
+        reading = self._reading or {}
+        memory = reading.get("memory") or {}
+        out = {}
+        if reading.get("uptime"):
+            out["uptime"] = reading["uptime"]
+        if memory.get("total"):
+            out["mem_total"] = memory["total"]
+            out["mem_used"] = memory["used"]
+        # No CPU percentage: EdgeOS has no command that gives one, and the agent must not invent one.
+        return out
+
+    def lldp(self):
+        """No LLDP neighbours: the EdgeRouter does not run LLDP, and nothing in the captures offers any."""
+        return []
+
+    def environment(self):
+        """The temperature, if this device has a sensor, and the fan.
+
+        The EdgeRouter Lite has no thermal zone: the capture of the read is the shell's error, so
+        there is no temperature to report. The claim comes from the reading, not from a constant.
+        """
+        reading = self._reading or {}
+        temperature = reading.get("temperature")
+        return {"general_temperature": temperature, "has_fan": False,
+                "has_temperature": temperature is not None,
+                "overheating": False}
+
+    def offline(self):
+        """True while the router has been unreachable for so long that its last reading would be a lie: the agent
+        then stops informing, and the controller shows the gateway disconnected, as it would a real one. The same
+        rule as polled.PolledBackend.offline(): the last reading is reported for STALE_MAX seconds, and never when
+        there was no good one."""
+        return bool(self._failing_since) and (not self._reading or time.time() - self._failing_since >= STALE_MAX)
+
+    def problem(self):
+        """Why the agent cannot do its job right now, or None."""
+        if self.offline():
+            return f"{self.host} unreachable for {int(time.time() - self._failing_since)} s: not informing"
+        return self._error
+
+    # --- the adoption flow ---------------------------------------------------------------------------------------
+
+
+    def gateway_payload(self, state, ip, inform_url):
+        """The whole inform payload of a UniFi gateway. The agent uses it in place of its own.
+
+        The agent lays its own fields over this one (the MAC it is known by, the inform URL, the
+        cfgversion), so what is built here is the device's half: the network table, the routes, the
+        leases, the udapi version the controller reads to decide what to send.
+
+        None when the router has not been read yet: the agent then sends the identity fields only,
+        and the controller shows the device as pending.
+        """
+        reading = self._reading or {}
+        if not reading:
+            return None
+        state = dict(state)
+        # The inform's own clock. The agent's state does not carry one, so it is taken here.
+        state["now"] = int(time.time())
+        return gateway_payload(reading, state, ip, inform_url, self.hostname, self._rates.rates)

@@ -1,0 +1,12 @@
+$ show hardware cpu
+Architecture:          mips64
+Byte Order:            Big Endian
+CPU(s):                2
+On-line CPU(s) list:   0,1
+Thread(s) per core:    1
+Core(s) per socket:    2
+Socket(s):             1
+BogoMIPS:              1000.00
+L1d cache:             16K
+L1i cache:             32K
+L2 cache:              128K
