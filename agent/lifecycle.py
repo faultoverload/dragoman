@@ -144,8 +144,21 @@ class ConfigApply:
         return self.state.get("pending_cfg") or None
 
     def due(self, version, now=None):
-        """Whether to apply a pushed config with this cfgversion now."""
+        """Whether to apply a pushed config with this cfgversion now.
+
+        A version the agent already applied is not due again: the controller sends the config it has not seen
+        confirmed with every answer, so without this check a config that was applied would be pushed over and over.
+
+        If a different config is owed at that moment (v2 was refused, and the controller then sends v1 again, the one
+        that is applied), the controller has gone back to what the device has: the failed config is no longer owed, so
+        it is dropped here and the device stops reporting it in `commit_errors`. A failed config is still tried again
+        when its own pause is over.
+        """
         p = self.pending
+        if version and self.state.get("cfgversion") == version:
+            if p and p.get("cfgversion") != version:
+                self.state.pop("pending_cfg", None)
+            return False
         if not p or p.get("cfgversion") != version:
             return True
         return (time.time() if now is None else now) >= p.get("next_try", 0)
