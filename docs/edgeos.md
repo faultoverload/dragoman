@@ -365,6 +365,31 @@ The kinds that are **numbered** are the firewall rules, the NAT rules and the po
 kinds that are **named** — a network (its VLAN id), a DHCP scope, a static mapping, a static route —
 have a number that is not the agent's, so for them the tag in the description is what owns them.
 
+**The push is checked against what is on the router.** An EdgeOS `set` on an object that is there already does not make
+a new one, it changes the existing one, so marking the agent's own new objects is not enough. Before the push the agent
+reads the router's configuration once (the same reading the drift check and the guard use), and a change is dropped
+when it would write over an object that is not the agent's:
+
+  * a **network** whose `vif N` is on the router already without the tag (the operator's `vif 20`, described
+    `Personal`, keeps its description and its address);
+  * a **DHCP scope** for a subnet that already has a scope in another shared network (a second scope for the same
+    subnet is not valid), and, with it, its static mappings; a **static mapping** whose MAC address or IP address is
+    mapped already;
+  * a **firewall rule, NAT rule or port forward** whose number is in the agent's range but is on the router without the
+    tag. For the firewall and the port forwards this refuses the whole feature (a rule set with a rule missing is not the
+    controller's), for the others only the change.
+
+The refusal says what is there and why it was not written over (`kind: foreign` in the push's report). The agent's own
+objects (the tag) are written again as before. Static routes are not covered: EdgeOS gives a route no description to tag,
+so the agent cannot tell its own from one made by hand (open; see the rollout, stage 3).
+
+**A push is made only against a router that was read.** If the configuration cannot be read or parsed, nothing
+can be compared with it: the ownership check above, the drift check and the management guard (which holds the management
+network's DHCP scope and the address the agent's session runs over) would all find nothing and let the push through. So
+with `EDGEOS_APPLY=1` the push is **held** (`last_push["unreadable"]`, and the log says why) when the configuration was
+not read, or when it does not show the management network (`eth1`). The dry run still reports what it would do, and
+says the checks against the router were not made.
+
 ### The revert flow, and its three checks
 
 **What the router's revert really is (read off a real EdgeOS 3.0.1 router on 2026-12-29, `PROVEN-ON-HARDWARE` for

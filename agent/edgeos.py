@@ -858,32 +858,6 @@ class EdgeOSBackend(Backend):
         self._hold_management(current)
         return current
 
-    def _learn_management(self):
-        """Learn this router's management address, if it is not known yet.
-
-        The address is read off the router's own configuration, so the guard follows the device. The
-        read is skipped when the guard already knows the address: the router is not read twice for
-        the same fact.
-
-        A router that does not answer leaves the guard as it was: the other refusals still stand.
-        """
-        if self.guard.mgmt_address:
-            return self.guard.mgmt_address
-        try:
-            answers, _files = asyncio.run(self._ask())
-        except Exception as exc:                       # noqa: BLE001 - the push must not break
-            log.info("edgeos: the configuration of %s could not be read (%s); the management address "
-                     "is not known", self.host, exc)
-            return None
-        try:
-            current = seed.seed(answers["show configuration"])
-        except Exception as exc:                       # noqa: BLE001 - the push must not break
-            log.info("edgeos: the configuration of %s could not be parsed (%s); the management address "
-                     "is not known", self.host, exc)
-            return None
-        self._hold_management(current)
-        return self.guard.mgmt_address
-
     def _hold_management(self, current):
         """Tell this router's guard which network is the management network.
 
@@ -1091,9 +1065,10 @@ class EdgeOSBackend(Backend):
         # The guard must know this router's management address before it judges the config: the
         # address is read off the router's own configuration, and without it the guard cannot tell a
         # config that moves the management network from one that keeps it.
-        self._learn_management()
+        current = self.read_config()
+        self._hold_management(current)
         try:
-            result = translate_.translate(config, env, self.guard)
+            result = translate_.translate(config, env, self.guard, running=current)
         except Exception as exc:                      # noqa: BLE001 - the push must not break the agent
             log.info("edgeos: the controller's config could not be translated (%s); nothing was sent to %s",
                      exc, self.host)
@@ -1101,6 +1076,16 @@ class EdgeOSBackend(Backend):
             return False
         changes = result["changes"]
         refused = result["refused"]
+        # A push is made only against a router whose configuration was read: what is on it is what the ownership
+        # check, the drift check and the management guard compare the push with. Without it none of them can say
+        # no, and "nothing was found" would read as "nothing is in the way".
+        if result["features"]["apply"]:
+            unreadable = self._unchecked(current)
+            if unreadable:
+                log.info("edgeos: the push was held (%s); nothing was sent to %s", unreadable, self.host)
+                self.last_push = {"sent": False, "held": True, "unreadable": True, "reason": unreadable,
+                                  "refused": refused}
+                return False
         for item in refused:
             log.info("edgeos: %s was not pushed: %s", item["feature"], item["reason"])
         for item in result.get("skipped") or []:
@@ -1113,6 +1098,7 @@ class EdgeOSBackend(Backend):
             self.last_push = {"sent": False, "dry_run": True, "changes": [c.as_dict() for c in changes],
                               "refused": refused, "features": result["features"],
                               "unsupported": result["unsupported"], "skipped": result.get("skipped") or [],
+                              "unchecked": self._unchecked(current),
                               "reason": "the write path is off: nothing was sent"}
             return True
         if not changes:
@@ -1127,7 +1113,7 @@ class EdgeOSBackend(Backend):
         # The drift check: a change somebody made by hand to an object the agent owns holds the
         # push, unless the operator overrode it.
         try:
-            differences = translate_.diff(changes, self._owned_objects())
+            differences = translate_.diff(changes, self._owned_objects(current))
             translate_.check_drift(differences, override)
         except Exception as exc:                      # noqa: BLE001 - a held push is not a crash
             log.info("edgeos: the push was held (%s); nothing was sent to %s", exc, self.host)
@@ -1211,7 +1197,22 @@ class EdgeOSBackend(Backend):
                 return route["via"]
         return None
 
-    def _owned_objects(self):
+    def _unchecked(self, current):
+        """Why a push cannot be checked against the router, or None when it can.
+
+        Two things must be known: the router's configuration (it was read and parsed), and its management network
+        (the guard cannot hold the management DHCP scope, or the address the agent's session runs over, without it).
+        """
+        if current is None:
+            return (f"the configuration of {self.host} could not be read or parsed, so the push cannot be checked "
+                    f"against what is on the router: the objects that are not the agent's, the drift of the "
+                    f"agent's own, and the management network the guard protects")
+        if not self.guard.mgmt_subnet:
+            return (f"the management network of {self.host} ({guard.MGMT_INTERFACE}) was not found in its "
+                    f"configuration, so the guard cannot hold its DHCP scope or its address: nothing is sent")
+        return None
+
+    def _owned_objects(self, current=None):
         """The agent's own objects as they are on the router now.
 
         Only the objects the agent owns are returned: the router's own rules are never in this
@@ -1222,9 +1223,11 @@ class EdgeOSBackend(Backend):
         fields compared are the ones the translator renders, so a difference in another field does
         not hold the push.
         """
-        current = self.read_config()
-        if not current:
-            return []
+        current = current if current is not None else self.read_config()
+        if current is None:
+            # Not "no objects": an unreadable router has objects the push has not seen, and a drift check that
+            # finds none would pass.
+            raise RuntimeError("the router's configuration could not be read, so its drift cannot be checked")
         objects = []
         for ruleset in (current.get("firewall") or {}).get("rulesets") or []:
             for rule in ruleset.get("rules") or []:

@@ -651,9 +651,117 @@ TRANSLATORS = {
 }
 
 
+
+# --- what is on the router already ---------------------------------------------------------------------------
+
+# The features whose changes are written together or not at all: a firewall with a rule missing is not the
+# controller's policy, and a port forward list with one missing is not either.
+WHOLE_FEATURES = ("firewall", "port_forwards")
+
+
+def _running_index(running):
+    """What the router has now, as the lookups the checks need, from the seed (agent/edgeos_seed.py)."""
+    vifs = {}
+    for name, record in ((running or {}).get("interfaces") or {}).items():
+        for vif in record.get("vlans") or []:
+            vifs[(name, str(vif.get("vlan")))] = vif.get("description") or ""
+    scopes = list((running or {}).get("dhcp") or [])
+    rules = {}
+    for ruleset in ((running or {}).get("firewall") or {}).get("rulesets") or []:
+        for rule in ruleset.get("rules") or []:
+            rules[("firewall_rule", ruleset.get("name"), str(rule.get("number")))] = rule.get("description") or ""
+    for rule in (running or {}).get("nat") or []:
+        rules[("nat_rule", None, str(rule.get("number")))] = rule.get("description") or ""
+    for rule in ((running or {}).get("port_forwards") or {}).get("rules") or []:
+        rules[("port_forward", None, str(rule.get("number")))] = rule.get("description") or ""
+    return vifs, scopes, rules
+
+
+def _conflict(change, vifs, scopes, rules):
+    """Why a change would write over something on the router that is not the agent's, or None.
+
+    The agent writes an object it owns (agent/edgeos_own.py: its tag in the description, its number range, its pool
+    name) and nothing else. A `set` on an object that is there already does not make a new one: it changes the
+    existing one, so a vif the operator made by hand would get the agent's description and address, and a second
+    scope for the same subnet would make the DHCP server refuse its configuration.
+    """
+    path = change.path
+    if change.kind == "network":
+        interface, vlan = path[1][1], path[2][1]
+        existing = vifs.get((interface, str(vlan)))
+        if existing is not None and not own.tagged(existing):
+            return (f"{interface} vif {vlan} is on the router already ({existing or 'no description'!r}) and is not "
+                    f"the agent's, so the agent does not rewrite it")
+    elif change.kind == "dhcp_scope":
+        pool, subnet = path[2][1], path[3][1]
+        for scope in scopes:
+            if scope.get("subnet") == subnet and scope.get("pool") != pool:
+                return (f"the router has a DHCP scope for {subnet} already (in {scope.get('pool')!r}), and a second "
+                        f"scope for the same subnet is not written")
+    elif change.kind == "dhcp_mapping":
+        pool, name = path[2][1], path[4][1]
+        mac, address = change.fields.get("mac-address"), change.fields.get("ip-address")
+        for scope in scopes:
+            for mapping in scope.get("static_mappings") or []:
+                if scope.get("pool") == pool and mapping.get("name") == name:
+                    continue
+                if (mac and str(mapping.get("mac") or "").lower() == mac) or (address and mapping.get("ip") == address):
+                    return (f"the router has a static mapping for {mac or address} already ({mapping.get('name')!r} "
+                            f"in {scope.get('pool')!r}), and a second one is not written")
+    elif change.kind in own.NUMBERED_KINDS or change.kind == "nat":
+        kind = "nat_rule" if change.kind == "nat" else change.kind
+        ruleset = path[1][1] if kind == "firewall_rule" else None
+        existing = rules.get((kind, ruleset, str(change.number)))
+        if existing is not None and not own.tagged(existing):
+            where = f" in {ruleset}" if ruleset else ""
+            return (f"rule {change.number}{where} is on the router already ({existing or 'no description'!r}) and is "
+                    f"not the agent's (it carries no {own.TAG!r} tag), so the agent does not write over it")
+    return None
+
+
+def protect_existing(changes, running):
+    """The changes that do not write over an object on the router that is not the agent's, and the refusals.
+
+    `running` is the seed of the router's configuration. A change with a conflict is dropped, with the changes that
+    are inside it (a scope's static mappings); for the features in WHOLE_FEATURES the whole feature is dropped, so a
+    firewall is never written with a rule missing. With `running` None the check is not made.
+    """
+    if running is None:
+        return list(changes), []
+    vifs, scopes, rules = _running_index(running)
+    conflicts = {}
+    for change in changes:
+        reason = _conflict(change, vifs, scopes, rules)
+        if reason:
+            conflicts[id(change)] = reason
+    if not conflicts:
+        return list(changes), []
+    kept, refused, dropped_features, dropped_paths = [], [], set(), []
+    for change in changes:
+        reason = conflicts.get(id(change))
+        if reason and any(change.path[:len(prefix)] == prefix for prefix in dropped_paths):
+            continue          # inside a scope that is held already: the scope's refusal says it
+        if reason and change.feature in WHOLE_FEATURES and change.feature not in dropped_features:
+            dropped_features.add(change.feature)
+            refused.append({"feature": change.feature, "kind": "foreign",
+                            "reason": f"{reason}; no {change.feature.replace('_', ' ')} are written, because the "
+                                      f"result would not be the controller's"})
+        elif reason and change.feature not in WHOLE_FEATURES:
+            dropped_paths.append(change.path)
+            refused.append({"feature": change.feature, "kind": "foreign", "reason": reason,
+                            "kind_of_change": change.kind, "number": change.number})
+    for change in changes:
+        if change.feature in dropped_features:
+            continue
+        if any(change.path[:len(prefix)] == prefix for prefix in dropped_paths):
+            continue
+        kept.append(change)
+    return kept, refused
+
+
 # --- the whole push ------------------------------------------------------------------------------------------
 
-def translate(config, env, ctx=None):
+def translate(config, env, ctx=None, running=None):
     """The whole translation: the changes, the refusals and the report.
 
     `config` is the controller's gateway config (the shape at the top of this module) and `env` the
@@ -670,6 +778,9 @@ def translate(config, env, ctx=None):
       * `features`: the flags: what was on, what was off, and whether the push is armed at all.
       * `unsupported`: the features EdgeOS cannot express, with their reasons.
       * `skipped`: the parts of the controller's config that are not written, with the reason for each.
+
+    `running` is the seed of the router's own configuration (agent/edgeos_seed.py), when the caller has read it: a
+    change that would write over an object on the router that is not the agent's is refused (protect_existing).
 
     Nothing is sent anywhere. The caller decides whether to send the changes (agent/edgeos_apply.py),
     and it does not send them unless the apply flag is on and at least one feature flag is on.
@@ -700,6 +811,9 @@ def translate(config, env, ctx=None):
         except (KeyError, TypeError, ValueError) as exc:
             refused.append({"feature": name, "reason": f"the config for this feature is not what the agent "
                                                         f"expects: {exc}", "kind": "refused"})
+    # What is on the router already: an object that is not the agent's is not written over.
+    changes, foreign = protect_existing(changes, running)
+    refused.extend(foreign)
     # The ownership check: only the agent's own objects may be written. Every change the translator
     # made carries the agent's own number and tag, so this holds; the check is here so that a change
     # from anywhere else cannot slip through.

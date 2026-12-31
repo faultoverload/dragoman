@@ -285,6 +285,13 @@ class BackendApplyTest(unittest.TestCase):
             self.opened.append(True)
             raise AssertionError("the write path opened a session while the flags were off")
 
+        def read_config(self):
+            """The router's configuration, as read: the capture the tests are built on."""
+            with open(os.path.join(os.path.dirname(__file__), "fixtures", "edgeos", "show-configuration.txt")) as fh:
+                current = edgeos.seed.seed(fh.read())
+            self._hold_management(current)
+            return current
+
     def test_nothing_is_sent_while_the_write_path_is_off(self):
         backend = self.Backend()
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -331,7 +338,7 @@ class BackendApplyTest(unittest.TestCase):
                 return {"changed": True, "confirmed": True, "saved": False, "checks": [],
                         "commands": [], "reason": "committed and confirmed"}
 
-        backend._owned_objects = lambda: []
+        backend._owned_objects = lambda current=None: []
         with mock.patch.dict(os.environ, {"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_NAT": "1"}, clear=False):
             with mock.patch.object(edgeos.apply_, "Applier", FakeApplier):
                 self.assertTrue(backend.apply(system_cfg()))

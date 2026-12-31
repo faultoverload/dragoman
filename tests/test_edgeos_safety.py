@@ -380,8 +380,14 @@ class AfterARevertTest(unittest.TestCase):
         def _write_session(self):
             raise AssertionError("no session is opened: the applier is faked")
 
-        def _owned_objects(self):
+        def _owned_objects(self, current=None):
             return []
+
+        def read_config(self):
+            with open(os.path.join(os.path.dirname(__file__), "fixtures", "edgeos", "show-configuration.txt")) as fh:
+                current = seed.seed(fh.read())
+            self._hold_management(current)
+            return current
 
         def _wan_gateway(self):
             return "198.18.1.254"
@@ -502,6 +508,195 @@ class AfterARevertTest(unittest.TestCase):
             with mock.patch.object(edgeos.apply_, "Applier", REAL_APPLIER):
                 self.assertFalse(backend.apply(self.cfg()))
         self.assertIn("host name", backend.last_push["reason"])
+
+
+CAPTURE = os.path.join(os.path.dirname(__file__), "fixtures", "edgeos", "show-configuration.txt")
+
+
+def running_config():
+    """The router's configuration as the seed reads it: the capture the tests are built on (it has a `vif 20`
+    described `Personal`, a DHCP scope for 198.18.2.0/25 in `LAN`, and a NAT rule 5000 the operator made)."""
+    with open(CAPTURE) as fh:
+        return seed.seed(fh.read())
+
+
+NETWORKS = {"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_NETWORKS": "1"}
+DHCP = {"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_DHCP": "1"}
+NAT = {"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_NAT": "1"}
+
+
+class ExistingObjectsTest(unittest.TestCase):
+    """The agent writes the objects it owns, and does not write over the ones that are the router's."""
+
+    def test_a_vif_the_operator_made_is_not_rewritten(self):
+        result = translate.translate(write_tests.CONFIG, NETWORKS, running=running_config())
+        self.assertEqual(result["changes"], [])
+        self.assertEqual([item["feature"] for item in result["refused"]], ["networks"])
+        self.assertIn("eth1 vif 20", result["refused"][0]["reason"])
+        self.assertIn("Personal", result["refused"][0]["reason"])
+        self.assertEqual(result["refused"][0]["kind"], "foreign")
+
+    def test_without_the_check_the_same_config_does_rewrite_it(self):
+        # What the review found: with no router configuration to compare with, the vif's description is replaced.
+        result = translate.translate(write_tests.CONFIG, NETWORKS)
+        self.assertIn("set interfaces ethernet eth1 vif 20 description 'dragoman: Personal'",
+                      translate.commands_of(result["changes"]))
+
+    def test_the_agents_own_vif_is_written_again(self):
+        running = running_config()
+        running["interfaces"]["eth1"]["vlans"][0]["description"] = "dragoman: Personal"
+        result = translate.translate(write_tests.CONFIG, NETWORKS, running=running)
+        self.assertEqual(result["refused"], [])
+        self.assertTrue(translate.commands_of(result["changes"]))
+
+    def test_a_second_scope_for_the_same_subnet_is_not_written_and_neither_are_its_mappings(self):
+        result = translate.translate(write_tests.CONFIG, DHCP, running=running_config())
+        self.assertEqual(result["changes"], [])
+        self.assertEqual([item["feature"] for item in result["refused"]], ["dhcp"])
+        self.assertIn("198.18.2.0/25", result["refused"][0]["reason"])
+        self.assertIn("'LAN'", result["refused"][0]["reason"])
+
+    def test_another_network_is_still_written_when_one_is_held(self):
+        config = copy.deepcopy(write_tests.CONFIG)
+        config["networks"].append({"name": "Cameras", "vlan": 90, "ip_subnet": "198.18.9.2/25", "interface": "eth1",
+                                   "dhcpd_enabled": True, "dhcpd_start": "198.18.9.10", "dhcpd_stop": "198.18.9.75"})
+        result = translate.translate(config, {**NETWORKS, "EDGEOS_FEATURE_DHCP": "1"}, running=running_config())
+        self.assertEqual({c.kind for c in result["changes"]}, {"network", "dhcp_scope"})
+        self.assertTrue(all("vlan90" in c.path[2][1] or c.number == "90" for c in result["changes"]),
+                        [c.number for c in result["changes"]])
+        self.assertEqual(len(result["refused"]), 2)
+
+    def test_a_static_mapping_that_is_on_the_router_already_is_not_written_again(self):
+        running = running_config()
+        mapping = next(m for scope in running["dhcp"] for m in scope["static_mappings"])
+        config = copy.deepcopy(write_tests.CONFIG)
+        config["networks"] = [{"name": "Cameras", "vlan": 90, "ip_subnet": "198.18.9.2/25", "interface": "eth1",
+                               "dhcpd_enabled": True, "dhcpd_start": "198.18.9.10", "dhcpd_stop": "198.18.9.75",
+                               "dhcpd_static_mappings": [{"name": "Door", "ip": "198.18.9.20", "mac": mapping["mac"]}]}]
+        result = translate.translate(config, DHCP, running=running)
+        self.assertEqual([c.kind for c in result["changes"]], ["dhcp_scope"])
+        self.assertIn(mapping["mac"], result["refused"][0]["reason"])
+
+    def test_a_firewall_rule_numbered_like_the_agents_that_is_not_its_own_refuses_the_firewall(self):
+        running = running_config()
+        wan_in = next(r for r in running["firewall"]["rulesets"] if r["name"] == "WAN_IN")
+        wan_in["rules"].append({"number": "5001", "description": "mine"})
+        result = translate.translate(parsed(udapi()), FIREWALL, running=running)
+        self.assertEqual(result["changes"], [], "one rule cannot be written: no rule is")
+        self.assertEqual([item["feature"] for item in result["refused"]], ["firewall"])
+        self.assertIn("rule 5001 in WAN_IN", result["refused"][0]["reason"])
+
+    def test_the_agents_own_firewall_rules_are_written_again(self):
+        running = running_config()
+        wan_in = next(r for r in running["firewall"]["rulesets"] if r["name"] == "WAN_IN")
+        wan_in["rules"].append({"number": "5001", "description": "dragoman: [WAN_IN]Block Invalid Traffic"})
+        result = translate.translate(parsed(udapi()), FIREWALL, running=running)
+        self.assertEqual(result["refused"], [])
+        self.assertTrue(result["changes"])
+
+    def test_a_port_forward_that_is_not_the_agents_refuses_the_port_forwards(self):
+        running = running_config()
+        running["port_forwards"]["rules"].append({"number": "5201", "description": "mine"})
+        data = udapi()
+        for index, port in enumerate(("80", "443")):
+            data["firewall/nat"].append(PortForwardTest.wan_forward(PortForwardTest(), id=20 + index,
+                                                                    description=f"web {port}",
+                                                                    destination={"port": port},
+                                                                    translation={"address": "192.0.2.7", "port": port}))
+        result = translate.translate(parsed(data), FORWARDS, running=running)
+        self.assertEqual(result["changes"], [])
+        self.assertIn("rule 5201", result["refused"][0]["reason"])
+
+    def test_a_nat_rule_that_is_not_the_agents_is_not_written_over(self):
+        running = running_config()
+        running["nat"].append({"number": "5100", "description": "mine", "type": "masquerade"})
+        result = translate.translate(write_tests.CONFIG, NAT, running=running)
+        self.assertEqual(result["changes"], [])
+        self.assertIn("rule 5100", result["refused"][0]["reason"])
+
+    def test_the_operators_nat_rule_5000_is_not_in_the_way_of_the_agents_5100(self):
+        result = translate.translate(write_tests.CONFIG, NAT, running=running_config())
+        self.assertEqual(result["refused"], [])
+        self.assertIn("set service nat rule 5100 type 'masquerade'", translate.commands_of(result["changes"]))
+
+
+class UnreadableRouterTest(AfterARevertTest):
+    """A push is made against a router whose configuration was read, and not otherwise."""
+
+    ENV = {"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_FIREWALL": "1"}
+
+    class Unreadable(AfterARevertTest.Backend):
+        def read_config(self):
+            return None
+
+    class NoManagement(AfterARevertTest.Backend):
+        def read_config(self):
+            with open(CAPTURE) as fh:
+                current = seed.seed(fh.read().replace("address 198.18.1.", "address 198.18.9."))
+            current["networks"] = [n for n in current["networks"] if n["name"] != "eth1" or n.get("vlan") is not None]
+            self._hold_management(current)
+            return current
+
+    def test_a_push_is_not_sent_when_the_configuration_cannot_be_read(self):
+        backend = self.Unreadable(self.tmp.name)
+        self.outcomes.append(self.CONFIRMED)
+        self.assertFalse(self.push(backend, self.cfg()))
+        self.assertEqual(self.sent, [])
+        self.assertTrue(backend.last_push["held"])
+        self.assertTrue(backend.last_push["unreadable"])
+        self.assertIn("could not be read or parsed", backend.last_push["reason"])
+
+    def test_nor_when_the_management_network_is_not_in_it(self):
+        backend = self.NoManagement(self.tmp.name)
+        self.outcomes.append(self.CONFIRMED)
+        self.assertFalse(self.push(backend, self.cfg()))
+        self.assertEqual(self.sent, [])
+        self.assertIn("management network", backend.last_push["reason"])
+        self.assertIn("eth1", backend.last_push["reason"])
+
+    def test_the_dry_run_still_says_what_it_would_do_with_an_unreadable_router(self):
+        backend = self.Unreadable(self.tmp.name)
+        with mock.patch.dict(os.environ, {"EDGEOS_FEATURE_FIREWALL": "1"}, clear=False):
+            os.environ.pop("EDGEOS_APPLY", None)
+            self.assertTrue(backend.apply(self.cfg()))
+        self.assertTrue(backend.last_push["dry_run"])
+        self.assertIn("could not be read or parsed", backend.last_push["unchecked"])
+        self.assertEqual(self.sent, [])
+
+    def test_the_drift_check_does_not_pass_on_an_unreadable_router(self):
+        backend = self.Unreadable(self.tmp.name)
+        with self.assertRaises(RuntimeError):
+            edgeos.EdgeOSBackend._owned_objects(backend, None)
+
+    def test_a_readable_router_is_read_once_for_the_whole_push(self):
+        reads = []
+
+        class Counting(AfterARevertTest.Backend):
+            def read_config(inner):
+                reads.append(True)
+                return super().read_config()
+
+            def _owned_objects(inner, current=None):
+                assert current is not None, "the drift check must use the configuration the push was checked with"
+                return []
+
+        self.outcomes.append(self.CONFIRMED)
+        self.assertTrue(self.push(Counting(self.tmp.name), self.cfg()))
+        self.assertEqual(len(reads), 1)
+
+    def test_what_is_on_the_router_is_what_the_push_is_checked_against(self):
+        class Crowded(AfterARevertTest.Backend):
+            def read_config(inner):
+                current = super().read_config()
+                wan_in = next(r for r in current["firewall"]["rulesets"] if r["name"] == "WAN_IN")
+                wan_in["rules"].append({"number": "5000", "description": "hand made"})
+                return current
+
+        backend = Crowded(self.tmp.name)
+        self.outcomes.append(self.CONFIRMED)
+        self.assertTrue(self.push(backend, self.cfg()))          # nothing to write: the firewall was refused
+        self.assertEqual(self.sent, [])
+        self.assertIn("rule 5000 in WAN_IN", " ".join(r["reason"] for r in backend.last_push["refused"]))
 
 
 class ParserTest(unittest.TestCase):
