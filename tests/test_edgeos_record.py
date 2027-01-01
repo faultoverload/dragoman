@@ -623,6 +623,36 @@ class PlannedPushTest(safety.PushFixture):
         self.assertIn("set protocols static route '198.19.0.0/24' next-hop '198.18.1.2' distance '7'", self.sent[0])
         self.assertEqual(backend.record.get("static_route", "", KEY)["distance"], "7")
 
+    def test_both_hops_of_a_network_dropped_together_send_one_delete_of_the_route(self):
+        # Two hops are two deletes of the same route ("delete protocols static route N"); the second would delete what is
+        # already gone, which the router refuses, and the whole push would be refused each time.
+        both = [ROUTE[0], {**ROUTE[0], "nextHop": "198.18.1.3", "distance": 10}]
+        router = router_with(both)
+        backend = self.backend(router, after=router_with([]), written=router)
+        backend.record.replace(list(plan_.FEATURE), [o for o in plan_.router_objects(router) if o["kind"] == "static_route"
+                                                     and o["fields"].get("destination") == "198.19.0.0/24"])
+        self.outcomes.append(self.CONFIRMED)
+        self.assertTrue(self.push(backend, config_text([])))
+        self.assertEqual(self.sent, [["delete protocols static route 198.19.0.0/24"]])
+        self.assertEqual(len(backend.last_push["deletes"]), 2, "both routes are gone from the record")
+        self.assertFalse(backend.record.has("static_route", "", KEY))
+        self.assertFalse(backend.record.has("static_route", "", "198.19.0.0/24 198.18.1.3"))
+
+    def test_a_push_with_two_deletes_of_one_route_that_the_router_reverted_is_held_as_the_same_push(self):
+        # The digest of what is held is the digest of what was sent: the route is deleted once, so it is counted once.
+        both = [ROUTE[0], {**ROUTE[0], "nextHop": "198.18.1.3", "distance": 10}]
+        router = router_with(both)
+        backend = self.backend(router, written=router)                 # the router went back to what it had
+        backend.record.replace(list(plan_.FEATURE), [o for o in plan_.router_objects(router) if o["kind"] == "static_route"
+                                                     and o["fields"].get("destination") == "198.19.0.0/24"])
+        self.outcomes.append(apply_.OutcomeUnknown("the connection was lost before the answer"))
+        self.assertIsNone(self.push(backend, config_text([])))
+        with self.after_the_window():                  # settled: it did not take, and the same commands are held
+            self.assertFalse(self.push(backend, config_text([])))
+            self.assertFalse(self.push(backend, config_text([])))
+        self.assertEqual(len(self.sent), 1, "the same commands are not sent again")
+        self.assertTrue(backend.last_push["reverted"])
+
     def test_a_route_moved_to_another_hop_is_one_commit_of_a_set_and_a_delete_of_that_hop(self):
         moved = [{**ROUTE[0], "nextHop": "198.18.1.3"}]
         router = router_with(ROUTE)

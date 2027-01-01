@@ -310,6 +310,17 @@ class BeforeTheChangeTest(unittest.TestCase):
         self.assertEqual(len([c for c in before if c.startswith("host")]), 1)
         self.assertEqual(len([c for c in asked[arm:] if c.startswith("host")]), 1)
 
+    def test_a_delete_that_two_paths_give_is_sent_once(self):
+        # Two hops of one network dropped together both become "delete protocols static route N": the second would
+        # delete what is already gone, and the router refuses that.
+        asked = []
+        path = ("protocols", "static", ("route", "198.19.0.0/24"))
+        applier = apply_.Applier(self._factory(self.GOOD, asked), gateway="198.18.1.254")
+        asyncio.run(applier.apply([], deletes=[path, path, ("protocols", "static", ("route", "198.19.1.0/24"))]))
+        script = next(c for c in asked if "cw begin" in c)
+        self.assertEqual(script.count("cw delete protocols static route 198.19.0.0/24"), 1)
+        self.assertEqual(script.count("cw delete protocols static route 198.19.1.0/24"), 1)
+
     def test_the_lookup_is_of_a_name_that_is_not_local(self):
         asked = []
         applier = apply_.Applier(self._factory(self.GOOD, asked), gateway="198.18.1.254")
@@ -367,7 +378,9 @@ class PushFixture(unittest.TestCase):
 
             async def apply(inner, changes, deletes=(), journal=None):
                 commands = [c for change in changes for c in change.commands]
-                commands += [apply_.delete_command(path) for path in deletes]
+                for path in deletes:                        # as the real applier: each delete once
+                    if apply_.delete_command(path) not in commands:
+                        commands.append(apply_.delete_command(path))
                 if journal is not None:
                     journal.begin(commands, 5)
                 self.sent.append(commands)

@@ -3,8 +3,9 @@
 > **Read-only by default, and a starting point.** It shows the router in the UniFi controller. It read one
 > real EdgeRouter Lite 3-Port (EdgeOS v3.0.1) over SSH on 2026-12-24 with read-only commands, and has since run
 > read-only against a real UniFi Network 10.6.111 controller, where the router shows as a gateway. A **write path**
-> exists, behind `EDGEOS_APPLY=1` and a feature flag (static routes only so far), both off by default; **it has not been
-> run against a real router through the agent yet** (see "The honest state").
+> exists, behind `EDGEOS_APPLY=1` and a feature flag (static routes only so far), both off by default. **It has been
+> run against a real router through the agent, for static routes**: the revert, a dry run, a push, a removal, a main and
+> a backup hop, and a route made in a real UniFi controller, on 2027-01-01 (see "The honest state").
 
 `DEVICE_BACKEND=edgeos` reads an Ubiquiti EdgeRouter over SSH and builds the inform payload of a UniFi gateway
 (the Gateway Lite, `UXG`). It is a gateway and not a switch: the agent tells the controller about its interfaces,
@@ -453,10 +454,12 @@ empty):
 - The verification has a clock. No further attempt is made, and no confirm is sent, when less than 45 seconds of the
   revert window is left.
 
-**Proven on hardware (2026-12-30):** the arming and the confirm (above). **Still unproven:** that the `at` job really
-fires and the router comes back on its saved configuration, and how long the reboot takes.
-`tools/edgeos-revert-test.py fire` (`docs/edgeos-rollout.md`, stage 1b, step 3) tests exactly this with a harmless
-change and a 2-minute timer, with you at the console.
+**Proven on hardware:** the arming and the confirm (2026-12-30), and the revert itself (2027-01-01): a change that was
+committed and not confirmed was undone by the router, which rebooted into its saved configuration about two minutes
+after the commit. The agent's own log of the outage, read from the production container during that test, shows its
+reads of the router failing from 05:01:54 UTC and working again at 05:04:43 UTC ("after 186 s"): **the WAN router is
+unreachable for about three minutes when a revert fires.** `tools/edgeos-revert-test.py arm` and `fire`
+(`docs/edgeos-rollout.md`, stage 1b) test this with a harmless change and a 2-minute timer.
 
 **The save is left to the operator.** The agent confirms the change and does not save it: an unsaved change does not
 survive a reboot, and the next push is refused until the running configuration is saved (above). The push's report
@@ -649,17 +652,42 @@ controller as a gateway (2026-12-30).
 - whether the controller shows three VLANs on one port the way it is expected to;
 - the router's own VPN, routing-protocol and WAN-failover capability: absent from the captures, so unmeasured.
 
-**PROVEN-IN-LAB, the write path** (against a recorded transcript and a fake SSH session, never a router): the translator
+**PROVEN-IN-LAB, the write path** (against a recorded transcript and a fake SSH session; what ran on the router is in the next part): the translator
 renders the EdgeOS command sets; the ownership model tells the agent's objects from the router's; the guard refuses
 each of the four lock-out changes; the apply step builds the commit-confirm transaction, runs the three checks,
 confirms only when they pass and leaves the save to the operator; the generated command sets parse back with the
 router's own parser; the controller's udapi document is read into the shape the translator takes; a config that was
 applied is not pushed again (`tests/test_edgeos_write.py`, `tests/test_edgeos_push.py`, `tests/test_edgeos_config.py`).
 
-**UNPROVEN-ON-HARDWARE, the write path:** everything. That the router accepts these commands, that the commit-confirm
-timer behaves as the vendor documents and reverts a change that cuts the agent off, and that the verification commands
-answer as they do in the transcripts. Nothing of it has been run against a router through the agent.
+**PROVEN-ON-HARDWARE, the write path, static routes only (2027-01-01, an EdgeRouter Lite on EdgeOS v3.0.1, through the
+agent's own code and then through the production container):**
+
+- the revert: an unconfirmed commit was undone by the router's own reboot into its saved configuration (above);
+- the dry run: the config the controller sent (`routes/static`, an empty list) against the real router with the feature
+  on and `EDGEOS_APPLY` off gave no change, no deletion, no drift and nothing refused;
+- a push of one route: armed, committed, the three checks passed, confirmed; the route was in the running configuration
+  and in `show ip route`; the agent's record had it; no revert job was left. Removed by the agent when the controller
+  dropped it;
+- the same from the production container (a read-only root filesystem, uid 1000, its own key and host-key pins), and
+  from a route made in a real UniFi Network 10.6.111 controller's own settings (`rest/routing`), which the running
+  agent received as a `setparam` and pushed within a minute;
+- a main and a backup hop of one network written in one commit; the backup dropped (only its hop went, the main
+  stayed); the main's distance changed (a delete of the hop and a set of it in one commit); the last hop dropped (the
+  route is deleted whole: EdgeOS refuses `delete ... next-hop H` when it leaves the route with no hop); two hops dropped
+  together (one delete);
+- the precheck: a push is refused while the router's saved configuration differs from its running one, with the
+  deletion planned, and goes after the operator has saved;
+- a transaction run with `sg vyattacfg` is accepted by a router whose configuration files belong to that group.
+
+The save after a push is the operator's. `vyatta-save-config.pl` asks for a password of a user who is not root; where
+that user may `sudo` without one, `sudo /opt/vyatta/sbin/vyatta-save-config.pl` does it over SSH, and the file's group
+(`vyattacfg`) and mode (664) are put back afterwards. The agent never saves.
+
+**UNPROVEN-ON-HARDWARE, the write path:** a connection lost in the middle of a real commit (the journal and the settle
+are proven against a fake session); a route changed by hand on the router, and `EDGEOS_OVERRIDE`; that the router
+accepts the commands of the features that are not written yet (they are not in this version); the router's
+configuration history (`rollback N`, `/config/archive/`).
 
 **NOT DONE:** the VyOS container check of the command sets' syntax (it needs Docker); the scratch-controller run of
-`tests/test_edgeos_controller.py` (it needs Docker and a throwaway controller); every stage of
-**[docs/edgeos-rollout.md](edgeos-rollout.md)** on a real router.
+`tests/test_edgeos_controller.py` (it needs Docker and a throwaway controller); the stages of
+**[docs/edgeos-rollout.md](edgeos-rollout.md)** for the features that are not written yet.

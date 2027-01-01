@@ -1234,7 +1234,10 @@ class EdgeOSBackend(Backend):
         if not gateway:
             log.info("edgeos: no default route's next hop was found on %s; the WAN ping is not part of the "
                      "verification", self.host)
-        commands = translate_.commands_of(changes) + [apply_.delete_command(d["path"]) for d in deletes]
+        commands = translate_.commands_of(changes)
+        for d in deletes:                              # as the applier sends them: each delete once
+            if apply_.delete_command(d["path"]) not in commands:
+                commands.append(apply_.delete_command(d["path"]))
         digest = record_.digest(commands)
         if digest in self._reverted:
             reason = ("these commands were sent before and the router went back to the configuration it had, "

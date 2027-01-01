@@ -1,10 +1,10 @@
 # EdgeOS: the staged rollout
 
-**Nothing in this runbook has been run against the real router through the agent.** Every command set the
-agent would send has only ever been checked against the captured output of an EdgeRouter Lite (the captures of
-2026-12-24) and against the project's own parser. No part of the write path has been run against a router
-that was answering. The read path has run against a real router and a real controller (docs/edgeos.md), the write
-path has not. Read every step below as "this is the order to do it in", not as "what happens".
+**Stages 1, 1b, 2 and 3 have been run on a real EdgeRouter Lite (EdgeOS v3.0.1) on 2027-01-01, through the agent's own
+code and then through the production container, for static routes.** The results are under each stage ("Run on the
+real router") and in the last section. What has not been run is listed there: a connection lost in the middle of a
+real commit, a route changed by hand, `EDGEOS_OVERRIDE`, and every feature that is not written yet. Read the stages of
+those as "this is the order to do it in", not as "what happens".
 
 The router this is written for is the network's only router and its WAN edge: a mistake takes the whole network
 offline, and a lock-out cannot be fixed from outside (the WAN is assumed unreachable). So the runbook is
@@ -139,7 +139,12 @@ With the serial console attached and the family told:
    `received` summary, and `ssh <router> 'host -W 5 a.root-servers.net 127.0.0.1'` must say `has address` (or the name you set in `EDGEOS_VERIFY_DNS_NAME`; not `localhost`, which the router answers without its resolver). (`nslookup` is
    not installed on EdgeOS, and the operational wrapper refuses `ping`.)
 
-Write the result into `docs/edgeos.md`, in "Still unproven on hardware". **Do not set `EDGEOS_APPLY=1` before steps 2
+**Run on the real router (2027-01-01):** steps 2 and 3 passed. `arm` showed the job file and then no job file and an
+empty `atq`. `fire` committed the harmless change and did not confirm: the router rebooted into its saved configuration
+about two minutes later, and the agent's own log counted its reads of the router failing for 186 s (05:01:54 to
+05:04:43 UTC), so plan for **about three minutes without the WAN** when a revert fires.
+
+Write the result into `docs/edgeos.md`, in "The honest state". **Do not set `EDGEOS_APPLY=1` before steps 2
 and 3 are done.** After a real push, **save by hand** before the next one: the agent confirms but does not save, and
 refuses the next push while the two differ.
 
@@ -169,6 +174,10 @@ users, the DHCP scope of the management VLAN, or a `0.0.0.0/0` route, it is refu
 anything is rendered, so a refused change never reaches the router at all.
 
 **Rollback:** none needed; nothing was sent.
+
+**Run on the real router (2027-01-01):** the config the controller had sent for the gateway (`routes/static`, an empty
+list) through the write path with the feature on and `EDGEOS_APPLY=0`, read against the real router: no change, no
+deletion, no drift, nothing refused, and nothing sent.
 
 ## Stage 3: the first real push — a static route
 
@@ -241,6 +250,25 @@ agent stops writing that kind of object, and the router's own object stays where
 deletes a foreign object; the ownership rule is what says which objects are the agent's, and for a static route it
 is the record, `edgeos-written.json`). To take the agent's routes off again, remove them in the controller first: the
 agent deletes what the controller no longer has, while the flag is on.
+
+**Run on the real router (2027-01-01), in this order:**
+
+1. One route written through the agent's own code: armed, committed, the three checks passed, confirmed. It was in the
+   running configuration and in `show ip route`, the record had it, and no revert job was left. After the operator's
+   save, the agent removed it when the controller no longer had it.
+2. The same from the production container (read-only root filesystem, uid 1000), with the route made in the UniFi
+   controller's own settings: the running agent received it within a minute and pushed it (`1 change(s) and 0
+   deletion(s) committed and confirmed`), and removed it after it was dropped there (`0 change(s) and 1 deletion(s`).
+   A drop made while the router's saved configuration differed from its running one was held with the reason, and went
+   after the save.
+3. A main and a backup hop of one network in one commit; the backup dropped (only its hop was deleted, the main
+   stayed); the main's distance changed (the hop deleted and set again in one commit); the last hop dropped (the route
+   deleted whole, because EdgeOS refuses `delete ... next-hop H` when it leaves a route with no hop); two hops dropped
+   together (one delete: the second would delete what is already gone).
+
+**The save is the operator's, and can be done over SSH** where the agent's router user may `sudo` without a password:
+`sudo /opt/vyatta/sbin/vyatta-save-config.pl`, then `sudo chgrp vyattacfg /config/config.boot` and `sudo chmod 664
+/config/config.boot` to put the file back as it was. The agent itself never saves.
 
 ## Later stages
 
@@ -424,20 +452,24 @@ router's configuration now differs from the seed, and the difference is the reco
 **EMULATED** (the project's harness, against no real device): the controller's own behaviour, which is
 replayed from a recorded controller rather than a real one.
 
-**UNPROVEN-ON-HARDWARE** (nothing has run it against the router or against a real controller):
+**PROVEN-ON-HARDWARE (2027-01-01, an EdgeRouter Lite on EdgeOS v3.0.1 and a real UniFi Network 10.6.111 controller),
+for static routes:** stages 1b, 2 and 3 as they are written above: the revert (an unconfirmed commit undone by the
+router's reboot into its saved configuration, about three minutes of WAN outage by the agent's own log), the dry
+run, a push with the three checks and the confirm, its removal, a main and a backup hop, the last hop, two hops
+dropped together, the precheck that refuses a push while the saved and the running configuration differ, a transaction
+run with `sg vyattacfg`, and a route made in the controller's own settings and pushed by the running agent in the
+production container. The shape of the controller's udapi document for the gateway was read from the running agent's
+`system_cfg.txt` (`routes/static` is a list; it was empty before the test).
 
-- **every step of this runbook.** No stage has been run against a real router through the agent: not the
-  seed, not the dry run, not one push, not one verify command, not one save;
-- that the router accepts the `set` commands the translator builds (each is checked by the router's own parser only when
-  a push runs), and that the `at` job fires and reboots the router into the saved configuration (stage 1b step 3).
-  The three verification commands and the `sg vyattacfg` script path were run on the real router on 2026-12-29;
-- that a whole transaction (arm, commit, confirm), which the agent runs with `sg vyattacfg`, is accepted by a router
-  whose configuration files belong to the `vyattacfg` group (a `begin`/`end` script was run as group `vyattacfg`;
-  no `commit` was);
+**UNPROVEN-ON-HARDWARE:**
+
+- a connection lost in the middle of a real commit (the journal and the settle are proven against a fake session);
+- a route changed by hand on the router, and `EDGEOS_OVERRIDE`;
+- every feature that is not written yet (DNS, DHCP, port forwards, NAT, the firewall, the VLANs): their stages are not
+  in this runbook yet;
 - the router's configuration history: the commit revisions, the `rollback N` list and the
   `/config/archive/` ring buffer are not in the captures and have not been seen on this router;
-- the controller's reaction to a UXG inform from a non-Ubiquiti device, and the shape of the udapi document
-  a real 10.6.x controller sends.
+- the controller's reaction to a UXG inform from a non-Ubiquiti device beyond what was seen.
 
 **NOT DONE**:
 

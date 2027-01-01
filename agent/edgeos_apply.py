@@ -467,7 +467,10 @@ class Applier:
         for change in changes:
             commands.extend(change.commands)
         for path in deletes:
-            commands.append(delete_command(path))
+            # Two hops dropped together are two deletes of one route: the second would delete what is already gone,
+            # and the router refuses that. Each delete is sent once.
+            if delete_command(path) not in commands:
+                commands.append(delete_command(path))
         # The write allow-list is enforced on what is sent: every line must be a `set` or `delete` of a part of the
         # configuration the agent may touch (agent/edgeos_access.py, WRITE_PATHS), whatever built it.
         outside = [command for command in commands if not access_.command_writable(command)]
