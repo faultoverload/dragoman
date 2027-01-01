@@ -26,6 +26,7 @@ PORT = r"\d+(?:/\d+){0,2}"
 STATES = {"FORWARDING": "forwarding", "FORWARD": "forwarding", "LEARNING": "learning", "LISTENING": "discarding", "BLOCKING": "discarding"}
 UNITS = {"mbit": 1, "gbit": 1000}
 STATE = ("show interfaces", "show interfaces brief", "show mac-address", "show version")
+LOCAL = "show lldp local-info"
 LLDP = "show lldp neighbors detail"
 NAME_MAX = 64
 INTERFACES = "show running-config interface"
@@ -137,6 +138,15 @@ def macs(text, trunks):
             out.setdefault(port, []).append({"mac": mac(f[0]), "vlan": int(vid), "age": 0,
                                              "static": row.get("type", "").lower().startswith("static")})
     return out
+
+
+def local_chassis(text):
+    """The chassis ID the switch advertises, repeated per port in `show lldp local-info`. Don't guess between IDs."""
+    ids = {line.lower() for line in re.findall(r"^ +\+ Chassis ID (.*)$", text, re.M)}
+    if len(ids) == 1:
+        m = re.fullmatch(r"\(mac address\): ((?:[0-9a-f]{4}\.){2}[0-9a-f]{4})", ids.pop())
+        if m and m[1] != "0000.0000.0000" and not int(m[1][:2], 16) & 1:
+            return mac(m[1])
 
 
 def neighbours(text, ports):
@@ -327,7 +337,8 @@ class FastIronBackend(CliWriteBackend):
         self._check_map()
 
     def read_state(self):
-        a = self._get(STATE + (POE,) * self.poe + (LLDP,), STATE[:2])   # LLDP last: clishell._ask
+        a = self._get(STATE + (POE,) * self.poe + (LOCAL, LLDP), STATE[:2])   # neighbours last: clishell._ask
+        self.chassis = local_chassis(a[LOCAL]) or self.chassis
         found, short = interfaces(a[STATE[0]]), brief(a[STATE[1]])
         self._map(found)
         trunks = {}

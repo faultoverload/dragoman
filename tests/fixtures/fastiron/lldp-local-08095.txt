@@ -1,0 +1,4 @@
+Local port: 1/1/1
+  + Chassis ID (MAC address): 0200.0000.00ab
+Local port: 1/1/2 (not transmitting currently)
+  + Chassis ID (MAC address): 0200.0000.00ab

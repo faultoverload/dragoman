@@ -13,6 +13,7 @@ import asyncssh
 
 import backend
 import clishell
+import dragoman
 import fastiron
 import polled
 from tests.test_portcfg import cfg
@@ -50,6 +51,13 @@ class Parsing(unittest.TestCase):
         new = fastiron.macs(text("mac-0890"), {1: "1/1/3"})
         self.assertEqual({p: (m[0]["vlan"], m[0]["static"]) for p, m in new.items()},
                          {"1/1/2": (10, False), "1/1/3": (20, False), "1/2/1": (1, True)})
+
+    def test_no_unique_chassis_mac(self):
+        one = "  + Chassis ID (MAC address): 0200.0000.0001\n"
+        for other in ("0000.0000.0000", "0300.0000.0001", "not-a-mac"):
+            self.assertIsNone(fastiron.local_chassis(one.replace("0200.0000.0001", other)))
+        self.assertIsNone(fastiron.local_chassis(one + one.replace("0001", "0002")))
+        self.assertIsNone(fastiron.local_chassis(one + '  + Chassis ID (local): "switch"\n'))
 
     def test_neighbours(self):
         got = fastiron.neighbours(text("lldp"), PORTS)
@@ -175,7 +183,8 @@ class Switch:
         self.algorithms = algorithms or {}
         self.answers = {"show interfaces": "interfaces", "show interfaces brief": "brief", "show version": "version",
                         "show running-config vlan": "vlan", "show mac-address": "mac-0830",
-                        "show lldp neighbors detail": "lldp", "show inline power": "poe-0870"}
+                        "show lldp local-info": "lldp-local-08095", "show lldp neighbors detail": "lldp",
+                        "show inline power": "poe-0870"}
         self.loop, ready = asyncio.new_event_loop(), threading.Event()
 
         async def serve():
@@ -273,6 +282,35 @@ class Reading(unittest.TestCase):
         self.assertEqual([r["mac_table_count"] for r in rows], [0, 1, 1, 0, 0])
         self.assertEqual((rows[0]["name"], rows[1]["name"], rows[4]["media"]), ("old printer", "1/1/2", "SFP+"))
         self.assertEqual((len(lldp), system["uptime"]), (2, 2088661))
+
+    def test_own_chassis_not_the_neighbours_in_the_inform(self):
+        s = Switch(refuse=("show lldp local-info",))
+        b = self.backend(s)
+        b.tick()
+        self.assertIsNone(b.chassis)
+        self.assertEqual(b.lldp()[0]["chassis_id"], "02:00:00:00:0B:00")
+        s.refuse = ()
+        b._read_t = 0
+        b.tick()
+        state = {"adopted": False, "inform_url": "http://192.0.2.1:8080/inform", "cfgversion": "?"}
+        with mock.patch.object(dragoman, "MAC", "02:00:00:00:00:01"):
+            report = dragoman.payload(state, b, "192.0.2.2")
+        self.assertEqual((report["mac"], report["service_mac"]), ("02:00:00:00:00:01", "02:00:00:00:00:ab"))
+        s.refuse = ("show lldp local-info",)
+        b.read_state()
+        self.assertEqual(b.chassis, "02:00:00:00:00:ab")
+
+    def test_conflicting_chassis_ids_do_not_replace_the_last_good_reading(self):
+        s = Switch()
+        b = self.backend(s)
+        answers = {cmd: text(name) for cmd, name in s.answers.items()}
+        first = answers[fastiron.LOCAL]
+        second = first.replace("00ab", "00cd")
+        with mock.patch.object(b, "_get", return_value=answers):
+            for local, expected in [(first, "ab"), (first + second, "ab"), (second, "cd")]:
+                answers[fastiron.LOCAL] = local
+                b.read_state()
+                self.assertEqual(b.chassis, "02:00:00:00:00:" + expected)
 
     def test_enable_with_a_password_and_a_pager(self):
         s = Switch(privileged=False, enable="topsecret", pages=True, refuse=("skip-page-display",))

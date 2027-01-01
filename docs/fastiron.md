@@ -85,8 +85,17 @@ forgets the settings of its ports**. Do not leave `FASTIRON_APPLY=1` on for this
 | spanning tree: forwarding or blocked | `show interfaces` |
 | clients per port and VLAN | `show mac-address` |
 | neighbours in the topology | `show lldp neighbors detail` (needs `lldp run` on the switch) |
+| the switch's own chassis MAC for the topology (`service_mac`) | `show lldp local-info` |
 | uptime | `show version` |
 | PoE, with `FASTIRON_POE=1` | `show inline power` |
+
+On an ICX7150-C12P running 08.0.95sT213, `show lldp local-info` gave the same chassis MAC on all 16 ports.
+The agent sends it as `service_mac` so UniFi can match what neighbours report without changing `DEVICE_MAC`.
+If the command is refused or the IDs disagree, it keeps the last unambiguous MAC from this run, if any.
+
+On a UDM Pro running Network 11.1.65 with a development build of the agent, the controller's `service_mac`
+matched that ICX's advertised chassis MAC. The topology showed one switch under the UDM Pro with wired clients
+beneath it. The device panel showed the uplink to port 11 of the UDM Pro.
 
 The clients of a link aggregation are shown on its first port with a link. A command the switch refuses leaves its part
 empty and is logged once. Temperature, CPU, memory, the spanning-tree root port and aggregations as such are not read. It
