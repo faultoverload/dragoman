@@ -301,7 +301,7 @@ network's only router and a mistake takes the whole network offline.
 | Flag | Risk | What it pushes |
 |---|---|---|
 | `EDGEOS_APPLY=1` | — | The master switch. Without it the agent reads, whatever the feature flags say. |
-| `EDGEOS_FEATURE_STATIC_ROUTES=1` | low | `protocols static route`, `protocols static interface-route` |
+| `EDGEOS_FEATURE_STATIC_ROUTES=1` | low | `protocols static route <network> next-hop <address>` |
 | `EDGEOS_OVERRIDE=1` | — | Writes the controller's value over a hand-made change to an object the agent owns. Without it the push is **held** and the report says so. |
 
 A feature that is off is not rendered and not even claimed: the report names the features that were off, so a config
@@ -316,7 +316,7 @@ configuration has no static route to read it from), and none of it has been sent
 
 | Controller | EdgeOS | Feature flag |
 |---|---|---|
-| The static routes (`routes/static`) | `protocols static route 198.19.0.0/24 next-hop 198.18.1.2 distance 5` (`interface-route ... next-hop-interface <if>` for a route that leaves by an interface) | `EDGEOS_FEATURE_STATIC_ROUTES` |
+| The static routes (`routes/static`) | `protocols static route 198.19.0.0/24 next-hop 198.18.1.2 distance 5`. A route is a network and one next hop: a main and a backup hop are two routes, and dropping one deletes only that hop. A route that leaves by an interface is refused (UniFi's interface names are not the router's), and so is one with no next hop | `EDGEOS_FEATURE_STATIC_ROUTES` |
 
 ### Quoting
 
@@ -402,14 +402,17 @@ failed. The verification is tried up to three times, two seconds apart, and it h
 revert window.
 
 If any check fails, the agent sends **nothing more**: no confirm. The router's own timer reboots it into the saved
-configuration, and the push is reported as not confirmed.
+configuration, and the push is reported as not confirmed. The push stays written down (`edgeos-pending.json`) until the
+router has had its revert window and a margin: until then the router may still show the pushed change, so nothing is
+sent and nothing is recorded, and after it the router shows which it has (see "A push whose answer was lost").
 
 **The same commands are not sent again after that.** The agent keeps a digest of the commands of a push the router
 reverted in `edgeos-reverted.json` in its state directory (mode 0600, the last 20). While the controller sends a config
 that renders to the same commands, the push is **held** (`last_push["reverted"]`, and the log says why) and no
 session is opened: the controller's retries would otherwise reboot the router again every few minutes. A config that
 renders to other commands is tried. When the cause is found and fixed, delete the file to let the same commands go
-again. A push refused before the commit (the precheck, the checks before the change, a refused transaction) is not
+again (after the router has settled the push: the agent records the digest again as long as the push is written
+down). A push refused before the commit (the precheck, the checks before the change, a refused transaction) is not
 reverted, because nothing was committed, and is retried after the usual pause.
 
 **Found on the real router on 2026-12-29, all of which would have stopped every push:**
@@ -500,7 +503,7 @@ enforced in the agent's code rather than by the router's role:
   * the **read allow-list** (`show ...` and a named list of files in `/proc` and `/sys`), checked in the
     code that sends the command;
   * the **write allow-list**: the parts of the configuration the agent may touch at all (today
-    `protocols static route` and `protocols static interface-route`), checked on the lines that are sent;
+    `protocols static route`), checked on the lines that are sent;
   * the **ownership rule** and the **lock-out guard**, both applied to every change before it is
     rendered;
   * **key authentication only**: the agent never sends a password;

@@ -80,7 +80,6 @@ AGENT_ROLE_REASON = (
 WRITE_PATHS = (
     # The static routes.
     ("protocols", "static", ("route", None)),
-    ("protocols", "static", ("interface-route", None)),
 )
 
 

@@ -368,7 +368,7 @@ class QuotingTest(unittest.TestCase):
 
 
 class StaticRouteTest(unittest.TestCase):
-    """A static route is `protocols static route` (or `interface-route`), not `system static-route`."""
+    """A static route is `protocols static route`, not `system static-route`; one with an interface is refused."""
 
     def result(self, *routes):
         return translate.translate(dict(CONFIG, routes=list(routes)), {"EDGEOS_FEATURE_STATIC_ROUTES": "1"})
@@ -388,16 +388,24 @@ class StaticRouteTest(unittest.TestCase):
         self.assertEqual(translate.commands_of(changes),
                          ["set protocols static route '198.19.0.0/24' next-hop '198.18.1.2' distance '5'"])
 
-    def test_a_route_that_leaves_by_an_interface(self):
-        changes = self.routes({"static-route_network": "198.19.1.0/24", "static-route_interface": "eth1"})
-        self.assertEqual(translate.commands_of(changes),
-                         ["set protocols static interface-route '198.19.1.0/24' next-hop-interface 'eth1'"])
-        self.assertEqual(changes[0].path, ("protocols", "static", ("interface-route", "198.19.1.0/24")))
+    def test_a_route_that_leaves_by_an_interface_is_refused(self):
+        # UniFi's eth0 and eth1 are not the router's (the agent shows them swapped): a route out of "eth1" could leave
+        # by the wrong port, so it is not written until the names can be mapped.
+        result = self.result({"static-route_network": "198.19.1.0/24", "static-route_interface": "eth1"})
+        self.assertEqual(result["changes"], [])
+        self.assertEqual(result["refused"][0]["kind"], "refused")
+        self.assertIn("leaves by the interface eth1", result["refused"][0]["reason"])
 
-    def test_a_route_with_neither_is_refused(self):
+    def test_a_route_with_a_next_hop_and_an_interface_is_refused_too(self):
+        result = self.result({"static-route_network": "198.19.1.0/24", "static-route_nexthop": "198.18.1.2",
+                              "static-route_interface": "eth1"})
+        self.assertEqual(result["changes"], [])
+        self.assertIn("leaves by the interface", result["refused"][0]["reason"])
+
+    def test_a_route_with_no_next_hop_is_refused(self):
         result = self.result({"static-route_network": "198.19.0.0/24"})
         self.assertEqual(result["changes"], [])
-        self.assertIn("neither a next hop nor an interface", result["refused"][0]["reason"])
+        self.assertIn("has no next hop", result["refused"][0]["reason"])
 
     def test_a_distance_that_is_not_a_number_is_refused(self):
         result = self.result({"static-route_network": "198.19.0.0/24", "static-route_nexthop": "198.18.1.2",
@@ -410,11 +418,22 @@ class StaticRouteTest(unittest.TestCase):
         self.assertEqual(result["changes"], [])
         self.assertEqual(result["refused"][0]["kind"], "lock-out")
 
-    def test_the_write_allow_list_has_both_forms_and_not_system(self):
+    def test_the_write_allow_list_has_the_route_and_not_the_interface_route_or_system(self):
         access.check_writable(("protocols", "static", ("route", "198.19.0.0/24")))
-        access.check_writable(("protocols", "static", ("interface-route", "198.19.1.0/24")))
+        access.check_writable(("protocols", "static", ("route", "198.19.0.0/24"), ("next-hop", "198.18.1.2")))
+        with self.assertRaises(ValueError):
+            access.check_writable(("protocols", "static", ("interface-route", "198.19.1.0/24")))
         with self.assertRaises(ValueError):
             access.check_writable(("system", "static-route"))
+
+    def test_the_seed_reads_a_blackhole_beside_the_hops_of_a_route(self):
+        text = ("protocols {\n    static {\n        route 198.19.0.0/24 {\n            blackhole {\n"
+                "                distance 250\n            }\n            next-hop 198.18.1.2 {\n"
+                "                distance 5\n            }\n        }\n    }\n}\n")
+        got = seed.static_routes(cfg.parse(text))
+        self.assertEqual(sorted(((r["destination"], r["next_hop"], r["blackhole"], r["distance"]) for r in got),
+                                key=lambda row: row[3]),
+                         [("198.19.0.0/24", "198.18.1.2", False, 5), ("198.19.0.0/24", None, True, 250)])
 
     def test_the_seed_reads_both_forms_back(self):
         text = ("protocols {\n    static {\n        route 198.19.0.0/24 {\n            next-hop 198.18.1.2 {\n"

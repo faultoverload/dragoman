@@ -151,10 +151,10 @@ def _check(state, path, fields):
 def static_routes(config, state):
     """The static routes.
 
-    EdgeOS keeps them under `protocols static`: `route <network> next-hop <address> [distance <n>]`, and
-    `interface-route <network> next-hop-interface <interface> [distance <n>]` for a route that leaves by an
-    interface. A route with a next hop is a `route`; one with only an interface is an `interface-route`. The default
-    route is the lock-out guard's: it is refused here, always.
+    EdgeOS keeps them under `protocols static`: `route <network> next-hop <address> [distance <n>]`. A network can have
+    several next hops (a main and a backup), and each is a route of its own here. A route that leaves by an interface
+    is refused, because UniFi's interface names are not the router's. The default route is the lock-out guard's: it is
+    refused here, always.
     """
     out = []
     for index, route in enumerate(config.get("routes") or []):
@@ -168,26 +168,25 @@ def static_routes(config, state):
             fields["next-hop"] = _address(next_hop, "a static route's next hop")
         interface = route.get("static-route_interface") or route.get("interface")
         if interface:
-            fields["interface"] = str(interface)
+            # UniFi's `eth0` and `eth1` are not the router's (the agent shows them swapped), so a route that leaves by an
+            # interface could go out of the wrong port. It is refused until the names can be mapped; a next hop says
+            # where the route goes without naming a port.
+            raise Refused(f"the static route to {network} leaves by the interface {interface!s}: UniFi's interface "
+                          f"names are not the router's, so the agent does not write it; use a next hop instead")
         distance = route.get("static-route_distance")
         if distance:
             try:
                 fields["distance"] = str(int(distance))
             except (TypeError, ValueError):
                 raise Refused(f"a static route's distance: {distance!r} is not a number") from None
-        if "next-hop" not in fields and "interface" not in fields:
-            raise Refused(f"the static route to {network} has neither a next hop nor an interface; "
-                          f"the agent will not guess one")
-        kind = "route" if "next-hop" in fields else "interface-route"
-        path = ("protocols", "static", (kind, network))
+        if "next-hop" not in fields:
+            raise Refused(f"the static route to {network} has no next hop; the agent will not guess one")
+        path = ("protocols", "static", ("route", network))
         # The default route is refused here: it is the router's only way out.
         _check(state, path, fields)
         number = str(index)
         description = own.describe(f"route {network}")
-        if kind == "route":
-            command = f"set protocols static route {_q(network)} next-hop {_q(fields['next-hop'])}"
-        else:
-            command = f"set protocols static interface-route {_q(network)} next-hop-interface {_q(fields['interface'])}"
+        command = f"set protocols static route {_q(network)} next-hop {_q(fields['next-hop'])}"
         if "distance" in fields:
             command += f" distance {_q(fields['distance'])}"
         out.append(Change("static_route", path, fields, [command], number=number,

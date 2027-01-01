@@ -1247,8 +1247,10 @@ class EdgeOSBackend(Backend):
         except apply_.NotConfirmed as exc:
             log.info("edgeos: the change was committed but not confirmed (%s); the router goes back to the "
                      "configuration it had", exc)
+            # The push stays written down (`self.pending`): the router may still be waiting to revert it, and until its
+            # window has passed the agent cannot tell which configuration it has. `_settle_pending` says so on the next
+            # try, and only then forgets the push (and records what the router really has).
             self._remember_reverted(digest)
-            self.pending.settle()
             self.last_push = {**report, "sent": True, "confirmed": False, "checks": exc.checks, "reason": str(exc)}
             return False
         except apply_.OutcomeUnknown as exc:

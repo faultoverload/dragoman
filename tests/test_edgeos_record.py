@@ -292,9 +292,8 @@ class WriteAllowListTest(unittest.TestCase):
 
     ALLOWED = (
         "set protocols static route '198.19.0.0/24' next-hop '198.18.1.2' distance '5'",
-        "set protocols static interface-route '198.19.1.0/24' next-hop-interface 'eth1'",
         "delete protocols static route 198.19.0.0/24",
-        "delete protocols static interface-route 198.19.1.0/24",
+        "delete protocols static route 198.19.0.0/24 next-hop 198.18.1.2",
         "set protocols static route '198.19.0.0/24' next-hop 'a'\"'\"'b'",
     )
     REFUSED = (
@@ -305,6 +304,9 @@ class WriteAllowListTest(unittest.TestCase):
         "set interfaces ethernet eth1 vif 20 address '198.18.2.2/25'",
         "set service dhcp-server shared-network-name 'dragoman:vlan20' subnet '198.18.2.0/25' lease '3600'",
         "set service dns forwarding listen-on 'eth1.20'",
+        # the route through an interface: refused by the translator, and not on the list either
+        "set protocols static interface-route '198.19.1.0/24' next-hop-interface 'eth1'",
+        "delete protocols static interface-route 198.19.1.0/24",
         # and what no feature may write
         "set system login user admin level 'admin'",
         "set system host-name 'x'",
@@ -350,7 +352,7 @@ class WriteAllowListTest(unittest.TestCase):
     def test_every_command_the_translator_makes_is_on_the_list(self):
         data = safety.udapi()
         data["routes/static"] = [{"destination": "198.19.0.0/24", "nextHop": "198.18.1.2", "distance": 5},
-                                 {"destination": "198.19.1.0/24", "interface": "eth1"}]
+                                 {"destination": "198.19.1.0/24", "nextHop": "198.18.1.3"}]
         result = translate.translate(safety.parsed(data), ROUTES_ON)
         commands = translate.commands_of(result["changes"])
         self.assertEqual(len(commands), 2)
@@ -433,7 +435,7 @@ class BackendMemoryTest(safety.PushFixture):
                 return router_with(ROUTE)
 
         pending = record_.Pending(self.tmp.name)
-        pending.expect = {"present": [{"kind": "static_route", "scope": "", "number": "198.19.0.0/24",
+        pending.expect = {"present": [{"kind": "static_route", "scope": "", "number": KEY,
                                        "fields": {"destination": "198.19.0.0/24", "next-hop": "198.18.1.2",
                                                   "distance": "5"}}], "absent": []}
         pending.begin(["set a"], 5, now=time.time() - 3600)
@@ -441,7 +443,7 @@ class BackendMemoryTest(safety.PushFixture):
         self.assertTrue(self.push(backend, config_text(ROUTE)))
         self.assertEqual(self.sent, [])
         self.assertFalse(os.path.exists(self.path("edgeos-pending.json")))
-        self.assertTrue(backend.record.has("static_route", "", "198.19.0.0/24"), "and what it runs is recorded")
+        self.assertTrue(backend.record.has("static_route", "", KEY), "and what it runs is recorded")
 
     def test_a_refusal_before_the_commit_leaves_nothing_pending(self):
         backend = self.Backend(self.tmp.name)
@@ -449,12 +451,73 @@ class BackendMemoryTest(safety.PushFixture):
         self.assertFalse(self.push(backend, self.cfg()))
         self.assertFalse(os.path.exists(self.path("edgeos-pending.json")))
 
-    def test_a_push_that_the_router_will_revert_leaves_nothing_pending_and_is_held(self):
+    def test_a_push_that_the_router_will_revert_stays_pending_until_the_router_has_settled_and_is_held(self):
+        # The router reverts an unconfirmed commit after its window (a reboot into the saved configuration). Until it
+        # has, the agent does not know which configuration the router has, so the push is not forgotten.
         backend = self.Backend(self.tmp.name)
         self.outcomes.append(self.not_confirmed())
         self.assertFalse(self.push(backend, self.cfg()))
-        self.assertFalse(os.path.exists(self.path("edgeos-pending.json")))
+        self.assertTrue(os.path.exists(self.path("edgeos-pending.json")))
         self.assertTrue(os.path.exists(self.path("edgeos-reverted.json")))
+        with self.after_the_window():
+            self.assertFalse(self.push(backend, self.cfg()))
+        self.assertFalse(os.path.exists(self.path("edgeos-pending.json")), "settled once the router has had its time")
+        self.assertTrue(backend.last_push["reverted"])
+
+    def test_a_route_the_router_still_has_while_it_waits_to_revert_is_not_recorded_as_right(self):
+        # The router still shows the pushed route until its revert (it is in the running configuration for five
+        # minutes). A try in that time must not read "nothing to change" and write the route into the record: after the
+        # revert the record would say the agent has a route the router no longer has.
+        reads = []
+
+        class Waiting(self.Backend):
+            def read_config(inner):
+                reads.append(1)
+                current = router_with([] if len(reads) == 1 else ROUTE)    # the pushed route, not yet reverted
+                inner._hold_management(current)
+                return current
+
+        backend = Waiting(self.tmp.name)
+        self.outcomes.append(self.not_confirmed())
+        self.assertFalse(self.push(backend, config_text(ROUTE)))
+        self.assertFalse(self.push(backend, config_text(ROUTE)))
+        self.assertTrue(backend.last_push["held"] and backend.last_push["pending"])
+        self.assertIn("did not hear how it ended", backend.last_push["reason"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertFalse(backend.record.has("static_route", "", KEY))
+        self.assertFalse(os.path.exists(self.path("edgeos-written.json")))
+
+    def test_after_the_revert_window_a_route_the_router_went_back_on_is_not_the_agents(self):
+        class Reverted(self.Backend):
+            def read_config(inner):
+                current = router_with([])                        # the router went back to its saved configuration
+                inner._hold_management(current)
+                return current
+
+        backend = Reverted(self.tmp.name)
+        self.outcomes.append(self.not_confirmed())
+        self.assertFalse(self.push(backend, config_text(ROUTE)))
+        with self.after_the_window():
+            self.assertFalse(self.push(backend, config_text(ROUTE)))
+        self.assertFalse(backend.record.has("static_route", "", KEY))
+        self.assertTrue(backend.last_push["reverted"])
+
+    def test_a_route_a_router_kept_after_its_window_is_the_agents(self):
+        reads = []
+
+        class Kept(self.Backend):
+            def read_config(inner):
+                reads.append(1)
+                current = router_with([] if len(reads) == 1 else ROUTE)    # the router did not revert: it has the route
+                inner._hold_management(current)
+                return current
+
+        backend = Kept(self.tmp.name)
+        self.outcomes.append(self.not_confirmed())
+        self.push(backend, config_text(ROUTE))
+        with self.after_the_window():
+            self.push(backend, config_text(ROUTE))
+        self.assertTrue(backend.record.has("static_route", "", KEY), "it is there, so it is recorded as the agent's")
 
     def test_a_confirmed_push_is_recorded_and_forgotten(self):
         backend = self.Backend(self.tmp.name)
@@ -478,7 +541,7 @@ class BackendMemoryTest(safety.PushFixture):
         self.assertEqual(len(reads), 2)
         record = record_.Record(self.tmp.name)
         self.assertTrue(record.known)
-        self.assertEqual(record.get("static_route", "", "198.19.0.0/24")["next-hop"], "198.18.1.2")
+        self.assertEqual(record.get("static_route", "", KEY)["next-hop"], "198.18.1.2")
         self.assertEqual(private(self.path("edgeos-written.json")), "0o600")
 
     def test_a_push_that_is_not_confirmed_records_nothing(self):
@@ -489,6 +552,7 @@ class BackendMemoryTest(safety.PushFixture):
 
 
 ROUTE = [{"destination": "198.19.0.0/24", "nextHop": "198.18.1.2", "distance": 5}]
+KEY = "198.19.0.0/24 198.18.1.2"            # a route is its network and its next hop
 
 
 def config_text(routes):
@@ -531,7 +595,7 @@ class PlannedPushTest(safety.PushFixture):
         if written is not None:
             backend.record.replace(list(plan_.FEATURE), [o for o in plan_.router_objects(written)
                                                          if o["kind"] == "static_route"
-                                                         and o["number"] == "198.19.0.0/24"])
+                                                         and o["number"] == KEY])
         return backend
 
     def hand(self, **changes):
@@ -545,19 +609,31 @@ class PlannedPushTest(safety.PushFixture):
         backend = self.backend(router, after=router_with([]), written=router)
         self.outcomes.append(self.CONFIRMED)
         self.assertTrue(self.push(backend, config_text([])))
-        self.assertEqual(self.sent, [["delete protocols static route 198.19.0.0/24"]])
-        self.assertFalse(backend.record.has("static_route", "", "198.19.0.0/24"), "and the record no longer has it")
-        self.assertEqual(backend.last_push["deletes"][0]["number"], "198.19.0.0/24")
+        self.assertEqual(self.sent, [["delete protocols static route 198.19.0.0/24"]], "its last hop: the whole route")
+        self.assertFalse(backend.record.has("static_route", "", KEY), "and the record no longer has it")
+        self.assertEqual(backend.last_push["deletes"][0]["number"], KEY)
 
     def test_a_route_the_controller_changed_is_written_over_and_the_old_one_is_deleted_first(self):
-        changed = [{**ROUTE[0], "nextHop": "198.18.1.3"}]
+        changed = [{**ROUTE[0], "distance": 7}]
         router = router_with(ROUTE)
         backend = self.backend(router, after=router_with(changed), written=router)
         self.outcomes.append(self.CONFIRMED)
         self.assertTrue(self.push(backend, config_text(changed)))
-        self.assertEqual(self.sent[0][0], "delete protocols static route 198.19.0.0/24")
-        self.assertIn("set protocols static route '198.19.0.0/24' next-hop '198.18.1.3' distance '5'", self.sent[0])
-        self.assertEqual(backend.record.get("static_route", "", "198.19.0.0/24")["next-hop"], "198.18.1.3")
+        self.assertEqual(self.sent[0][0], "delete protocols static route 198.19.0.0/24 next-hop 198.18.1.2")
+        self.assertIn("set protocols static route '198.19.0.0/24' next-hop '198.18.1.2' distance '7'", self.sent[0])
+        self.assertEqual(backend.record.get("static_route", "", KEY)["distance"], "7")
+
+    def test_a_route_moved_to_another_hop_is_one_commit_of_a_set_and_a_delete_of_that_hop(self):
+        moved = [{**ROUTE[0], "nextHop": "198.18.1.3"}]
+        router = router_with(ROUTE)
+        backend = self.backend(router, after=router_with(moved), written=router)
+        self.outcomes.append(self.CONFIRMED)
+        self.assertTrue(self.push(backend, config_text(moved)))
+        self.assertEqual(sorted(self.sent[0]),
+                         sorted(["set protocols static route '198.19.0.0/24' next-hop '198.18.1.3' distance '5'",
+                                 "delete protocols static route 198.19.0.0/24 next-hop 198.18.1.2"]))
+        self.assertTrue(backend.record.has("static_route", "", "198.19.0.0/24 198.18.1.3"))
+        self.assertFalse(backend.record.has("static_route", "", KEY))
 
     def test_nothing_is_sent_for_a_router_that_already_runs_what_the_controller_asks(self):
         router = router_with(ROUTE)
@@ -569,8 +645,8 @@ class PlannedPushTest(safety.PushFixture):
 
     def test_a_route_changed_by_hand_holds_the_push(self):
         router = router_with(ROUTE)
-        backend = self.backend(self.hand(next_hop="198.18.1.9"), written=router)
-        self.assertFalse(self.push(backend, config_text([{**ROUTE[0], "nextHop": "198.18.1.3"}])))
+        backend = self.backend(self.hand(distance=9), written=router)
+        self.assertFalse(self.push(backend, config_text([{**ROUTE[0], "distance": 7}])))
         self.assertEqual(self.sent, [])
         self.assertTrue(backend.last_push["held"])
         self.assertIn("changed by hand", backend.last_push["reason"])
@@ -578,23 +654,23 @@ class PlannedPushTest(safety.PushFixture):
 
     def test_the_override_writes_the_controllers_value_over_a_hand_made_change(self):
         router = router_with(ROUTE)
-        changed = [{**ROUTE[0], "nextHop": "198.18.1.3"}]
-        backend = self.backend(self.hand(next_hop="198.18.1.9"), after=router_with(changed), written=router)
+        changed = [{**ROUTE[0], "distance": 7}]
+        backend = self.backend(self.hand(distance=9), after=router_with(changed), written=router)
         self.outcomes.append(self.CONFIRMED)
         with mock.patch.dict(os.environ, {"EDGEOS_OVERRIDE": "1"}):
             self.assertTrue(self.push(backend, config_text(changed)))
-        self.assertEqual(self.sent[0][0], "delete protocols static route 198.19.0.0/24")
+        self.assertEqual(self.sent[0][0], "delete protocols static route 198.19.0.0/24 next-hop 198.18.1.2")
 
     def test_without_a_record_a_route_that_is_there_is_not_the_agents_and_is_not_written_over(self):
         router = router_with(ROUTE)
         backend = self.backend(router)                                 # no record: lost with the state directory
-        self.assertFalse(self.push(backend, config_text([{**ROUTE[0], "nextHop": "198.18.1.3"}])))
+        self.assertFalse(self.push(backend, config_text([{**ROUTE[0], "distance": 7}])))
         self.assertEqual(self.sent, [])
         self.assertIn("did not write", backend.last_push["refused"][-1]["reason"])
 
     def test_a_route_changed_by_hand_that_the_controller_dropped_is_not_deleted(self):
         router = router_with(ROUTE)
-        backend = self.backend(self.hand(next_hop="198.18.1.9"), written=router)
+        backend = self.backend(self.hand(distance=9), written=router)
         self.assertFalse(self.push(backend, config_text([])))
         self.assertEqual(self.sent, [])
         self.assertIn("no longer has it", backend.last_push["drift"][0]["why"])

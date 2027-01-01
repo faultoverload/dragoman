@@ -16,7 +16,9 @@ For one object, the router has one of four things:
 
 An object of the agent's that the controller no longer has is deleted, if the router still has what the agent wrote.
 Ownership is the record for a static route, which has no description to put a tag in: a route on the router that the
-record does not have is the router's own and is never written, replaced or deleted. (An object that has a tag and a
+record does not have is the router's own and is never written, replaced or deleted. A route is one network and one next
+hop (`198.19.0.0/24 10.0.1.2`): a network with a main and a backup hop is two routes, and deleting one takes out only
+that hop. (An object that has a tag and a
 number range, as a firewall rule will, is owned by those: agent/edgeos_own.py.)
 
 A feature that was refused is not deleted from: its translation is empty, which says nothing about what the controller
@@ -42,25 +44,43 @@ def _text(value):
     return str(value)
 
 
+def route_number(destination, next_hop=None, interface=None, blackhole=False):
+    """What a static route is known by: its network and where it goes (`198.19.0.0/24 10.0.1.2`).
+
+    A network can have several next hops, so the network alone does not say which route is meant. A blackhole and a
+    route through an interface (the agent writes neither, but the router may have them) are known the same way, so they
+    are objects of the router's and are seen as somebody else's.
+    """
+    if blackhole:
+        return f"{destination} blackhole"
+    if next_hop:
+        return f"{destination} {next_hop}"
+    return f"{destination} dev {interface}"
+
+
 def router_objects(current):
     """The objects of the kinds above on the router, as dicts of `kind`, `scope`, `number`, `description`, `fields`.
 
     The fields are the ones the translator renders and in its shape, so an object the agent wrote reads back equal to
-    what the translator asked for.
+    what the translator asked for. Every static route is here, a blackhole and a route through an interface too: the
+    agent does not write them, and it has to know they are there.
     """
     out = []
     for route in (current or {}).get("static_routes") or []:
-        if route.get("blackhole") or not route.get("destination"):
+        if not route.get("destination"):
             continue
         fields = {"destination": route["destination"]}
+        if route.get("blackhole"):
+            fields["blackhole"] = "true"
         if route.get("next_hop"):
             fields["next-hop"] = route["next_hop"]
         if route.get("interface"):
             fields["interface"] = route["interface"]
         if route.get("distance") is not None:
             fields["distance"] = str(route["distance"])
-        out.append({"kind": "static_route", "scope": "", "number": route["destination"], "description": None,
-                    "fields": fields})
+        number = route_number(route["destination"], route.get("next_hop"), route.get("interface"),
+                              bool(route.get("blackhole")))
+        out.append({"kind": "static_route", "scope": "", "number": number, "description": None, "fields": fields})
     return out
 
 
@@ -96,14 +116,22 @@ def scope_of(change):
 
 
 def number_of(change):
-    """The number a router object is known by: a route's network."""
-    return str(change.fields["destination"])
+    """The number a router object is known by: a route's network and next hop."""
+    return route_number(change.fields["destination"], change.fields.get("next-hop"), change.fields.get("interface"))
 
 
 def delete_path(kind, scope, number, fields=None):
-    """Where an object of the agent's is in the router's configuration, for a `delete`."""
-    route_kind = "route" if "next-hop" in (fields or {}) else "interface-route"
-    return ("protocols", "static", (route_kind, number))
+    """Where an object of the agent's is in the router's configuration, for a `delete`.
+
+    It is the one next hop of the route and not the route: a network's other hops (the agent's backup, or one made by
+    hand) stay.
+    """
+    fields = fields or {}
+    destination = fields.get("destination") or str(number).split(" ")[0]
+    hop = fields.get("next-hop") or (str(number).split(" ")[1] if " " in str(number) else None)
+    if not hop:
+        raise ValueError(f"the route {number} has no next hop to delete: the agent deletes only what it wrote")
+    return ("protocols", "static", ("route", destination), ("next-hop", hop))
 
 
 class Plan:
@@ -149,12 +177,22 @@ def make(changes, current, record, ok_features, present=None, ctx=None):
         wrote = record.get(kind, scope, number)
         label = _entry(kind, scope, number, feature=change.feature, description=change.description)
         if here is None:
+            other = [o for o in objects.values()
+                     if o["fields"].get("destination") == change.fields["destination"]
+                     and o["fields"].get("blackhole") and not record.has(o["kind"], o["scope"], o["number"])]
+            if other:
+                plan.refused.append({
+                    "feature": change.feature, "kind": "foreign", "number": number,
+                    "reason": f"the router has a blackhole route to {change.fields['destination']} that the agent did "
+                              f"not write, and a next hop beside it would be an undefined mix: it is not written "
+                              f"over; delete the blackhole on the router, or leave the route to the router"})
+                continue
             plan.changes.append(change)
             continue
         if not record.has(kind, scope, number):
             plan.refused.append({
                 "feature": change.feature, "kind": "foreign", "number": number,
-                "reason": f"the router has a static route to {number} that the agent did not write (the record of "
+                "reason": f"the router has the static route {number} that the agent did not write (the record of "
                           f"what it wrote does not have it), so it is not written over; delete it on the router, or "
                           f"leave the route to the router"})
             continue
@@ -193,4 +231,26 @@ def make(changes, current, record, ok_features, present=None, ctx=None):
                                  "reason": f"{kind} {here['number']} is not deleted: {exc}"})
             continue
         plan.deletes.append({**label, "path": path, "fields": here["fields"]})
+    _whole_route_when_last_hop(plan, objects, wanted, record)
     return plan
+
+
+def _whole_route_when_last_hop(plan, objects, wanted, record):
+    """Delete the whole route when the hop to delete is the last thing the route has.
+
+    EdgeOS refuses a commit that leaves a route with neither a next hop nor a blackhole ("Must add either a next-hop or
+    blackhole for route ..."), so the last hop is deleted by deleting the route. A route that keeps a hop (the agent's
+    other hop, one made by hand, or the one this push writes) loses only the hop it was told to lose.
+    """
+    for item in plan.deletes:
+        if item["kind"] != "static_route":
+            continue
+        destination = item["fields"].get("destination")
+        gone = {record_.key(d["kind"], d["scope"], d["number"]) for d in plan.deletes
+                if d["kind"] == "static_route" and d["fields"].get("destination") == destination}
+        keeps = {k for k, o in objects.items()
+                 if o["kind"] == "static_route" and o["fields"].get("destination") == destination
+                 and (o["fields"].get("next-hop") or o["fields"].get("blackhole"))} - gone
+        keeps |= {k for k in wanted if k.split("|")[-1].split(" ")[0] == destination}
+        if not keeps:
+            item["path"] = ("protocols", "static", ("route", destination))

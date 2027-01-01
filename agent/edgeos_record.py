@@ -38,7 +38,7 @@ KINDS = ("firewall_rule", "nat_rule", "port_forward", "static_route")
 
 
 def key(kind, scope, number):
-    """The record's key of an object: its kind, the rule set it is in (or empty) and its number (a route's network)."""
+    """The record's key of an object: its kind, the rule set it is in (or empty) and its number (a route's network and next hop)."""
     return f"{kind}|{scope or ''}|{number}"
 
 

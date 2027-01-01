@@ -18,6 +18,7 @@ import json
 import os
 import shlex
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -137,32 +138,97 @@ class StaticRouteOwnershipTest(unittest.TestCase):
     def test_a_route_the_controller_changed_is_replaced(self):
         text = self.router(self.ROUTES)
         record = record_of(text, self.tmp.name)
-        result = self.again([{**self.ROUTES[0], "nextHop": "198.18.1.3"}], text, record)
+        result = self.again([{**self.ROUTES[0], "distance": 7}], text, record)
         self.assertEqual(result["drift"], [])
         commands_ = result["changes"][0].commands
-        self.assertEqual(commands_[0], "delete protocols static route 198.19.0.0/24")
-        self.assertIn("next-hop '198.18.1.3'", commands_[1])
+        self.assertEqual(commands_[0], "delete protocols static route 198.19.0.0/24 next-hop 198.18.1.2")
+        self.assertIn("next-hop '198.18.1.2' distance '7'", commands_[1])
 
-    def test_a_route_the_controller_dropped_is_deleted(self):
+    def test_a_route_the_controller_moved_to_another_hop_is_written_and_the_old_hop_is_deleted(self):
+        # The next hop is part of what a route is: a new hop is a new route, and the old one is no longer wanted.
+        text = self.router(self.ROUTES)
+        result = self.again([{**self.ROUTES[0], "nextHop": "198.18.1.3"}], text, record_of(text, self.tmp.name))
+        self.assertEqual(result["drift"], [])
+        self.assertEqual(translate.commands_of(result["changes"]),
+                         ["set protocols static route '198.19.0.0/24' next-hop '198.18.1.3' distance '5'"])
+        self.assertEqual([d["path"] for d in result["deletes"]],
+                         [("protocols", "static", ("route", "198.19.0.0/24"), ("next-hop", "198.18.1.2"))])
+
+    def test_a_route_the_controller_dropped_is_deleted_whole_when_its_hop_is_the_last(self):
+        # EdgeOS refuses "delete ... next-hop H" when it leaves the route with no hop ("Must add either a next-hop or
+        # blackhole for route ..."; seen on the router), so the last hop is deleted by deleting the route.
         text = self.router(self.ROUTES)
         result = self.again([], text, record_of(text, self.tmp.name))
         self.assertEqual([d["path"] for d in result["deletes"]], [("protocols", "static", ("route", "198.19.0.0/24"))])
 
+    def test_both_hops_dropped_deletes_the_route_and_not_each_hop(self):
+        text = self.router(self.BACKUP)
+        result = self.again([], text, record_of(text, self.tmp.name))
+        self.assertEqual([d["path"] for d in result["deletes"]],
+                         [("protocols", "static", ("route", "198.19.0.0/24"))] * 2)
+
+    def test_a_blackhole_made_by_hand_keeps_the_route_so_only_the_hop_is_deleted(self):
+        text = self.router(self.ROUTES)
+        record = record_of(text, self.tmp.name)
+        by_hand = text.replace("        }\n    }\n}\n", "            blackhole {\n            }\n        }\n    }\n}\n")
+        self.assertIn("blackhole", by_hand)
+        result = self.again([], by_hand, record)
+        self.assertEqual([d["path"] for d in result["deletes"]],
+                         [("protocols", "static", ("route", "198.19.0.0/24"), ("next-hop", "198.18.1.2"))])
+
     def test_a_route_changed_by_hand_is_drift_and_is_not_deleted(self):
         text = self.router(self.ROUTES)
         record = record_of(text, self.tmp.name)
-        result = self.again([], text.replace("198.18.1.2", "198.18.1.9"), record)
+        result = self.again([], text.replace("distance 5", "distance 9"), record)
         self.assertEqual(result["deletes"], [])
         self.assertEqual(len(result["drift"]), 1)
+
+    BACKUP = [{"destination": "198.19.0.0/24", "nextHop": "198.18.1.2", "distance": 5},
+              {"destination": "198.19.0.0/24", "nextHop": "198.18.1.3", "distance": 10}]
+
+    def test_a_main_and_a_backup_hop_of_one_network_are_two_routes_and_both_are_written(self):
+        first = translate.translate(parsed(self.data(self.BACKUP)), self.env)
+        self.assertEqual(first["refused"], [])
+        self.assertEqual(translate.commands_of(first["changes"]),
+                         ["set protocols static route '198.19.0.0/24' next-hop '198.18.1.2' distance '5'",
+                          "set protocols static route '198.19.0.0/24' next-hop '198.18.1.3' distance '10'"])
+        text = self.router(self.BACKUP)
+        result = self.again(self.BACKUP, text, record_of(text, self.tmp.name))
+        self.assertEqual((result["changes"], result["deletes"], result["drift"], result["refused"]), ([], [], [], []))
+        self.assertEqual(len(result["unchanged"]), 2)
+
+    def test_dropping_the_backup_deletes_only_the_backup_hop(self):
+        text = self.router(self.BACKUP)
+        result = self.again(self.BACKUP[:1], text, record_of(text, self.tmp.name))
+        self.assertEqual(result["changes"], [])
+        self.assertEqual([d["path"] for d in result["deletes"]],
+                         [("protocols", "static", ("route", "198.19.0.0/24"), ("next-hop", "198.18.1.3"))])
+
+    def test_a_hop_added_by_hand_is_not_deleted_with_the_agents(self):
+        text = self.router(self.ROUTES)
+        record = record_of(text, self.tmp.name)
+        by_hand = text.replace("198.18.1.2 {", "198.18.1.2 {\n            distance 5\n        }\n        next-hop 198.18.1.8 {", 1)
+        result = self.again([], by_hand, record)
+        self.assertEqual([d["path"] for d in result["deletes"]],
+                         [("protocols", "static", ("route", "198.19.0.0/24"), ("next-hop", "198.18.1.2"))])
+        self.assertEqual(result["drift"], [])
+
+    def test_a_blackhole_made_by_hand_is_not_written_over(self):
+        text = self.router([]) + "protocols {\n    static {\n        route 198.19.0.0/24 {\n            blackhole {\n            }\n        }\n    }\n}\n"
+        result = self.again(self.ROUTES, text, record_.Record(self.tmp.name))     # nothing of it is the agent's
+        self.assertEqual(result["changes"], [])
+        self.assertEqual([(i["kind"]) for i in result["refused"]], ["foreign"])
+        self.assertIn("blackhole", result["refused"][0]["reason"])
+        self.assertEqual(result["deletes"], [])
 
     def test_the_default_route_is_never_deleted_whatever_the_record_says(self):
         first = translate.translate(parsed(self.data(self.ROUTES)), self.env)
         text = to_configuration(translate.commands_of(first["changes"])
                                 + ["set protocols static route 0.0.0.0/0 next-hop 198.18.1.254"])
         record = record_of(text, self.tmp.name)
-        self.assertTrue(record.has("static_route", "", "0.0.0.0/0"))
+        self.assertTrue(record.has("static_route", "", "0.0.0.0/0 198.18.1.254"))
         result = self.again([], text, record)
-        self.assertEqual([d["number"] for d in result["deletes"]], ["198.19.0.0/24"])
+        self.assertEqual([d["number"] for d in result["deletes"]], ["198.19.0.0/24 198.18.1.2"])
         self.assertEqual([item["kind"] for item in result["refused"]], ["lock-out"])
 
     def test_nothing_is_deleted_from_a_feature_that_was_refused(self):
@@ -190,7 +256,7 @@ class StaticRouteOwnershipTest(unittest.TestCase):
     def test_every_object_the_translator_writes_reads_back_as_what_it_asked_for(self):
         # The round trip of the write path: the commands, as the router's configuration, read by the seed, in the
         # shape the translator compares with. A field the reader does not give back would show as drift on every push.
-        routes = self.ROUTES + [{"destination": "198.19.1.0/24", "interface": "eth1"}]
+        routes = self.ROUTES + [{"destination": "198.19.1.0/24", "nextHop": "198.18.1.7"}]
         text = self.router(routes)
         result = self.again(routes, text, record_of(text, self.tmp.name))
         self.assertEqual((result["changes"], result["deletes"], result["drift"], result["refused"]), ([], [], [], []))
@@ -331,6 +397,11 @@ class PushFixture(unittest.TestCase):
     CONFIRMED = {"changed": True, "confirmed": True, "saved": False, "checks": [], "commands": [],
                  "reason": "committed and confirmed"}
 
+    def after_the_window(self):
+        """The time after the router's revert window (five minutes and a margin) of a push that was just sent."""
+        later = time.time() + 5 * 60 + record_.Pending.MARGIN + 5
+        return mock.patch.object(record_.time, "time", return_value=later)
+
     def not_confirmed(self):
         return apply_.NotConfirmed("the change was committed but not confirmed: the router did not reach its gateway",
                                    [{"check": "wan_gateway_ping", "ok": False, "detail": "no gateway"}])
@@ -345,8 +416,12 @@ class AfterARevertTest(PushFixture):
         self.outcomes.append(self.not_confirmed())
         self.assertFalse(self.push(backend, self.cfg()))
         self.assertEqual(len(self.sent), 1)
-        for _ in range(3):
-            self.assertFalse(self.push(backend, self.cfg()))      # the controller sends it again, and the agent retries
+        # While the router may still be waiting to revert it, the push is not forgotten and nothing else is sent.
+        self.assertFalse(self.push(backend, self.cfg()))
+        self.assertTrue(backend.last_push["pending"])
+        with self.after_the_window():
+            for _ in range(3):
+                self.assertFalse(self.push(backend, self.cfg()))      # the controller sends it again, and the agent retries
         self.assertEqual(len(self.sent), 1)
         self.assertTrue(backend.last_push["held"])
         self.assertTrue(backend.last_push["reverted"])
@@ -358,14 +433,16 @@ class AfterARevertTest(PushFixture):
         self.push(self.Backend(self.tmp.name), self.cfg())
         path = os.path.join(self.tmp.name, "edgeos-reverted.json")
         self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
-        self.assertFalse(self.push(self.Backend(self.tmp.name), self.cfg()))
+        with self.after_the_window():
+            self.assertFalse(self.push(self.Backend(self.tmp.name), self.cfg()))
         self.assertEqual(len(self.sent), 1)
 
     def test_a_different_config_is_tried(self):
         backend = self.Backend(self.tmp.name)
         self.outcomes.extend([self.not_confirmed(), self.CONFIRMED])
         self.push(backend, self.cfg("a"))
-        self.assertTrue(self.push(backend, self.cfg("b")))
+        with self.after_the_window():
+            self.assertTrue(self.push(backend, self.cfg("b")))
         self.assertEqual(len(self.sent), 2)
         self.assertNotEqual(self.sent[0], self.sent[1])
 
@@ -381,8 +458,10 @@ class AfterARevertTest(PushFixture):
         backend = self.Backend(self.tmp.name)
         self.outcomes.extend([self.not_confirmed(), self.CONFIRMED])
         self.push(backend, self.cfg())
-        os.remove(os.path.join(self.tmp.name, "edgeos-reverted.json"))
-        self.assertTrue(self.push(self.Backend(self.tmp.name), self.cfg()))
+        with self.after_the_window():
+            self.assertFalse(self.push(backend, self.cfg()), "the router has settled: the push is held as reverted")
+            os.remove(os.path.join(self.tmp.name, "edgeos-reverted.json"))
+            self.assertTrue(self.push(self.Backend(self.tmp.name), self.cfg()))
 
     def test_a_file_that_is_not_a_list_is_ignored(self):
         for junk in ("not json", "{}", "[1, 2", ""):
@@ -484,7 +563,7 @@ class UnreadableRouterTest(PushFixture):
         class Crowded(PushFixture.Backend):
             def read_config(inner):
                 current = super().read_config()
-                current["static_routes"].append({"destination": "198.19.0.0/24", "next_hop": "198.18.1.77",
+                current["static_routes"].append({"destination": "198.19.0.0/24", "next_hop": "198.18.1.2",
                                                  "interface": None, "distance": None, "blackhole": False})
                 return current
 

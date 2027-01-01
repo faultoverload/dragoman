@@ -230,7 +230,7 @@ def static_routes(tree):
     EdgeOS writes them as `route <network> { next-hop <address> { distance <n> } }` and, for a route that leaves by
     an interface, `interface-route <network> { next-hop-interface <interface> { distance <n> } }`. Each route this
     returns: the destination, the next hop or the interface, and the distance. A `blackhole` route is imported as
-    one, with no next hop.
+    one, with no next hop (a route that has hops and a blackhole is both).
     """
     node = tree.find(("protocols", "static"))
     if node is None:
@@ -246,8 +246,8 @@ def static_routes(tree):
                 distance=hop.int_of("distance"),
                 blackhole=False,
             ))
-        if not hops:
-            blackhole = route.child("blackhole")
+        blackhole = route.child("blackhole")
+        if blackhole is not None or not hops:          # a route can have a blackhole beside its hops
             out.append(_imported(
                 destination=route.name,
                 next_hop=None,
