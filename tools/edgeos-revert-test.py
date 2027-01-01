@@ -125,10 +125,16 @@ async def mode_fire(args):
               f"If the host name above is still {name!r} the revert did NOT happen: check `atq` and the console, "
               "and run `sudo /opt/vyatta/sbin/vyatta-config-mgmt.pl --action confirm` or reboot by hand.")
         return 1
-    outage = None if up_again_at is None else up_again_at - down_at
+    if up_again_at is None:
+        print(f"RESULT: the router went down at t+{down_at}s, which is the revert firing: it reboots into its saved "
+              "configuration. It did NOT answer again within the polling window over this connection. That does not "
+              "mean it is still down: a forwarded port or a tunnel to the router dies with the reboot and is not "
+              "back. Look at the router by another route (the console, or its management address), check that its "
+              f"host name is not {name!r}, and time the return there.")
+        return 1
     print(f"RESULT: the router went down at t+{down_at}s and answered again at t+{up_again_at}s "
-          f"(outage about {outage}s, to 10 s). The last lines above show its host name: it must be the one it had "
-          "before, not " + repr(name) + ".")
+          f"(outage about {up_again_at - down_at}s, to 10 s). The last lines above show its host name: it must be the "
+          f"one it had before, not {name!r}.")
     return 0
 
 
