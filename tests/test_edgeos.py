@@ -462,15 +462,15 @@ class ReadOnly(unittest.TestCase):
         asyncio.run(go())
         self.assertEqual(conn.sent, ["/opt/vyatta/bin/vyatta-op-cmd-wrapper show version", "cat /proc/loadavg"])
 
-    def test_the_backend_applies_nothing(self):
-        """The backend's apply() changes nothing: it logs that and returns True, like the other read-only backends."""
+    def test_the_backend_refuses_to_apply_a_config(self):
+        """The backend's apply() changes nothing and says so."""
 
         class Fake( edgeos.EdgeOSBackend ):
             def __init__(self):
                 self.host = "198.18.1.1"
 
         backend = Fake()
-        self.assertTrue(backend.apply("switch.port.1.name=wan"))
+        self.assertFalse(backend.apply("switch.port.1.name=wan"))
         self.assertTrue(backend.read_only)
 
 
@@ -518,7 +518,6 @@ class Cli(unittest.TestCase):
                     await cli.read_file("/etc/shadow")
         asyncio.run(go())
         self.assertEqual(conn.sent, ["cat /proc/loadavg"])
-
 
 class Replay(unittest.TestCase):
     """The emulator: every captured read command is replayed, byte for byte.

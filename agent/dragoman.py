@@ -974,10 +974,14 @@ def main():
     tidy_state()
     LEARN.load(os.path.join(STATE_DIR, "mac-learned.json"))
     saved = os.path.join(STATE_DIR, "system_cfg.txt")
-    if state["adopted"] and os.path.exists(saved):
+    if state["adopted"] and os.path.exists(saved) and not getattr(ports, "keeps_config", False):
         # Re-apply the last config the controller sent (a backend that keeps no state of its own, or one whose
         # apply was off until now, gets the controller's settings without waiting for the next change). If that
         # config had failed before, its cfgversion is reported once it applies.
+        #
+        # A backend that keeps the config itself (`keeps_config`, the EdgeOS gateway: the router holds the
+        # configuration and the push is a commit-confirm transaction) is left alone: the config was applied and
+        # confirmed already, so re-pushing it at every start would write to the router again for nothing.
         try:
             with open(saved, newline="") as fh:   # as it came: a carriage return in a name must not become a line's end
                 text = fh.read()
