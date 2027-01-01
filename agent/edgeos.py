@@ -1019,19 +1019,29 @@ class EdgeOSBackend(Backend):
         the new one: the seed is read again from the router, and the new controller's own config
         arrives on top of it.
 
-        The router itself is not touched: this is a read, and the router keeps running what it runs.
+        The router itself is not touched: this is a read, and the router keeps running what it runs. A config that was
+        kept from a dry run is the old controller's too: it is dropped, so its routes are not sent after the new adoption.
         """
         self._seed = None
         self._seed_error = None
+        self._drop_unapplied()
 
     def forgotten(self):
         """The controller forgot the device: the seed is dropped too.
 
         The router keeps its own configuration; the agent simply stops holding the old controller's
-        view of it. Nothing is written to the router, and nothing is repaired.
+        view of it. Nothing is written to the router, and nothing is repaired. The config kept from a dry run is the old
+        controller's, and goes too.
         """
         self._seed = None
         self._seed_error = None
+        self._drop_unapplied()
+
+    def _drop_unapplied(self):
+        """Forget the config that was kept to be applied later, and the pause before its next try."""
+        self.unapplied.clear()
+        self._unapplied_wait = 0
+        self._unapplied_next = 0.0
 
     def adopt_guard(self, login, url=None):
         """Why an adoption must be refused, or None to allow it.
@@ -1193,13 +1203,15 @@ class EdgeOSBackend(Backend):
             self.last_push = {**report, "sent": False, "dry_run": True, "unchecked": self._unchecked(current),
                               "reason": "the write path is off: nothing was sent"}
             return True
-        if not changes and not deletes and not (result.get("drift") or []):
+        override = flags_.override_enabled(env)
+        # A hand-made change to a route the controller has dropped is drift; with the override on there is still nothing
+        # to write for it (the route stays as it is), so that is a push of nothing, not a commit of nothing.
+        if not changes and not deletes and not ((result.get("drift") or []) and not override):
             log.info("edgeos: the router already runs what the controller asks for, or the agent writes nothing of "
                      "it; %s was not changed", self.host)
             self.last_push = {**report, "sent": False, "reason": "there was nothing to change"}
             self._refresh_record(result, current, current)
             return not self._refusals(result)
-        override = flags_.override_enabled(env)
         # The drift check: an object the agent wrote that is not as the agent wrote it (changed by hand), or that the
         # agent cannot show it wrote (no record), holds the push, unless the operator overrode it.
         drift = result.get("drift") or []
@@ -1354,6 +1366,16 @@ class EdgeOSBackend(Backend):
                 if kind in kinds:
                     entries.append({"kind": kind, "scope": scope, "number": number,
                                     "description": change.description, "fields": change.fields})
+        # A route the agent wrote, that was changed by hand, and that the controller has dropped is not deleted (with the
+        # override on too): it stays on the router, so it stays in the record, as the agent wrote it. What the router has
+        # now is the hand-made change, and recording that would make it the agent's.
+        have = {(e["kind"], e["scope"], e["number"]) for e in entries}
+        for item in result.get("drift") or []:
+            wrote = item.get("wrote")
+            if item["kind"] == "static_route" and item.get("want") is None and wrote is not None \
+                    and (item["kind"], item["scope"], item["number"]) not in have:
+                entries.append({"kind": item["kind"], "scope": item["scope"], "number": item["number"],
+                                "description": None, "fields": wrote})
         self.record.replace(kinds, entries)
 
     # The pushes the router reverted (see __init__); a backend built without __init__ has none.

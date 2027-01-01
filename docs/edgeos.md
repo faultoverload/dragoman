@@ -302,7 +302,7 @@ network's only router and a mistake takes the whole network offline.
 |---|---|---|
 | `EDGEOS_APPLY=1` | — | The master switch. Without it the agent reads, whatever the feature flags say. |
 | `EDGEOS_FEATURE_STATIC_ROUTES=1` | low | `protocols static route <network> next-hop <address>` |
-| `EDGEOS_OVERRIDE=1` | — | Writes the controller's value over a hand-made change to an object the agent owns. Without it the push is **held** and the report says so. |
+| `EDGEOS_OVERRIDE=1` | — | Writes the controller's value over a hand-made change to an object the agent owns. Without it the push is **held** and the report says so. A route that was changed by hand and that the controller has dropped is not deleted even with it: it stays on the router, and stays in the record as the agent wrote it. |
 
 A feature that is off is not rendered and not even claimed: the report names the features that were off, so a config
 the agent only partly understood is visible rather than silent. With the flags off, `apply()` still parses the
@@ -316,7 +316,7 @@ configuration has no static route to read it from), and none of it has been sent
 
 | Controller | EdgeOS | Feature flag |
 |---|---|---|
-| The static routes (`routes/static`) | `protocols static route 198.19.0.0/24 next-hop 198.18.1.2 distance 5`. A route is a network and one next hop: a main and a backup hop are two routes, and dropping one deletes only that hop. A route that leaves by an interface is refused (UniFi's interface names are not the router's), and so is one with no next hop | `EDGEOS_FEATURE_STATIC_ROUTES` |
+| The static routes (`routes/static`) | `protocols static route 198.19.0.0/24 next-hop 198.18.1.2 distance 5`. A route is a network and one next hop: a main and a backup hop are two routes, and dropping one deletes only that hop. A route that leaves by an interface is refused (UniFi's interface names are not the router's), and so is one with no next hop. An IPv6 route is listed as skipped (EdgeOS keeps those under `route6`) and does not hold the IPv4 ones | `EDGEOS_FEATURE_STATIC_ROUTES` |
 
 ### Quoting
 
@@ -576,7 +576,8 @@ file and does the same).
 With the write path off, `apply()` reports that nothing was sent and returns "applied" (there was nothing to apply),
 and the controller does not send the config again. So the config is kept (`edgeos-unapplied.json`), and when the write
 path is turned on the backend applies it by itself on its next tick, then again after a pause that doubles (5 to 60
-minutes) if the push did not go through. A config the controller sends while the write path is on replaces it.
+minutes) if the push did not go through. A config the controller sends while the write path is on replaces it. A new adoption (or a controller that forgets the
+device) drops it: it is the old controller's view, and its routes are not sent to the router after the new adoption.
 
 ### What `apply()` returns
 

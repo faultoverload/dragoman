@@ -25,6 +25,7 @@ gateway). **UNPROVEN-ON-HARDWARE**: that the controller this agent talks to send
 and that every key here is spelled as the controller spells it: the capture has no static route to read it from.
 """
 
+import ipaddress
 import json
 
 # The sections of the udapi document the agent reads.
@@ -86,6 +87,16 @@ def _section(data, name):
     return []
 
 
+def _is_ipv6(value):
+    """Whether a network or an address is IPv6. Anything that is not an address is not, and is the translator's to refuse."""
+    if not value:
+        return False
+    try:
+        return ipaddress.ip_network(str(value), strict=False).version == 6
+    except ValueError:
+        return False
+
+
 def _int(value):
     """A whole number, or None."""
     try:
@@ -106,14 +117,21 @@ def parse(system_cfg):
     data = _udapi_of(system_cfg)
 
     routes = []
+    skipped = []
     for route in _section(data, SECTION_ROUTES):
         if route.get("enabled") is False:
             continue
         destination = route.get("destination") or route.get("prefix")
         if not destination:
             continue
-        entry = {"static-route_network": destination}
         next_hop = route.get("nextHop") or route.get("nexthop") or route.get("gateway")
+        if _is_ipv6(destination) or _is_ipv6(next_hop):
+            # EdgeOS keeps an IPv6 route under `route6`, not `route`: it would be refused and would hold the whole push.
+            # It is listed as not written, and the IPv4 routes go on.
+            skipped.append({"feature": "static_routes", "name": str(destination),
+                            "reason": "an IPv6 route: the agent writes IPv4 static routes only"})
+            continue
+        entry = {"static-route_network": destination}
         if next_hop:
             entry["static-route_nexthop"] = next_hop
         interface = route.get("interface") or route.get("outInterface")
@@ -133,7 +151,7 @@ def parse(system_cfg):
 
     return {
         "routes": routes,
-        "skipped": [],
+        "skipped": skipped,
         "present": {"routes": isinstance(data.get(SECTION_ROUTES), list)},
         "unknown": unknown,
     }

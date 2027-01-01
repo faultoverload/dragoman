@@ -675,6 +675,20 @@ class PlannedPushTest(safety.PushFixture):
         self.assertEqual(self.sent, [])
         self.assertIn("no longer has it", backend.last_push["drift"][0]["why"])
 
+    def test_with_the_override_a_hand_changed_route_the_controller_dropped_stays_and_stays_in_the_record(self):
+        router = router_with(ROUTE)
+        hand = self.hand(distance=9)
+        backend = self.backend(hand, written=router)
+        with mock.patch.dict(os.environ, {"EDGEOS_OVERRIDE": "1"}):
+            self.assertTrue(self.push(backend, config_text([])))
+        self.assertEqual(self.sent, [], "nothing is deleted, and an empty commit is not armed")
+        self.assertEqual(backend.last_push["reason"], "there was nothing to change")
+        # still the agent's, as it wrote it (distance 5), so what was done by hand is not taken for the agent's own
+        self.assertEqual(backend.record.get("static_route", "", KEY)["distance"], "5")
+        # without the override the next try holds again: the record was not made to agree with the hand-made change
+        self.assertFalse(self.push(backend, config_text([])))
+        self.assertIn("no longer has it", backend.last_push["drift"][0]["why"])
+
     def test_a_refused_part_makes_the_push_fail(self):
         # a default route is the guard's: the feature is refused, and nothing the agent wrote is deleted for it
         router = router_with(ROUTE)
@@ -724,6 +738,22 @@ class KeptConfigTest(safety.PushFixture):
         self.assertTrue(backend.last_push["dry_run"])
         self.assertEqual(backend.unapplied.take(), safety.PushFixture.cfg(self))
         self.assertEqual(private(os.path.join(self.tmp.name, "edgeos-unapplied.json")), "0o600")
+
+    def test_a_new_adoption_or_a_forgotten_device_drops_the_kept_config(self):
+        # The kept config is the old controller's view: after a new adoption its routes must not be sent.
+        for event in ("adopted", "forgotten"):
+            with self.subTest(event=event):
+                backend = self.Backend(self.tmp.name)
+                self.dry(backend, safety.PushFixture.cfg(self))
+                self.assertIsNotNone(backend.unapplied.take())
+                backend._unapplied_wait, backend._unapplied_next = 600, time.time() + 600
+                getattr(backend, event)()
+                self.assertIsNone(backend.unapplied.take())
+                self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "edgeos-unapplied.json")))
+                self.assertEqual(backend._unapplied_wait, 0)
+                with mock.patch.dict(os.environ, ROUTES_ON, clear=False):
+                    backend.tick()
+                self.assertEqual(self.sent, [], "nothing of the old controller is sent")
 
     def test_turning_the_write_path_on_applies_it_without_waiting_for_a_change_in_the_controller(self):
         backend = self.Backend(self.tmp.name)

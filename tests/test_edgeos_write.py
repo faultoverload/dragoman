@@ -20,6 +20,7 @@ What is proven here and what is not:
 """
 
 import asyncio
+import json
 import os
 import shlex
 import subprocess
@@ -32,6 +33,7 @@ import tests.util  # noqa: F401  (puts agent/ on the path)
 import edgeos
 import edgeos_access as access
 import edgeos_apply as apply_
+import edgeos_cfg as cfg_
 import edgeos_config as cfg
 import edgeos_flags as flags
 import edgeos_guard as guard
@@ -401,6 +403,20 @@ class StaticRouteTest(unittest.TestCase):
                               "static-route_interface": "eth1"})
         self.assertEqual(result["changes"], [])
         self.assertIn("leaves by the interface", result["refused"][0]["reason"])
+
+    def test_an_ipv6_route_is_listed_as_skipped_and_does_not_hold_the_ipv4_ones(self):
+        data = {"routes/static": [{"destination": "2001:db8::/64", "nextHop": "2001:db8::1"},
+                                  {"destination": "198.19.0.0/24", "nextHop": "198.18.1.2"},
+                                  {"destination": "198.19.1.0/24", "nextHop": "fe80::1"}]}
+        config = cfg_.parse(json.dumps({"udapi": data}))
+        self.assertEqual([r["static-route_network"] for r in config["routes"]], ["198.19.0.0/24"])
+        self.assertEqual([s["name"] for s in config["skipped"]], ["2001:db8::/64", "198.19.1.0/24"])
+        self.assertIn("IPv6", config["skipped"][0]["reason"])
+        result = translate.translate(config, {"EDGEOS_APPLY": "1", "EDGEOS_FEATURE_STATIC_ROUTES": "1"})
+        self.assertEqual(result["refused"], [])
+        self.assertEqual(translate.commands_of(result["changes"]),
+                         ["set protocols static route '198.19.0.0/24' next-hop '198.18.1.2'"])
+        self.assertEqual(len(result["skipped"]), 2)
 
     def test_a_route_with_no_next_hop_is_refused(self):
         result = self.result({"static-route_network": "198.19.0.0/24"})
